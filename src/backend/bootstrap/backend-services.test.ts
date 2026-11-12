@@ -27,6 +27,8 @@ vi.mock("../batch-translation/planning/planning-worker-pool", () => {
 
 import { BackendServices } from "./backend-services";
 import type { BackendServicesOptions } from "./backend-services";
+import { RemoteMetadataService } from "../remote/remote-metadata-service";
+import { RemoteChapterService } from "../remote/remote-chapter-service";
 import { BatchTranslationRuntime } from "../batch-translation/batch-translation-runtime";
 import { ComputeWorkerClient } from "../worker/compute-worker-client";
 
@@ -67,6 +69,13 @@ describe("BackendServices", () => {
   beforeEach(() => {
     work_unit_dispose_mock.mockClear();
     planning_dispose_mock.mockClear();
+  });
+
+  it("远程元数据服务与章节服务共用同一站点装配", async () => {
+    const services = new BackendServices(create_backend_services_options());
+    expect(services.remote.metadata).toBeInstanceOf(RemoteMetadataService);
+    expect(services.remote.chapters).toBeInstanceOf(RemoteChapterService);
+    await services.dispose();
   });
 
   it("后台目录检查只启动一次，关闭时释放共享资源", async () => {

@@ -6,7 +6,7 @@ export type AppErrorPublicDetails = JsonRecord;
 export type AppErrorDiagnosticContext = Record<string, unknown>;
 
 export interface AppErrorDefinition {
-  status: 400 | 404 | 409 | 415 | 423 | 500 | 502;
+  status: 400 | 403 | 404 | 409 | 415 | 423 | 500 | 502;
   severity: AppErrorSeverity;
   message: string; // 无底层异常时使用的源头原因。
 }
@@ -301,6 +301,26 @@ export const APP_ERROR_DEFINITIONS = {
   },
   "remote.sync_unsupported": {
     message: "Site-side sync only applies to web novels.",
+    status: 400,
+    severity: "expected",
+  },
+  "remote.metadata_changed": {
+    message: "The remote novel metadata changed after it was read.",
+    status: 409,
+    severity: "expected",
+  },
+  "remote.metadata_invalid": {
+    message: "The remote novel metadata is not valid for this update.",
+    status: 400,
+    severity: "expected",
+  },
+  "remote.metadata_forbidden": {
+    message: "The novel site account cannot edit this metadata.",
+    status: 403,
+    severity: "expected",
+  },
+  "remote.metadata_unsupported": {
+    message: "This remote novel metadata operation is not supported.",
     status: 400,
     severity: "expected",
   },

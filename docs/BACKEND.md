@@ -324,6 +324,14 @@ Agent 还可以通过 `novel_chapter_read` 纯读取指定章节的站点缓存�
 
 网页小说的站点缓存为空时，Agent 可以通过 `novel_chapter_sync` 触发站点向上游抓取指定章节并返回抓取后的缓存结果：抓取由站点执行、可能较慢并消耗站点资源，因此是显式的独立工具而不是读取的自动回退；一次只同步一章，工具描述明确禁止批量循环调用，上游也没有内容时 `total_paragraphs` 仍为 0 且不应反复重试。文库作品返回 `remote.sync_unsupported`。同步不写入工程、不上传译文，返回形状与 `novel_chapter_read` 一致，续读走缓存不需要再次同步。网页小说读取在站点没有章节缓存时会收到站点的 HTTP 404（客户端归一为 `remote.fetch_failed`），这属于同步抓取可补救的场景；`sync_available` 提示只覆盖站点返回空任务（`total_paragraphs` 为 0）的情况。
 
+Agent 通过 `novel_metadata_read` 读取绑定作品的完整站点元数据：网页小说返回完整目录（含 `chapterId` 为 `null` 的分隔项、`titleZh` 与从 1 开始的绝对位置），文库返回 `volumes` 卷元数据与 `volumeJp` 对应而来的 `volume_files`；两套事实没有可靠的一一对应键，读取结果分开返回，不按下标配对。读取结果带 `revision`，它是会被写入或全量覆盖的字段的 SHA-256 指纹前 16 位，用于写入前的版本校验；站点没有 ETag 或版本接口，指纹只能缩小读写之间的并发窗口，`visited` 等计数与派生字段不参与。网页 `createAt` 与文库 `publishAt` 保持站点 GET 的 epoch 秒口径。
+
+Agent 通过 `novel_chapter_titles_update` 批量更新网页章节中文标题 `titleZh`，站点接口是 `POST /api/novel/{providerId}/{novelId}/translate-v2/gpt/metadata`，只要求登录。请求体按 `titleJp` 建立映射，目录中目标 `titleJp` 重复时返回 `remote.metadata_invalid`，不猜测要改哪一项；站点没有清空中文标题的接口，空标题返回 `remote.metadata_unsupported`。工具要求 `expected_revision`，写入前重新读取绑定与完整元数据并比对，变化分别返回 `remote.binding_changed` 或 `remote.metadata_changed`。写入成功后尽力重读并返回新 `revision`，重读失败只让 `revision` 为 `null`，不把已成功的写入报成失败。该工具只写站点，不修改日文标题、目录顺序、正文或本地工程；本地同步仍由 `novel_sync_preview` 与 `novel_sync_apply` 负责。
+
+Agent 通过 `novel_toc_order_update` 移动网页完整目录中的一个条目（章节或分隔项），站点接口是 `PUT /api/novel/{providerId}/{novelId}` 的全量元数据写入，要求 Member 且账号满 30 天。由于只能用全量 PUT，工具会重建整份目录：`createAt` 从 epoch 秒转换为 ISO-8601，`title`/`introduction` 分别取 `titleJp`/`introductionJp`，不发送 `titleZh`，由站点按 `titleJp` 合并保留译文。`type` 缺失或不属于 `连载中`、`已完结`、`短篇`，`totalCharacters` 缺失或不是非负整数时返回 `remote.metadata_invalid`，不猜默认值；重复 `titleJp` 涉及分隔项且中文标题不同时同样拒绝，避免全量 PUT 后译文塌缩。写入会设置站点 `pauseUpdate=true`，暂停该作品后续自动更新，并可能更新 `changeAt`/`updateAt` 与收藏排序。工具要求 `expected_revision`，写入前重读绑定与元数据；续期成功但重试仍返回 401/403 时归一为 `remote.metadata_forbidden`。
+
+Agent 通过 `novel_volumes_update` 更新文库卷标题、中文标题与顺序，站点接口是 `PUT /api/wenku/{novelId}` 的全量元数据写入，同样要求 Member 且账号满 30 天。`volumes` 必须按目标顺序列出全部现有 `asin`；遗漏、未知或重复都在本地返回 `remote.metadata_invalid`，不能借全量 PUT 增删卷。工具只改卷 `title`/`titleZh` 与顺序，封面、`coverHires`、`publisher`、`imprint`、`publishAt` 原样保留；站点会用新顺序中第一个非空 `publisher`/`imprint` 更新顶层展示，重排可能改变页面上的出版社/文库。已上传卷文件、卷内章节顺序、`volumeJp`/`volumeZh` 与本地工程不受影响。工具要求 `expected_revision`，写入前重读比对；续期成功但重试仍返回 401/403 时归一为 `remote.metadata_forbidden`。
+
 多进程共享 `userdata` 的写入使用原子替换，同一工程的跨进程写操作由工程锁串行化。实例清单按心跳维护，过期项经健康检查复核后清理；打开已被其它实例持有的工程时转为聚焦，避免两个进程同时写同一 `.lg`。
 
 ## 🗃️ 存储与历史工程

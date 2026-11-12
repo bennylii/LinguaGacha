@@ -183,6 +183,14 @@ export class GuiBackendBootstrap {
         termLookup: term_lookup.lookup,
         readLanguages: () => services.state.cache.languages.readBlock(),
         novelChapters: (request, signal) => services.remote.chapters.list_chapters(request, signal),
+        novelMetadataRead: (request, signal) =>
+          services.remote.metadata.read_metadata(request, signal),
+        novelChapterTitlesUpdate: (request, signal) =>
+          services.remote.metadata.update_chapter_titles(request, signal),
+        novelTocOrderUpdate: (request, signal) =>
+          services.remote.metadata.update_toc_order(request, signal),
+        novelVolumesUpdate: (request, signal) =>
+          services.remote.metadata.update_volumes(request, signal),
         novelChapterImport: (request, signal) =>
           services.remote.chapters.import_chapter(request, signal),
         novelChapterRead: (request, signal) =>

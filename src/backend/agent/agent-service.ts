@@ -84,6 +84,22 @@ import {
   type AgentNovelChaptersPort,
 } from "./tools/novel-chapters";
 import {
+  create_agent_novel_metadata_read_tool,
+  type AgentNovelMetadataReadPort,
+} from "./tools/novel-metadata-read";
+import {
+  create_agent_novel_chapter_titles_update_tool,
+  type AgentNovelChapterTitlesUpdatePort,
+} from "./tools/novel-chapter-titles-update";
+import {
+  create_agent_novel_toc_order_update_tool,
+  type AgentNovelTocOrderUpdatePort,
+} from "./tools/novel-toc-order-update";
+import {
+  create_agent_novel_volumes_update_tool,
+  type AgentNovelVolumesUpdatePort,
+} from "./tools/novel-volumes-update";
+import {
   create_agent_novel_chapter_import_tool,
   type AgentNovelChapterImportPort,
 } from "./tools/novel-chapter-import";
@@ -160,6 +176,10 @@ type AgentServiceOptions = {
   termLookup?: AgentTermLookupPort | undefined;
   readLanguages?: () => ProjectLanguageSettings;
   novelChapters: AgentNovelChaptersPort | undefined;
+  novelMetadataRead: AgentNovelMetadataReadPort | undefined;
+  novelChapterTitlesUpdate: AgentNovelChapterTitlesUpdatePort | undefined;
+  novelTocOrderUpdate: AgentNovelTocOrderUpdatePort | undefined;
+  novelVolumesUpdate: AgentNovelVolumesUpdatePort | undefined;
   novelChapterImport: AgentNovelChapterImportPort | undefined;
   novelChapterRead: AgentNovelChapterReadPort | undefined;
   novelChapterSync: AgentNovelChapterSyncPort | undefined;
@@ -218,6 +238,10 @@ export class AgentService {
   private readonly term_lookup: AgentTermLookupPort | undefined;
   private readonly read_languages: (() => ProjectLanguageSettings) | undefined;
   private readonly novel_chapters: AgentNovelChaptersPort | undefined;
+  private readonly novel_metadata_read: AgentNovelMetadataReadPort | undefined;
+  private readonly novel_chapter_titles_update: AgentNovelChapterTitlesUpdatePort | undefined;
+  private readonly novel_toc_order_update: AgentNovelTocOrderUpdatePort | undefined;
+  private readonly novel_volumes_update: AgentNovelVolumesUpdatePort | undefined;
   private readonly novel_chapter_import: AgentNovelChapterImportPort | undefined;
   private readonly novel_chapter_read: AgentNovelChapterReadPort | undefined;
   private readonly novel_chapter_sync: AgentNovelChapterSyncPort | undefined;
@@ -277,6 +301,10 @@ export class AgentService {
     this.term_lookup = options.termLookup;
     this.read_languages = options.readLanguages;
     this.novel_chapters = options.novelChapters;
+    this.novel_metadata_read = options.novelMetadataRead;
+    this.novel_chapter_titles_update = options.novelChapterTitlesUpdate;
+    this.novel_toc_order_update = options.novelTocOrderUpdate;
+    this.novel_volumes_update = options.novelVolumesUpdate;
     this.novel_chapter_import = options.novelChapterImport;
     this.novel_chapter_read = options.novelChapterRead;
     this.novel_chapter_sync = options.novelChapterSync;
@@ -1604,6 +1632,53 @@ export class AgentService {
               this.session_state.require_loaded_project_path();
               signal.throwIfAborted();
               return this.novel_chapters!(request, signal);
+            }),
+          ]),
+      ...(this.novel_metadata_read === undefined
+        ? []
+        : [
+            create_agent_novel_metadata_read_tool((request, signal) => {
+              // 完整元数据读取只访问站点：只需要当前执行与已加载工程，不需要写租约。
+              this.require_execution();
+              this.session_state.require_loaded_project_path();
+              signal.throwIfAborted();
+              return this.novel_metadata_read!(request, signal);
+            }),
+          ]),
+      ...(this.novel_chapter_titles_update === undefined
+        ? []
+        : [
+            create_agent_novel_chapter_titles_update_tool((request, signal) => {
+              const execution = this.require_execution();
+              this.session_state.require_loaded_project_path();
+              signal.throwIfAborted();
+              // 站点写入复用当前 Agent 回合的写串行。
+              this.runtime_gate.assert_current_runtime(execution.lease, "agent");
+              return this.novel_chapter_titles_update!(request, signal);
+            }),
+          ]),
+      ...(this.novel_toc_order_update === undefined
+        ? []
+        : [
+            create_agent_novel_toc_order_update_tool((request, signal) => {
+              const execution = this.require_execution();
+              this.session_state.require_loaded_project_path();
+              signal.throwIfAborted();
+              // 全量 PUT 会暂停站点自动更新，必须仍持有当前 Agent 回合的写租约。
+              this.runtime_gate.assert_current_runtime(execution.lease, "agent");
+              return this.novel_toc_order_update!(request, signal);
+            }),
+          ]),
+      ...(this.novel_volumes_update === undefined
+        ? []
+        : [
+            create_agent_novel_volumes_update_tool((request, signal) => {
+              const execution = this.require_execution();
+              this.session_state.require_loaded_project_path();
+              signal.throwIfAborted();
+              // 文库全量 PUT 复用当前 Agent 回合的写串行。
+              this.runtime_gate.assert_current_runtime(execution.lease, "agent");
+              return this.novel_volumes_update!(request, signal);
             }),
           ]),
       ...(this.novel_chapter_import === undefined

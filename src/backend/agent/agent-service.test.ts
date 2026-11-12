@@ -44,6 +44,10 @@ import type { AgentChatChange, AgentChatEvent, AgentEntry } from "../../shared/a
 import type { AgentWebSearchPort } from "./tools/web-search";
 import type { AgentTermLookupPort } from "./tools/lookup-term";
 import type { AgentNovelChaptersPort } from "./tools/novel-chapters";
+import type { AgentNovelMetadataReadPort } from "./tools/novel-metadata-read";
+import type { AgentNovelChapterTitlesUpdatePort } from "./tools/novel-chapter-titles-update";
+import type { AgentNovelTocOrderUpdatePort } from "./tools/novel-toc-order-update";
+import type { AgentNovelVolumesUpdatePort } from "./tools/novel-volumes-update";
 import type { AgentNovelChapterImportPort } from "./tools/novel-chapter-import";
 import type { AgentNovelChapterReadPort } from "./tools/novel-chapter-read";
 import type { AgentNovelChapterSyncPort } from "./tools/novel-chapter-sync";
@@ -174,6 +178,8 @@ const fake_agent_state = vi.hoisted(() => ({
     | "tool_compaction"
     | "novel_sync"
     | "novel_upload"
+    | "novel_metadata"
+    | "novel_metadata_write"
     | "overflow"
     | "length"
     | "length_pending"
@@ -389,6 +395,59 @@ function create_fake_response(context: TranscriptContext): FauxResponseStep {
   }
   const after_tool_call =
     context.messages.findLast((message) => message.role !== "system")?.role === "toolResult";
+  if (fake_agent_state.mode === "novel_metadata") {
+    const tool_results = context.messages.filter((message) => message.role === "toolResult").length;
+    if (tool_results === 0) {
+      return fauxAssistantMessage(
+        fauxToolCall("novel_metadata_read", { offset: 0, limit: 100 }, { id: "metadata-read" }),
+        { stopReason: "toolUse" },
+      );
+    }
+    if (tool_results === 1) {
+      return fauxAssistantMessage(
+        fauxToolCall(
+          "novel_chapter_titles_update",
+          {
+            updates: [{ chapter_id: "c1", title_zh: "一 新中文" }],
+            expected_revision: "rev-1",
+          },
+          { id: "titles-update" },
+        ),
+        { stopReason: "toolUse" },
+      );
+    }
+    return fauxAssistantMessage("元数据更新完成");
+  }
+  if (fake_agent_state.mode === "novel_metadata_write") {
+    const tool_results = context.messages.filter((message) => message.role === "toolResult").length;
+    if (tool_results === 0) {
+      return fauxAssistantMessage(
+        fauxToolCall(
+          "novel_toc_order_update",
+          { from: 1, to: 3, expected_revision: "rev-1" },
+          { id: "toc-order-update" },
+        ),
+        { stopReason: "toolUse" },
+      );
+    }
+    if (tool_results === 1) {
+      return fauxAssistantMessage(
+        fauxToolCall(
+          "novel_volumes_update",
+          {
+            volumes: [
+              { asin: "B02", title: "第二卷 新" },
+              { asin: "B01", title_zh: null },
+            ],
+            expected_revision: "rev-1",
+          },
+          { id: "volumes-update" },
+        ),
+        { stopReason: "toolUse" },
+      );
+    }
+    return fauxAssistantMessage("元数据写入完成");
+  }
   if (fake_agent_state.mode === "novel_sync") {
     // 同一轮先预览再提交；端口夹具固定返回 stash-1，模型不需要解析预览文本。
     const tool_results = context.messages.filter((message) => message.role === "toolResult").length;
@@ -2739,6 +2798,8 @@ describe("AgentService", () => {
     await wait_for_idle(service);
 
     expect(fake_agent_state.tool_names.at(-1)).toContain("novel_chapters");
+    expect(fake_agent_state.tool_names.at(-1)).not.toContain("novel_metadata_read");
+    expect(fake_agent_state.tool_names.at(-1)).not.toContain("novel_chapter_titles_update");
     expect(fake_agent_state.tool_names.at(-1)).not.toContain("novel_chapter_import");
     expect(fake_agent_state.tool_names.at(-1)).not.toContain("novel_chapter_read");
     expect(fake_agent_state.tool_names.at(-1)).not.toContain("novel_source_rebind");
@@ -2882,6 +2943,219 @@ describe("AgentService", () => {
     expect(fake_agent_state.tool_names.at(-1)).toContain("novel_source_rebind");
     expect(fake_agent_state.tool_names.at(-1)).toContain("novel_chapter_upload");
     expect(fake_agent_state.tool_names.at(-1)).toContain("novel_chapter_line_upload");
+  });
+
+  it("远程元数据端口存在时分别注册读取与章节标题工具", async () => {
+    const read_metadata = vi.fn<AgentNovelMetadataReadPort>();
+    const update_titles = vi.fn<AgentNovelChapterTitlesUpdatePort>();
+
+    const read_only = await create_service(
+      true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      read_metadata,
+    );
+    await read_only.service.send_message({ text: "读取元数据", attachments: [] });
+    await wait_for_idle(read_only.service);
+    expect(fake_agent_state.tool_names.at(-1)).toContain("novel_metadata_read");
+    expect(fake_agent_state.tool_names.at(-1)).not.toContain("novel_chapter_titles_update");
+
+    const update_only = await create_service(
+      true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      update_titles,
+    );
+    await update_only.service.send_message({ text: "更新标题", attachments: [] });
+    await wait_for_idle(update_only.service);
+    expect(fake_agent_state.tool_names.at(-1)).toContain("novel_chapter_titles_update");
+    expect(fake_agent_state.tool_names.at(-1)).not.toContain("novel_metadata_read");
+  });
+
+  it("远程元数据读取与章节标题写入工具在 Agent 回合内调用端口", async () => {
+    fake_agent_state.mode = "novel_metadata";
+    const read_metadata = vi.fn<AgentNovelMetadataReadPort>(async () => ({
+      origin: "https://n.novelia.cc",
+      host: "n.novelia.cc",
+      kind: "web",
+      revision: "rev-1",
+      novel: {
+        title_jp: "作品",
+        title_zh: "作品中文",
+        type: "连载中",
+        total_characters: 100,
+        chapter_count: 1,
+        separator_count: 0,
+      },
+      toc: {
+        total: 1,
+        offset: 0,
+        limit: 100,
+        entries: [
+          {
+            position: 1,
+            title_jp: "一",
+            title_zh: "一中文",
+            chapter_id: "c1",
+            create_at: 1710000000,
+          },
+        ],
+        next_offset: null,
+        truncated: false,
+      },
+      volumes: null,
+      volume_files: null,
+    }));
+    const update_titles = vi.fn<AgentNovelChapterTitlesUpdatePort>(async () => ({
+      updated: true,
+      revision: "rev-2",
+      chapters: [{ chapter_id: "c1", title_jp: "一", title_zh: "一 新中文" }],
+    }));
+    const { service } = await create_service(
+      true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      read_metadata,
+      update_titles,
+    );
+
+    await service.send_message({ text: "更新章节标题", attachments: [] });
+    await wait_for_idle(service);
+
+    expect(read_metadata).toHaveBeenCalledWith({ offset: 0, limit: 100 }, expect.any(AbortSignal));
+    expect(update_titles).toHaveBeenCalledWith(
+      {
+        updates: [{ chapter_id: "c1", title_zh: "一 新中文" }],
+        expected_revision: "rev-1",
+      },
+      expect.any(AbortSignal),
+    );
+    expect(read_tool_output(service, "metadata-read")).toMatchObject({
+      kind: "web",
+      revision: "rev-1",
+    });
+    expect(read_tool_output(service, "titles-update")).toMatchObject({
+      updated: true,
+      revision: "rev-2",
+    });
+  });
+
+  it("目录顺序与文库卷写入工具在 Agent 回合内调用端口", async () => {
+    fake_agent_state.mode = "novel_metadata_write";
+    const update_toc_order = vi.fn<AgentNovelTocOrderUpdatePort>(async () => ({
+      changed: true,
+      from: 1,
+      to: 3,
+      total: 4,
+      revision: "rev-2",
+    }));
+    const update_volumes = vi.fn<AgentNovelVolumesUpdatePort>(async () => ({
+      changed: true,
+      revision: "rev-3",
+      volumes: [
+        { position: 1, asin: "B02", title: "第二卷 新", title_zh: null },
+        { position: 2, asin: "B01", title: "第一卷", title_zh: null },
+      ],
+    }));
+    const { service } = await create_service(
+      true,
+      undefined, // web_search
+      undefined, // workspace
+      undefined, // batch_translation
+      undefined, // images
+      undefined, // catalog
+      undefined, // novel_chapters
+      undefined, // novel_chapter_import
+      undefined, // novel_chapter_read
+      undefined, // novel_chapter_sync
+      undefined, // term_lookup
+      undefined, // term_lookup_enabled
+      undefined, // novel_sync_preview
+      undefined, // novel_sync_apply
+      undefined, // novel_source_rebind
+      undefined, // novel_chapter_upload
+      undefined, // novel_chapter_line_upload
+      undefined, // novel_metadata_read
+      undefined, // novel_chapter_titles_update
+      update_toc_order,
+      update_volumes,
+    );
+
+    await service.send_message({ text: "调整目录与卷", attachments: [] });
+    await wait_for_idle(service);
+
+    expect(update_toc_order).toHaveBeenCalledWith(
+      { from: 1, to: 3, expected_revision: "rev-1" },
+      expect.any(AbortSignal),
+    );
+    expect(update_volumes).toHaveBeenCalledWith(
+      {
+        volumes: [
+          { asin: "B02", title: "第二卷 新" },
+          { asin: "B01", title_zh: null },
+        ],
+        expected_revision: "rev-1",
+      },
+      expect.any(AbortSignal),
+    );
+    expect(read_tool_output(service, "toc-order-update")).toMatchObject({
+      changed: true,
+      from: 1,
+      to: 3,
+      total: 4,
+      revision: "rev-2",
+    });
+    expect(read_tool_output(service, "volumes-update")).toMatchObject({
+      changed: true,
+      revision: "rev-3",
+      volumes: [
+        { position: 1, asin: "B02", title: "第二卷 新", title_zh: null },
+        { position: 2, asin: "B01", title: "第一卷", title_zh: null },
+      ],
+    });
   });
 
   it("整本同步工具在 Agent 回合内调用预览与提交端口", async () => {
@@ -5682,6 +5956,10 @@ describe("AgentService", () => {
     novel_source_rebind?: AgentNovelSourceRebindPort,
     novel_chapter_upload?: AgentNovelChapterUploadPort,
     novel_chapter_line_upload?: AgentNovelChapterLineUploadPort,
+    novel_metadata_read?: AgentNovelMetadataReadPort,
+    novel_chapter_titles_update?: AgentNovelChapterTitlesUpdatePort,
+    novel_toc_order_update?: AgentNovelTocOrderUpdatePort,
+    novel_volumes_update?: AgentNovelVolumesUpdatePort,
   ): Promise<{
     workspace: AgentWorkspacePort;
     service: AgentService;
@@ -5860,6 +6138,10 @@ describe("AgentService", () => {
       webSearch: web_search,
       termLookup: term_lookup,
       novelChapters: novel_chapters,
+      novelMetadataRead: novel_metadata_read,
+      novelChapterTitlesUpdate: novel_chapter_titles_update,
+      novelTocOrderUpdate: novel_toc_order_update,
+      novelVolumesUpdate: novel_volumes_update,
       novelChapterImport: novel_chapter_import,
       novelChapterRead: novel_chapter_read,
       novelChapterSync: novel_chapter_sync,

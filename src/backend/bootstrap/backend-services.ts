@@ -58,6 +58,7 @@ import { NoveliaCredentialStore } from "../remote/novelia-credential-store";
 import { NovelSourceService } from "../remote/novel-source-service";
 import { RemoteAuthService } from "../remote/remote-auth-service";
 import { RemoteChapterService } from "../remote/remote-chapter-service";
+import { RemoteMetadataService } from "../remote/remote-metadata-service";
 import { RemoteSnapshotStore } from "../remote/remote-snapshot-store";
 import { RemoteWorkspaceSubmissionService } from "../remote/workspace-submission-service";
 import { ProjectFileLock } from "../project/project-file-lock";
@@ -140,6 +141,7 @@ export interface BackendRemoteServices {
   auth: RemoteAuthService;
   sources: NovelSourceService;
   chapters: RemoteChapterService;
+  metadata: RemoteMetadataService;
   workspace: RemoteWorkspaceSubmissionService;
   snapshots: RemoteSnapshotStore;
   projectLock: ProjectFileLock;
@@ -296,6 +298,11 @@ export class BackendServices {
         sources: remote_sources,
         client: novelia_client,
         importer: project_content,
+        refresh_credentials,
+      }),
+      metadata: new RemoteMetadataService({
+        sources: remote_sources,
+        client: novelia_client,
         refresh_credentials,
       }),
       workspace: new RemoteWorkspaceSubmissionService({

@@ -337,6 +337,305 @@ describe("NoveliaClient 网页小说", () => {
   });
 });
 
+describe("NoveliaClient 远程元数据", () => {
+  it("完整读取网页目录，保留分隔项、中文标题与 epoch 秒", async () => {
+    const { client, requests } = create_client(() =>
+      json({
+        titleJp: "作品",
+        titleZh: "作品中文",
+        authors: [
+          { name: "作者", link: null },
+          { name: "作者二", link: "https://example.com/author" },
+        ],
+        type: "连载中",
+        attentions: ["R15"],
+        keywords: ["奇幻"],
+        points: 123,
+        totalCharacters: 456,
+        introductionJp: "序",
+        introductionZh: "序中",
+        toc: [
+          { titleJp: "一", titleZh: "一中文", chapterId: "c1", createAt: 1710000000 },
+          { titleJp: "分卷", titleZh: null, chapterId: null, createAt: null },
+          { titleJp: "二", chapterId: "c2" },
+        ],
+      }),
+    );
+
+    const metadata = await client.read_web_metadata_full(WEB_REF);
+
+    expect(metadata).toEqual({
+      title_jp: "作品",
+      title_zh: "作品中文",
+      authors: [
+        { name: "作者", link: null },
+        { name: "作者二", link: "https://example.com/author" },
+      ],
+      type: "连载中",
+      attentions: ["R15"],
+      keywords: ["奇幻"],
+      points: 123,
+      total_characters: 456,
+      introduction_jp: "序",
+      introduction_zh: "序中",
+      toc: [
+        { title_jp: "一", title_zh: "一中文", chapter_id: "c1", create_at: 1710000000 },
+        { title_jp: "分卷", title_zh: null, chapter_id: null, create_at: null },
+        { title_jp: "二", title_zh: null, chapter_id: "c2", create_at: null },
+      ],
+    });
+    expect(new URL(requests[0]?.url ?? "").pathname).toBe("/api/novel/kakuyomu/123");
+    expect(requests[0]?.init.method).toBe("GET");
+  });
+
+  it("完整读取文库卷元数据，并与已上传卷文件分开返回", async () => {
+    const { client } = create_client(() =>
+      json({
+        title: "文库作品",
+        titleZh: "文库中文",
+        cover: "https://example.com/cover",
+        authors: ["作者"],
+        artists: ["插画"],
+        keywords: ["奇幻"],
+        level: "一般向",
+        introduction: "简介",
+        volumes: [
+          {
+            asin: "B01",
+            title: "第一卷",
+            titleZh: "第一卷 中文",
+            cover: "https://example.com/v1",
+            coverHires: "https://example.com/v1h",
+            publisher: "出版社",
+            imprint: "文库",
+            publishAt: 1710000000,
+          },
+          {
+            asin: "B02",
+            title: "第二卷",
+            titleZh: null,
+            cover: null,
+            coverHires: null,
+            publisher: null,
+            imprint: null,
+            publishAt: null,
+          },
+        ],
+        volumeJp: [{ volumeId: "v1.epub", total: 12, baidu: 1, youdao: 2, gpt: 3, sakura: 4 }],
+      }),
+    );
+
+    const metadata = await client.read_wenku_metadata_full(WENKU_REF);
+
+    expect(metadata).toEqual({
+      title: "文库作品",
+      title_zh: "文库中文",
+      cover: "https://example.com/cover",
+      authors: ["作者"],
+      artists: ["插画"],
+      keywords: ["奇幻"],
+      level: "一般向",
+      introduction: "简介",
+      volumes: [
+        {
+          asin: "B01",
+          title: "第一卷",
+          title_zh: "第一卷 中文",
+          cover: "https://example.com/v1",
+          cover_hires: "https://example.com/v1h",
+          publisher: "出版社",
+          imprint: "文库",
+          publish_at: 1710000000,
+        },
+        {
+          asin: "B02",
+          title: "第二卷",
+          title_zh: null,
+          cover: null,
+          cover_hires: null,
+          publisher: null,
+          imprint: null,
+          publish_at: null,
+        },
+      ],
+      volume_files: [
+        {
+          volume_id: "v1.epub",
+          total: 12,
+          baidu: 1,
+          youdao: 2,
+          gpt: 3,
+          sakura: 4,
+        },
+      ],
+    });
+  });
+
+  it("批量写入网页章节中文标题时只发送 toc 映射", async () => {
+    const { client, requests } = create_client(() => json({}), "secret-token");
+
+    await client.write_web_chapter_titles(WEB_REF, { 一: "一中文", 二: "二中文" });
+
+    expect(new URL(requests[0]?.url ?? "").pathname).toBe(
+      "/api/novel/kakuyomu/123/translate-v2/gpt/metadata",
+    );
+    expect(requests[0]?.init.method).toBe("POST");
+    expect(JSON.parse(String(requests[0]?.init.body))).toEqual({
+      toc: { 一: "一中文", 二: "二中文" },
+    });
+    const headers = requests[0]?.init.headers as Headers;
+    expect(headers.get("content-type")).toBe("application/json");
+    expect(headers.get("authorization")).toBe("Bearer secret-token");
+  });
+
+  it("章节标题写入缺少登录时在请求前失败", async () => {
+    const { client, requests } = create_client(() => json({}));
+
+    await expect(client.write_web_chapter_titles(WEB_REF, { 一: "一中文" })).rejects.toMatchObject({
+      code: "remote.auth_missing",
+    });
+    expect(requests).toHaveLength(0);
+  });
+
+  it("全量写入网页元数据时发送完整 PUT 请求体并转换 createAt", async () => {
+    const { client, requests } = create_client(() => json({}), "secret-token");
+
+    await client.write_web_metadata(WEB_REF, {
+      title_jp: "作品",
+      title_zh: "作品中文",
+      authors: [
+        { name: "作者", link: null },
+        { name: "作者二", link: "https://example.com/author" },
+      ],
+      type: "连载中",
+      attentions: ["R15"],
+      keywords: ["奇幻"],
+      points: 123,
+      total_characters: 456,
+      introduction_jp: "序",
+      introduction_zh: "序中",
+      toc: [
+        { title_jp: "一", title_zh: "一中文", chapter_id: "c1", create_at: 1710000000 },
+        { title_jp: "分卷", title_zh: null, chapter_id: null, create_at: null },
+        { title_jp: "二", title_zh: null, chapter_id: "c2", create_at: null },
+      ],
+    });
+
+    expect(new URL(requests[0]?.url ?? "").pathname).toBe("/api/novel/kakuyomu/123");
+    expect(requests[0]?.init.method).toBe("PUT");
+    expect(JSON.parse(String(requests[0]?.init.body))).toEqual({
+      title: "作品",
+      authors: [
+        { name: "作者", link: null },
+        { name: "作者二", link: "https://example.com/author" },
+      ],
+      type: "连载中",
+      attentions: ["R15"],
+      keywords: ["奇幻"],
+      points: 123,
+      totalCharacters: 456,
+      introduction: "序",
+      toc: [
+        { title: "一", chapterId: "c1", createAt: "2024-03-09T16:00:00.000Z" },
+        { title: "分卷", chapterId: null },
+        { title: "二", chapterId: "c2" },
+      ],
+    });
+    const headers = requests[0]?.init.headers as Headers;
+    expect(headers.get("content-type")).toBe("application/json");
+    expect(headers.get("authorization")).toBe("Bearer secret-token");
+  });
+
+  it("全量写入文库元数据时保留卷字段与顺序", async () => {
+    const { client, requests } = create_client(() => json({}), "secret-token");
+
+    await client.write_wenku_metadata(WENKU_REF, {
+      title: "文库作品",
+      title_zh: "文库中文",
+      cover: "https://example.com/cover",
+      authors: ["作者"],
+      artists: ["插画"],
+      keywords: ["奇幻"],
+      level: "一般向",
+      introduction: "简介",
+      volumes: [
+        {
+          asin: "B02",
+          title: "第二卷",
+          title_zh: null,
+          cover: "https://example.com/v2",
+          cover_hires: null,
+          publisher: null,
+          imprint: null,
+          publish_at: null,
+        },
+        {
+          asin: "B01",
+          title: "第一卷",
+          title_zh: "第一卷 中文",
+          cover: "https://example.com/v1",
+          cover_hires: "https://example.com/v1h",
+          publisher: "出版社",
+          imprint: "文库",
+          publish_at: 1710000000,
+        },
+      ],
+      volume_files: [],
+    });
+
+    expect(new URL(requests[0]?.url ?? "").pathname).toBe("/api/wenku/abc");
+    expect(requests[0]?.init.method).toBe("PUT");
+    expect(JSON.parse(String(requests[0]?.init.body))).toEqual({
+      title: "文库作品",
+      titleZh: "文库中文",
+      cover: "https://example.com/cover",
+      authors: ["作者"],
+      artists: ["插画"],
+      level: "一般向",
+      introduction: "简介",
+      keywords: ["奇幻"],
+      volumes: [
+        {
+          asin: "B02",
+          title: "第二卷",
+          titleZh: null,
+          cover: "https://example.com/v2",
+          coverHires: null,
+          publisher: null,
+          imprint: null,
+          publishAt: null,
+        },
+        {
+          asin: "B01",
+          title: "第一卷",
+          titleZh: "第一卷 中文",
+          cover: "https://example.com/v1",
+          coverHires: "https://example.com/v1h",
+          publisher: "出版社",
+          imprint: "文库",
+          publishAt: 1710000000,
+        },
+      ],
+    });
+  });
+
+  it("文库卷缺少 asin 时归一为远端形状失败", async () => {
+    const { client } = create_client(() =>
+      json({
+        title: "文库作品",
+        titleZh: "",
+        volumes: [{ title: "第一卷", cover: "https://example.com/v1" }],
+        volumeJp: [],
+      }),
+    );
+
+    await expect(client.read_wenku_metadata_full(WENKU_REF)).rejects.toMatchObject({
+      code: "remote.fetch_failed",
+      diagnostic_context: { field: "wenku.volumes[0].asin" },
+    });
+  });
+});
+
 describe("NoveliaClient 工作区", () => {
   const WORKSPACE = {
     titleJp: "作品",

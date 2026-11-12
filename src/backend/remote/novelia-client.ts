@@ -49,6 +49,69 @@ export interface RemoteNovelMetadata {
   volumes: RemoteNovelVolume[]; // 网页小说为空
 }
 
+export interface RemoteWebAuthor {
+  name: string;
+  link: string | null;
+}
+
+/** 网页目录项；`chapter_id` 为 null 表示分隔项，`create_at` 是 epoch 秒。 */
+export interface RemoteWebTocEntry {
+  title_jp: string;
+  title_zh: string | null;
+  chapter_id: string | null;
+  create_at: number | null;
+}
+
+/** 网页元数据的完整事实；编辑工具用 `revision` 校验读到的版本。 */
+export interface RemoteWebMetadataFull {
+  title_jp: string;
+  title_zh: string | null;
+  authors: RemoteWebAuthor[];
+  type: string | null;
+  attentions: string[];
+  keywords: string[];
+  points: number | null;
+  total_characters: number | null;
+  introduction_jp: string;
+  introduction_zh: string | null;
+  toc: RemoteWebTocEntry[];
+}
+
+/** 文库卷元数据；`asin` 是站点编辑接口的卷身份。 */
+export interface RemoteWenkuVolumeMetadata {
+  asin: string;
+  title: string;
+  title_zh: string | null;
+  cover: string | null;
+  cover_hires: string | null;
+  publisher: string | null;
+  imprint: string | null;
+  publish_at: number | null; // epoch 秒
+}
+
+/** 已上传卷文件事实，与卷元数据没有可靠的一一对应键。 */
+export interface RemoteWenkuVolumeFile {
+  volume_id: string;
+  total: number;
+  baidu: number;
+  youdao: number;
+  gpt: number;
+  sakura: number;
+}
+
+export interface RemoteWenkuMetadataFull {
+  title: string;
+  title_zh: string;
+  cover: string | null;
+  authors: string[];
+  artists: string[];
+  keywords: string[];
+  level: string;
+  introduction: string;
+  volumes: RemoteWenkuVolumeMetadata[];
+  volume_files: RemoteWenkuVolumeFile[];
+}
+
 export interface RemoteNovelDownload {
   metadata: RemoteNovelMetadata;
   text: string;
@@ -120,6 +183,137 @@ export class NoveliaClient {
       timeout,
     );
     return this.parse_wenku_metadata(root);
+  }
+
+  /** 读取网页目录的完整事实，保留分隔项、中文标题与绝对位置。 */
+  public async read_web_metadata_full(
+    ref: RemoteNovelRef,
+    signal?: AbortSignal,
+  ): Promise<RemoteWebMetadataFull> {
+    const timeout = this.resolve_deadline(signal, METADATA_TIMEOUT_MS);
+    const root = await this.request_json(
+      ref,
+      `/api/novel/${encodeURIComponent(ref.provider_id)}/${encodeURIComponent(ref.novel_id)}`,
+      "optional",
+      timeout,
+    );
+    return this.parse_web_metadata_full(root);
+  }
+
+  /** 读取文库卷元数据与已上传卷文件；两套事实分开返回，不按下标配对。 */
+  public async read_wenku_metadata_full(
+    ref: RemoteNovelRef,
+    signal?: AbortSignal,
+  ): Promise<RemoteWenkuMetadataFull> {
+    const timeout = this.resolve_deadline(signal, METADATA_TIMEOUT_MS);
+    const root = await this.request_json(
+      ref,
+      `/api/wenku/${encodeURIComponent(ref.novel_id)}`,
+      "optional",
+      timeout,
+    );
+    return this.parse_wenku_metadata_full(root);
+  }
+
+  /**
+   * 批量更新网页章节中文标题。站点按日文标题建映射，重复标题无法只改其中一项；
+   * 调用方必须在写入前排除重复目标。
+   */
+  public async write_web_chapter_titles(
+    ref: RemoteNovelRef,
+    toc: Readonly<Record<string, string>>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const timeout = this.resolve_deadline(signal, METADATA_TIMEOUT_MS);
+    const body = JSON.stringify({ toc } satisfies Record<string, unknown>);
+    const response = await this.request(
+      ref,
+      `/api/novel/${encodeURIComponent(ref.provider_id)}/${encodeURIComponent(ref.novel_id)}/translate-v2/${TRANSLATOR_ID}/metadata`,
+      "required",
+      timeout,
+      "POST",
+      body,
+    );
+    await response.body?.cancel();
+  }
+
+  /**
+   * 全量更新网页元数据；目录数组顺序就是站点顺序。
+   * `titleZh` 不随请求发送，站点按 `titleJp` 预合并并保留现有中文标题。
+   */
+  public async write_web_metadata(
+    ref: RemoteNovelRef,
+    metadata: RemoteWebMetadataFull,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const timeout = this.resolve_deadline(signal, METADATA_TIMEOUT_MS);
+    const body = JSON.stringify({
+      title: metadata.title_jp,
+      authors: metadata.authors.map((author) => ({ name: author.name, link: author.link })),
+      type: metadata.type,
+      attentions: metadata.attentions,
+      keywords: metadata.keywords,
+      points: metadata.points,
+      totalCharacters: metadata.total_characters,
+      introduction: metadata.introduction_jp,
+      toc: metadata.toc.map((entry) => ({
+        title: entry.title_jp,
+        chapterId: entry.chapter_id,
+        ...(entry.create_at === null
+          ? {}
+          : { createAt: new Date(Math.trunc(entry.create_at) * 1_000).toISOString() }),
+      })),
+    } satisfies Record<string, unknown>);
+    const response = await this.request(
+      ref,
+      `/api/novel/${encodeURIComponent(ref.provider_id)}/${encodeURIComponent(ref.novel_id)}`,
+      "required",
+      timeout,
+      "PUT",
+      body,
+    );
+    await response.body?.cancel();
+  }
+
+  /**
+   * 全量更新文库元数据；卷数组顺序就是站点元数据顺序。
+   * 已上传卷文件、卷内章节顺序与 `volumeJp`/`volumeZh` 不在此请求体内。
+   */
+  public async write_wenku_metadata(
+    ref: RemoteNovelRef,
+    metadata: RemoteWenkuMetadataFull,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const timeout = this.resolve_deadline(signal, METADATA_TIMEOUT_MS);
+    const body = JSON.stringify({
+      title: metadata.title,
+      titleZh: metadata.title_zh,
+      cover: metadata.cover,
+      authors: metadata.authors,
+      artists: metadata.artists,
+      level: metadata.level,
+      introduction: metadata.introduction,
+      keywords: metadata.keywords,
+      volumes: metadata.volumes.map((volume) => ({
+        asin: volume.asin,
+        title: volume.title,
+        titleZh: volume.title_zh,
+        cover: volume.cover,
+        coverHires: volume.cover_hires,
+        publisher: volume.publisher,
+        imprint: volume.imprint,
+        publishAt: volume.publish_at,
+      })),
+    } satisfies Record<string, unknown>);
+    const response = await this.request(
+      ref,
+      `/api/wenku/${encodeURIComponent(ref.novel_id)}`,
+      "required",
+      timeout,
+      "PUT",
+      body,
+    );
+    await response.body?.cancel();
   }
 
   /**
@@ -512,6 +706,73 @@ export class NoveliaClient {
     };
   }
 
+  private parse_web_metadata_full(root: Record<string, unknown>): RemoteWebMetadataFull {
+    const toc = require_array(root, "toc", "novel.toc").map((item, index) => {
+      const entry = require_record(item, `novel.toc[${index}]`);
+      return {
+        title_jp: require_string(entry, "titleJp", `novel.toc[${index}]`),
+        title_zh: optional_string(entry, "titleZh", `novel.toc[${index}]`),
+        chapter_id: optional_string(entry, "chapterId", `novel.toc[${index}]`),
+        create_at: optional_number(entry, "createAt", `novel.toc[${index}]`),
+      };
+    });
+    return {
+      title_jp: require_string(root, "titleJp", "novel"),
+      title_zh: optional_string(root, "titleZh", "novel"),
+      authors: optional_record_array(root, "authors", "novel").map((entry, index) => ({
+        name: require_string(entry, "name", `novel.authors[${index}]`),
+        link: optional_string(entry, "link", `novel.authors[${index}]`),
+      })),
+      type: optional_string(root, "type", "novel"),
+      attentions: optional_string_array(root, "attentions", "novel") ?? [],
+      keywords: optional_string_array(root, "keywords", "novel") ?? [],
+      points: optional_number(root, "points", "novel"),
+      total_characters: optional_number(root, "totalCharacters", "novel"),
+      introduction_jp: optional_string(root, "introductionJp", "novel") ?? "",
+      introduction_zh: optional_string(root, "introductionZh", "novel"),
+      toc,
+    };
+  }
+
+  private parse_wenku_metadata_full(root: Record<string, unknown>): RemoteWenkuMetadataFull {
+    const volumes = require_array(root, "volumes", "wenku.volumes").map((item, index) => {
+      const entry = require_record(item, `wenku.volumes[${index}]`);
+      return {
+        asin: require_string(entry, "asin", `wenku.volumes[${index}]`),
+        title: require_string(entry, "title", `wenku.volumes[${index}]`),
+        title_zh: optional_string(entry, "titleZh", `wenku.volumes[${index}]`),
+        cover: optional_string(entry, "cover", `wenku.volumes[${index}]`),
+        cover_hires: optional_string(entry, "coverHires", `wenku.volumes[${index}]`),
+        publisher: optional_string(entry, "publisher", `wenku.volumes[${index}]`),
+        imprint: optional_string(entry, "imprint", `wenku.volumes[${index}]`),
+        publish_at: optional_number(entry, "publishAt", `wenku.volumes[${index}]`),
+      };
+    });
+    const volume_files = require_array(root, "volumeJp", "wenku.volumeJp").map((item, index) => {
+      const entry = require_record(item, `wenku.volumeJp[${index}]`);
+      return {
+        volume_id: require_string(entry, "volumeId", `wenku.volumeJp[${index}]`),
+        total: read_integer(entry, "total", `wenku.volumeJp[${index}]`),
+        baidu: optional_integer(entry, "baidu", `wenku.volumeJp[${index}]`),
+        youdao: optional_integer(entry, "youdao", `wenku.volumeJp[${index}]`),
+        gpt: optional_integer(entry, "gpt", `wenku.volumeJp[${index}]`),
+        sakura: optional_integer(entry, "sakura", `wenku.volumeJp[${index}]`),
+      };
+    });
+    return {
+      title: require_string(root, "title", "wenku"),
+      title_zh: optional_string(root, "titleZh", "wenku") ?? "",
+      cover: optional_string(root, "cover", "wenku"),
+      authors: optional_string_array(root, "authors", "wenku") ?? [],
+      artists: optional_string_array(root, "artists", "wenku") ?? [],
+      keywords: optional_string_array(root, "keywords", "wenku") ?? [],
+      level: optional_string(root, "level", "wenku") ?? "",
+      introduction: optional_string(root, "introduction", "wenku") ?? "",
+      volumes,
+      volume_files,
+    };
+  }
+
   private parse_web_workspace(root: Record<string, unknown>): RemoteWorkspace {
     const toc = require_array(root, "toc", "workspace.toc");
     const chapters: RemoteWorkspaceChapter[] = [];
@@ -549,7 +810,7 @@ export class NoveliaClient {
     path: string,
     auth: "required" | "optional",
     signal: AbortSignal,
-    method: "GET" | "POST" = "GET",
+    method: "GET" | "POST" | "PUT" = "GET",
   ): Promise<Record<string, unknown>> {
     const response = await this.request(ref, path, auth, signal, method);
     const content_type = response.headers.get("content-type") ?? "";
@@ -582,7 +843,7 @@ export class NoveliaClient {
     path: string,
     auth: "required" | "optional",
     signal: AbortSignal,
-    method: "GET" | "POST" = "GET",
+    method: "GET" | "POST" | "PUT" = "GET",
     body?: string,
   ): Promise<Response> {
     signal.throwIfAborted();
@@ -842,6 +1103,40 @@ function optional_string(
   if (value === undefined || value === null) return null;
   if (typeof value !== "string") throw invalid_shape(`${field}.${key}`);
   return value;
+}
+
+function optional_number(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+): number | null {
+  const value = record[key];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw invalid_shape(`${field}.${key}`);
+  }
+  return value;
+}
+
+function optional_integer(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+  fallback = 0,
+): number {
+  const value = optional_number(record, key, field);
+  return value === null ? fallback : Math.max(0, Math.trunc(value));
+}
+
+function optional_record_array(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+): Record<string, unknown>[] {
+  const value = record[key];
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw invalid_shape(`${field}.${key}`);
+  return value.map((entry, index) => require_record(entry, `${field}.${key}[${index}]`));
 }
 
 function require_array(record: Record<string, unknown>, key: string, field: string): unknown[] {
