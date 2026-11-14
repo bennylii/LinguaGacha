@@ -507,7 +507,7 @@ export function RemotePage(): JSX.Element {
         <p className="remote-page__subtitle">{t("remote_page.subtitle")}</p>
       </header>
 
-      <Card variant="panel">
+      <Card variant="panel" className="remote-page__card">
         <CardHeader>
           <CardTitle>{t("remote_page.auth.title")}</CardTitle>
           <CardDescription>{t("remote_page.auth.description")}</CardDescription>
@@ -684,7 +684,7 @@ export function RemotePage(): JSX.Element {
         </CardContent>
       </Card>
 
-      <Card variant="panel">
+      <Card variant="panel" className="remote-page__card">
         <CardHeader>
           <CardTitle>{t("remote_page.source.title")}</CardTitle>
           <CardDescription>{t("remote_page.source.description")}</CardDescription>
@@ -939,7 +939,7 @@ export function RemotePage(): JSX.Element {
         </CardContent>
       </Card>
 
-      <Card variant="panel">
+      <Card variant="panel" className="remote-page__card">
         <CardHeader>
           <CardTitle>{t("remote_page.workspace.title")}</CardTitle>
           <CardDescription>{t("remote_page.workspace.description")}</CardDescription>

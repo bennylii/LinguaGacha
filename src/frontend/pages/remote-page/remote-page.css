@@ -8,6 +8,19 @@
   padding-bottom: 32px;
 }
 
+/*
+ * 本页根容器同时是 .page-shell（display:flex; flex-direction:column; height:100%; overflow-y:auto），
+ * 三张卡片是它的 flex 子项；.card-surface 又带 overflow:hidden。
+ * 按 Flexbox automatic minimum size，overflow≠visible 的子项 min-height:auto 解析为 0，
+ * 默认 flex-shrink:1 会在逻辑视口变矮（高 DPI / 大缩放 / 大字体）时把卡片压扁、
+ * 卡内底部按钮被 overflow:hidden 裁掉；压扁后总高恰好等于容器高，滚动条也不会出现。
+ * 锁 flex-shrink 让卡片保持内容自然高度，超出的部分交给 .page-shell 滚动，按钮始终可达。
+ * 视口足够高时卡片本就不收缩，此规则不改变该情况下的视觉。
+ */
+.remote-page__card {
+  flex-shrink: 0;
+}
+
 .remote-page__header {
   display: flex;
   flex-direction: column;
