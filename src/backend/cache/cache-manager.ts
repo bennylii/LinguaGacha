@@ -1,5 +1,6 @@
 import type { PDFSummary } from "../../shared/pdf";
 import { AppError } from "../../shared/error";
+import { normalize_item_name_field } from "../../domain/item";
 import type { ProjectDatabase } from "../database/database-operations";
 import type { LogManager } from "../log/log-manager";
 import {
@@ -15,13 +16,15 @@ import {
   DEFAULT_PROJECT_LANGUAGE_SETTINGS,
   type ProjectLanguageSettings,
 } from "../../domain/project-settings";
-import { createProofreadingReader } from "../../shared/proofreading/proofreading-reader";
+import type { ProofreadingTextSource } from "../../shared/proofreading/proofreading-types";
 import type { ProjectDataSectionRevisions } from "../../shared/project-event";
 import type { CacheFreshness, CacheReadPort, CacheSnapshot } from "./cache-types";
 import { FileCache } from "./file-cache";
 import { ItemCache } from "./item-cache";
 import { ProofreadingCache } from "./proofreading-cache";
 import { QualityRuleStatisticsCache } from "./quality-rule-statistics-cache";
+import { ProofreadingQuerySession } from "../database/proofreading-query-session";
+import { default_native_fs, type NativeFs } from "../../native/native-fs";
 
 /**
  * 数据块缓存只隔离顶层对象，嵌套 JSON 按不可变值使用。
@@ -93,13 +96,44 @@ export class CacheManager implements CacheReadPort {
     database: ProjectDatabase;
     logManager: Pick<LogManager, "warning" | "error"> | null;
     workerClient: ComputeWorkerClient;
+    queryCacheRootDir?: () => string | null; // 生产组合根提供会话根；测试缺省使用内存会话。
+    nativeFs?: NativeFs;
   }) {
     this.database = options.database;
     this.log_manager = options.logManager;
+    const native_fs = options.nativeFs ?? default_native_fs;
+    const text_source: ProofreadingTextSource = {
+      // 正文只在窗口、搜索、排序和上下文组装时读取；评估修订前进后拒绝混用旧评估。
+      readItemText: (item_id, identity) => {
+        const revisions = this.readSectionRevisions();
+        if (
+          this.project_path !== identity.projectId ||
+          Number(revisions.items ?? 0) !== identity.revisions.items
+        ) {
+          throw new AppError("request.validation_failed", {
+            diagnostic_context: { reason: "stale_proofreading_text", item_id },
+          });
+        }
+        const item = this.items.readItem(item_id);
+        if (item === null) return null;
+        return {
+          src: item.src,
+          dst: item.dst,
+          name_src: normalize_item_name_field(item.name_src),
+          name_dst: normalize_item_name_field(item.name_dst),
+        };
+      },
+    };
     this.proofreading = new ProofreadingCache({
       cache: this,
       workerClient: options.workerClient,
-      reader: createProofreadingReader(),
+      createQueryPort: () =>
+        ProofreadingQuerySession.create({
+          root_dir: options.queryCacheRootDir?.() ?? null,
+          native_fs,
+          text_source,
+          read_files: () => this.files.readFileEntries(),
+        }),
       readPages: (projectPath) => this.database.read_pdf_documents(projectPath),
     });
     this.qualityStatistics = new QualityRuleStatisticsCache({
@@ -155,6 +189,13 @@ export class CacheManager implements CacheReadPort {
     this.qualityStatistics.clear();
     this.proofreading.clearProject(project_path);
     this.section_revisions = {};
+  }
+
+  /**
+   * 组合根关闭时释放校对查询会话；数据库与 worker 由外层负责。
+   */
+  public async dispose(): Promise<void> {
+    await this.proofreading.dispose();
   }
 
   /**

@@ -30,7 +30,11 @@ describe("Compute worker entry", () => {
     const harness = install_worker_threads_mock<ComputeWorkerIncomingMessage>();
     const task = create_task();
     const run_compute_worker_task = vi.fn(async () => ({ phase: "current" }));
-    vi.doMock("./compute-worker-task", () => ({ run_compute_worker_task }));
+    vi.doMock("./compute-worker-task", () => ({
+      ComputeWorkerTaskRunner: class {
+        run = run_compute_worker_task;
+      },
+    }));
 
     await import("./compute-worker-entry");
     harness.emit({ id: "task-1", type: "run", task });
@@ -49,7 +53,11 @@ describe("Compute worker entry", () => {
     const task = create_task();
     const task_completion = Promise.withResolvers<Record<string, unknown>>();
     const run_compute_worker_task = vi.fn(() => task_completion.promise);
-    vi.doMock("./compute-worker-task", () => ({ run_compute_worker_task }));
+    vi.doMock("./compute-worker-task", () => ({
+      ComputeWorkerTaskRunner: class {
+        run = run_compute_worker_task;
+      },
+    }));
 
     await import("./compute-worker-entry");
     harness.emit({ id: "task-2", type: "run", task });
@@ -76,7 +84,11 @@ describe("Compute worker entry", () => {
     const harness = install_worker_threads_mock<ComputeWorkerIncomingMessage>();
     const task = create_task();
     const run_compute_worker_task = vi.fn(async () => ({ phase: "current" }));
-    vi.doMock("./compute-worker-task", () => ({ run_compute_worker_task }));
+    vi.doMock("./compute-worker-task", () => ({
+      ComputeWorkerTaskRunner: class {
+        run = run_compute_worker_task;
+      },
+    }));
 
     await import("./compute-worker-entry");
     harness.emit({ id: "reused-id", type: "run", task });

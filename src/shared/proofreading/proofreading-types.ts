@@ -123,8 +123,36 @@ export type ProofreadingItemRecord = ProofreadingFileRef & {
 /** worker 只返回计算事实，原始字段由发起计算时的不可变快照提供。 */
 export type ProofreadingEvaluation = Pick<ProofreadingItem, "warnings" | "glossary_applications">;
 
-/** 单条运行态同时拥有原始字段和评估结果，不保存展示文本副本。 */
-export type ProofreadingEvaluatedItem = ProofreadingItemRecord & ProofreadingEvaluation;
+/** reader 常驻记录只保留定位、状态和评估事实，正文由窄源端口按需读取。 */
+export type ProofreadingEvaluatedRecord = ProofreadingFileRef &
+  ProofreadingEvaluation & {
+    item_id: number;
+    row_number: number;
+    status: string;
+    file_type: string;
+    source_blank: boolean;
+  };
+
+/** 源端口返回校对所需的正文和姓名，不重复携带定位或评估字段。 */
+export type ProofreadingItemText = Pick<ProofreadingItem, "src" | "dst" | "name_src" | "name_dst">;
+
+export type ProofreadingRevisions = {
+  files: number;
+  items: number;
+  quality: number;
+  proofreading: number;
+  pdf?: number;
+};
+
+/** 同步窄源端口用评估修订校验正文，源前进而评估未发布时拒绝混读。 */
+export type ProofreadingTextIdentity = {
+  projectId: string;
+  revisions: ProofreadingRevisions;
+};
+
+export type ProofreadingTextSource = {
+  readItemText(item_id: number, identity: ProofreadingTextIdentity): ProofreadingItemText | null;
+};
 
 // 上下文视图只跨层传输连续阅读需要的字段，不携带列表警告和压缩投影。
 export type ProofreadingContextItem = {
@@ -276,6 +304,13 @@ export function build_proofreading_warning_summary(
       count_by_code.set(code, (count_by_code.get(code) ?? 0) + 1);
     });
   });
+  return build_proofreading_warning_summary_from_counts(count_by_code);
+}
+
+/** 已按条目去重的警告类型计数，供内存 reader 与查询缓存共用同一输出顺序。 */
+export function build_proofreading_warning_summary_from_counts(
+  count_by_code: ReadonlyMap<string, number>,
+): ProofreadingWarningSummary {
   const entries = PROOFREADING_WARNING_CODES.flatMap((code) => {
     const count = count_by_code.get(code) ?? 0;
     return count === 0 ? [] : [{ code, count }];

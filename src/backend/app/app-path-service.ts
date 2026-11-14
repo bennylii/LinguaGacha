@@ -20,6 +20,7 @@ const BERSERKER_DIR_NAME = "berserker";
 const SKILLS_DIR_NAME = "skills";
 const AGENT_WORKSPACE_DIR_NAME = "workspace";
 const LOG_DIR_NAME = "log";
+const QUERY_CACHE_DIR_NAME = "query-cache";
 const TEMPLATE_DIR_NAME = "template";
 const PRESET_DIR_NAME = "preset";
 const VERSION_FILE_NAME = "version.txt";
@@ -160,6 +161,13 @@ export class AppPathService {
    */
   public get_log_dir(): string {
     return path.join(this.get_data_root(), LOG_DIR_NAME);
+  }
+
+  /**
+   * 返回校对查询会话父目录；会话在各自独占子目录内持有 SQLite 与 TEMP。
+   */
+  public get_query_cache_root_dir(): string {
+    return path.join(this.get_data_root(), QUERY_CACHE_DIR_NAME);
   }
 
   /**

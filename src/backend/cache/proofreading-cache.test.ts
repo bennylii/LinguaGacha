@@ -2,13 +2,13 @@ import { create_empty_project_prompts } from "../../domain/prompt";
 import { create_empty_quality_rule_block } from "../project/project-data-reader";
 import { describe, expect, it, vi } from "vitest";
 
-import type { ProjectItemPublicRecord } from "../../domain/item";
-import type { ComputeWorkerClient } from "../worker/compute-worker-client";
+import { normalize_item_name_field, type ProjectItemPublicRecord } from "../../domain/item";
+import { ComputeWorkerClient } from "../worker/compute-worker-client";
 import {
   createProofreadingReader,
-  evaluateProofreadingSlice,
-  type ProofreadingSyncInput,
+  type ProofreadingSyncHeader,
 } from "../../shared/proofreading/proofreading-reader";
+import { AppError } from "../../shared/error";
 import type { CacheReadPort } from "./cache-types";
 
 import { ProofreadingCache } from "./proofreading-cache";
@@ -56,6 +56,11 @@ function create_cache_read_port(options: {
     readSectionRevisions: () => revisions,
     items: {
       readItems: () => items,
+      readBatches: (budget, project) => {
+        const cache = new ItemCache();
+        cache.replace(items);
+        return cache.readBatches(budget, project);
+      },
       readItem: (itemId: number) => {
         const item = items.find((entry) => entry.item_id === itemId);
         return item === undefined ? null : { ...item };
@@ -96,25 +101,43 @@ function create_cache_read_port(options: {
   };
 }
 
-// 记录 proofreading_sync 输入，并用真实 list reader 评估 worker 返回值。
+/** reader 从测试缓存按评估修订读取正文，源前进时拒绝混读。 */
+function create_test_reader(cache: CacheReadPort) {
+  return createProofreadingReader({
+    text_source: {
+      readItemText: (item_id, identity) => {
+        const revisions = cache.readSectionRevisions();
+        if (Number(revisions.items ?? 0) !== identity.revisions.items) {
+          throw new AppError("request.validation_failed", {
+            diagnostic_context: { reason: "stale_proofreading_text", item_id },
+          });
+        }
+        const item = cache.items.readItem(item_id);
+        if (item === null) return null;
+        return {
+          src: item.src,
+          dst: item.dst,
+          name_src: normalize_item_name_field(item.name_src),
+          name_dst: normalize_item_name_field(item.name_dst),
+        };
+      },
+    },
+  });
+}
+
+// 仅记录轻量作业头；批次状态机、评估与收尾走真实 in_process 执行器。
 function create_worker(before_sync?: () => Promise<void>): ComputeWorkerClient & {
-  sync_inputs: ProofreadingSyncInput[];
+  sync_inputs: ProofreadingSyncHeader[];
 } {
-  const sync_inputs: ProofreadingSyncInput[] = [];
-  return {
-    sync_inputs,
-    run: vi.fn(async (task: { type: string; input: ProofreadingSyncInput }) => {
-      if (task.type !== "proofreading_sync") {
-        throw new Error(`测试未实现 task：${task.type}`);
-      }
-      await before_sync?.();
-      sync_inputs.push(task.input);
-      return evaluateProofreadingSlice(task.input);
-    }),
-    dispose: vi.fn(async () => undefined),
-  } as unknown as ComputeWorkerClient & {
-    sync_inputs: ProofreadingSyncInput[];
-  };
+  const sync_inputs: ProofreadingSyncHeader[] = [];
+  const client = new ComputeWorkerClient({ execution: { kind: "in_process" } });
+  const run = client.runProofreading.bind(client);
+  vi.spyOn(client, "runProofreading").mockImplementation(async (job) => {
+    await before_sync?.();
+    sync_inputs.push(job.header);
+    await run(job);
+  });
+  return Object.assign(client, { sync_inputs });
 }
 
 // 生成规范行增量，用例只覆盖需要验证的字段。
@@ -134,6 +157,223 @@ function create_delta_change(
 }
 
 describe("ProofreadingCache", () => {
+  it("冷同步不读全量数组，同身份合并且 reader 吸收前最多一批在途", async () => {
+    const items = Array.from({ length: 20_001 }, (_, index) =>
+      create_cache_item({ item_id: index + 1, row_number: index + 1 }),
+    );
+    const storage = new ItemCache();
+    storage.replace(items);
+    const read_all = vi.spyOn(storage, "readItems").mockImplementation(() => {
+      throw new Error("Full reads are forbidden in sync.");
+    });
+    const worker = new ComputeWorkerClient({ execution: { kind: "in_process" } });
+    const run = worker.runProofreading.bind(worker);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const sizes: number[] = [];
+    vi.spyOn(worker, "runProofreading").mockImplementation((job) =>
+      run({
+        ...job,
+        accept: async (batch, result) => {
+          await job.accept(batch, result);
+          sizes.push(batch.length);
+          if (sizes.length === 1) {
+            entered.resolve();
+            await release.promise;
+          }
+        },
+      }),
+    );
+    const cache = { ...create_cache_read_port({ items }), items: storage };
+    const reader = create_test_reader(cache);
+    const service = new ProofreadingCache({
+      cache,
+      workerClient: worker,
+      queryPort: reader,
+      readPages: async () => [],
+    });
+    const first = service.sync();
+    const second = service.sync();
+    try {
+      await entered.promise;
+      expect(sizes).toEqual([20_000]);
+      expect(reader.read_items_by_row_ids({ row_ids: ["1"] })).toEqual([]);
+      service.clearProject("E:/Project/other.lg");
+      const third = service.sync();
+      release.resolve();
+      const [a, b, c] = await Promise.all([first, second, third]);
+      expect(a).toEqual(b);
+      expect(c).toEqual(a);
+      expect(sizes).toEqual([20_000, 1]);
+      expect(worker.runProofreading).toHaveBeenCalledOnce();
+      expect(read_all).not.toHaveBeenCalled();
+      expect((await service.itemsByRowIds({ row_ids: ["1", "20001"] })).data).toHaveLength(2);
+      expect(worker.runProofreading).toHaveBeenCalledOnce();
+    } finally {
+      release.resolve();
+      await worker.dispose();
+    }
+  });
+
+  it("构建中提交撤销旧批次，收尾完成后才能启动新构建，最终只发布新修订", async () => {
+    const items = [create_cache_item()];
+    const revisions = { files: 1, items: 1, quality: 1, proofreading: 0 };
+    const storage = new ItemCache();
+    storage.replace(items);
+    const worker = new ComputeWorkerClient({ execution: { kind: "in_process" } });
+    const run = worker.runProofreading.bind(worker);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let jobs = 0;
+    vi.spyOn(worker, "runProofreading").mockImplementation((job) => {
+      jobs++;
+      return run({
+        ...job,
+        accept: async (batch, result) => {
+          await job.accept(batch, result);
+          if (jobs === 1) {
+            entered.resolve();
+            await release.promise;
+          }
+        },
+      });
+    });
+    const cache = { ...create_cache_read_port({ items, revisions }), items: storage };
+    const reader = create_test_reader(cache);
+    const service = new ProofreadingCache({
+      cache,
+      workerClient: worker,
+      queryPort: reader,
+      readPages: async () => [],
+    });
+    const old = service.sync();
+    const rejected = expect(old).rejects.toMatchObject({ code: "runtime.cancelled" });
+    try {
+      await entered.promise;
+      revisions.items++;
+      const records = [create_cache_item({ dst: "生命值" })];
+      storage.applyChange({ mode: "delta", records });
+      service.applyChange({
+        ...create_delta_change({ items: { mode: "delta", records } }),
+        sectionRevisions: revisions,
+      });
+      const current = service.sync();
+      expect(jobs).toBe(1);
+      expect(reader.read_items_by_row_ids({ row_ids: ["1"] })).toEqual([]);
+      release.resolve();
+      await rejected;
+      expect((await current).data.revisions.items).toBe(2);
+      expect(jobs).toBe(2);
+      expect((await service.itemsByRowIds({ row_ids: ["1"] })).data).toMatchObject([
+        { dst: "生命值" },
+      ]);
+    } finally {
+      release.resolve();
+      await worker.dispose();
+    }
+  });
+
+  it("错误评估批次不发布半状态，失败后可按原入口重新构建", async () => {
+    const worker = new ComputeWorkerClient({ execution: { kind: "in_process" } });
+    const run = worker.runProofreading.bind(worker);
+    vi.spyOn(worker, "runProofreading").mockImplementationOnce((job) =>
+      run({ ...job, accept: (items) => job.accept(items, { evaluations: [] }) }),
+    );
+    const cache = create_cache_read_port({});
+    const reader = create_test_reader(cache);
+    const service = new ProofreadingCache({
+      cache,
+      workerClient: worker,
+      queryPort: reader,
+      readPages: async () => [],
+    });
+    try {
+      await expect(service.sync()).rejects.toMatchObject({ code: "runtime.internal_invariant" });
+      expect(reader.read_items_by_row_ids({ row_ids: ["1"] })).toEqual([]);
+      await service.sync();
+      expect(reader.read_items_by_row_ids({ row_ids: ["1"] })).toHaveLength(1);
+    } finally {
+      await worker.dispose();
+    }
+  });
+
+  it.each(["project", "epoch", "clear"] as const)(
+    "吸收完成但尚未发布时 %s 变化不能发布旧构建",
+    async (change) => {
+      const port = create_cache_read_port({});
+      const snapshot = port.snapshot();
+      port.snapshot = () => ({ ...snapshot });
+      const worker = new ComputeWorkerClient({ execution: { kind: "in_process" } });
+      const run = worker.runProofreading.bind(worker);
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      vi.spyOn(worker, "runProofreading").mockImplementationOnce((job) =>
+        run({
+          ...job,
+          accept: async (items, result) => {
+            await job.accept(items, result);
+            entered.resolve();
+            await release.promise;
+          },
+        }),
+      );
+      const reader = create_test_reader(port);
+      const service = new ProofreadingCache({
+        cache: port,
+        workerClient: worker,
+        queryPort: reader,
+        readPages: async () => [],
+      });
+      const pending = service.sync();
+      const rejected = expect(pending).rejects.toThrow();
+      try {
+        await entered.promise;
+        if (change === "project") snapshot.projectPath = "E:/Project/new.lg";
+        else if (change === "epoch") snapshot.epoch++;
+        else service.clearProject();
+        release.resolve();
+        await rejected;
+        expect(reader.read_items_by_row_ids({ row_ids: ["1"] })).toEqual([]);
+        expect((await service.sync()).data.projectId).toBe(snapshot.projectPath);
+        expect(reader.read_items_by_row_ids({ row_ids: ["1"] })).toHaveLength(1);
+      } finally {
+        release.resolve();
+        await worker.dispose();
+      }
+    },
+  );
+
+  it("实际文件判定上下文变化撤销文本同步，纯文件重排仍复用", async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const worker = create_worker(async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    const port = create_cache_read_port({});
+    let file_type = "TXT";
+    port.files.readFileEntries = () => [{ rel_path: "script.txt", file_type, sort_index: 0 }];
+    const service = new ProofreadingCache({
+      cache: port,
+      workerClient: worker,
+      queryPort: create_test_reader(port),
+      readPages: async () => [],
+    });
+    const old = service.sync();
+    const rejected = expect(old).rejects.toMatchObject({ code: "request.validation_failed" });
+    try {
+      await entered.promise;
+      file_type = "RENPY";
+      release.resolve();
+      await rejected;
+      await service.sync();
+      expect(worker.runProofreading).toHaveBeenCalledTimes(2);
+    } finally {
+      release.resolve();
+      await worker.dispose();
+    }
+  });
+
   it("完整条目保留所有字段，隔离嵌套引用且不启动质量评估", () => {
     const extra_field = { nested: { values: [1, false, null, "", '{"nested":true}'] } };
     const item = create_cache_item({
@@ -144,11 +384,12 @@ describe("ProofreadingCache", () => {
     });
     const expected_item = structuredClone(item); // 查看结果被修改后，预期仍保留原始缓存事实。
     const worker = create_worker();
+    const cache_port = create_cache_read_port({ items: [item] });
     const cache = new ProofreadingCache({
       readPages: async () => [],
-      cache: create_cache_read_port({ items: [item] }),
+      cache: cache_port,
       workerClient: worker,
-      reader: createProofreadingReader(),
+      queryPort: create_test_reader(cache_port),
     });
     const result = cache.rawItem(1);
     expect(result).toEqual({
@@ -164,7 +405,7 @@ describe("ProofreadingCache", () => {
         diagnostic_context: { reason: "proofreading_item_not_found", item_id: 2 },
       }),
     );
-    expect(worker.run).not.toHaveBeenCalled();
+    expect(worker.runProofreading).not.toHaveBeenCalled();
   });
 
   it("完整条目读取后采集恢复后的工程修订", () => {
@@ -174,22 +415,28 @@ describe("ProofreadingCache", () => {
     });
     items.replace([create_cache_item()]);
     const cache_port = create_cache_read_port({ revisions });
+    const effective_port = {
+      ...cache_port,
+      items,
+      snapshot: () => structuredClone(cache_port.snapshot()),
+    };
     const cache = new ProofreadingCache({
       readPages: async () => [],
-      cache: { ...cache_port, items, snapshot: () => structuredClone(cache_port.snapshot()) },
+      cache: effective_port,
       workerClient: create_worker(),
-      reader: createProofreadingReader(),
+      queryPort: create_test_reader(effective_port),
     });
     expect(cache.rawItem(1).sectionRevisions).toEqual({ items: 9 });
   });
 
   it("同一工程身份下只执行一次 sync task 并用本地 reader 查询", async () => {
     const worker = create_worker();
+    const cache_port = create_cache_read_port({});
     const cache = new ProofreadingCache({
       readPages: async () => [],
-      cache: create_cache_read_port({}),
+      cache: cache_port,
       workerClient: worker,
-      reader: createProofreadingReader(),
+      queryPort: create_test_reader(cache_port),
     });
 
     const sync = await cache.sync();
@@ -209,7 +456,7 @@ describe("ProofreadingCache", () => {
       limit: 20,
     });
 
-    expect(worker.run).toHaveBeenCalledTimes(1);
+    expect(worker.runProofreading).toHaveBeenCalledTimes(1);
     expect(worker.sync_inputs[0]).toMatchObject({
       projectId: "E:/Project/demo.lg",
       processingConfig: {
@@ -243,7 +490,7 @@ describe("ProofreadingCache", () => {
       readPages: async () => [],
       cache: cache_port,
       workerClient: worker,
-      reader: createProofreadingReader(),
+      queryPort: create_test_reader(cache_port),
     });
 
     const sync = await cache.sync();
@@ -257,7 +504,7 @@ describe("ProofreadingCache", () => {
     await cache.rowIndex({ view_id: view.data.view_id, row_id: "1" });
     await cache.window({ view_id: view.data.view_id, start: 0, count: 10 });
 
-    expect(read_items).toHaveBeenCalledTimes(1);
+    expect(read_items).not.toHaveBeenCalled();
   });
 
   it.each<{
@@ -340,7 +587,7 @@ describe("ProofreadingCache", () => {
         readPages: async () => [],
         cache: cache_port,
         workerClient: worker,
-        reader: createProofreadingReader(),
+        queryPort: create_test_reader(cache_port),
       });
 
       const rows = await cache.itemsByRowIds({ row_ids: ["1"] });
@@ -371,11 +618,12 @@ describe("ProofreadingCache", () => {
       source_language: "JA",
       target_language: "ZH",
     };
+    const cache_port = create_cache_read_port({ revisions, languages });
     const cache = new ProofreadingCache({
       readPages: async () => [],
-      cache: create_cache_read_port({ revisions, languages }),
+      cache: cache_port,
       workerClient: worker,
-      reader: createProofreadingReader(),
+      queryPort: create_test_reader(cache_port),
     });
 
     await cache.sync();
@@ -384,7 +632,7 @@ describe("ProofreadingCache", () => {
     languages.target_language = "EN";
     await cache.sync();
 
-    expect(worker.run).toHaveBeenCalledTimes(2);
+    expect(worker.runProofreading).toHaveBeenCalledTimes(2);
     expect(
       worker.sync_inputs.map((input) => [
         input.revisions.files,
@@ -398,11 +646,12 @@ describe("ProofreadingCache", () => {
 
   it("只清理匹配工程或当前校对缓存", async () => {
     const worker = create_worker();
+    const cache_port = create_cache_read_port({});
     const cache = new ProofreadingCache({
       readPages: async () => [],
-      cache: create_cache_read_port({}),
+      cache: cache_port,
       workerClient: worker,
-      reader: createProofreadingReader(),
+      queryPort: create_test_reader(cache_port),
     });
     await cache.sync();
 
@@ -413,7 +662,7 @@ describe("ProofreadingCache", () => {
     await cache.clearProject();
     await cache.sync();
 
-    expect(worker.run).toHaveBeenCalledTimes(3);
+    expect(worker.runProofreading).toHaveBeenCalledTimes(3);
   });
 
   it("已同步后 item 增量会应用到本地校对列表运行态", async () => {
@@ -425,11 +674,12 @@ describe("ProofreadingCache", () => {
         dst: "HP",
       }),
     ];
+    const cache_port = create_cache_read_port({ revisions, items });
     const cache = new ProofreadingCache({
       readPages: async () => [],
-      cache: create_cache_read_port({ revisions, items }),
+      cache: cache_port,
       workerClient: worker,
-      reader: createProofreadingReader(),
+      queryPort: create_test_reader(cache_port),
     });
     const sync = await cache.sync();
     const view = await cache.list({
@@ -457,7 +707,7 @@ describe("ProofreadingCache", () => {
     });
     const old_window = await cache.window({ view_id: view.data.view_id, start: 0, count: 10 });
 
-    expect(worker.run).toHaveBeenCalledTimes(1);
+    expect(worker.runProofreading).toHaveBeenCalledTimes(1);
     expect(next_sync.data.revisions.items).toBe(2);
     expect(rows.data).toMatchObject([{ item_id: 1, dst: "生命值" }]);
     expect(warnings.data).toMatchObject({ total_item_count: 0, items: [] });
@@ -483,11 +733,12 @@ describe("ProofreadingCache", () => {
         status: "NONE",
       }),
     ];
+    const cache_port = create_cache_read_port({ revisions, items });
     const cache = new ProofreadingCache({
       readPages: async () => [],
-      cache: create_cache_read_port({ revisions, items }),
+      cache: cache_port,
       workerClient: worker,
-      reader: createProofreadingReader(),
+      queryPort: create_test_reader(cache_port),
     });
     const sync = await cache.sync();
     const view = await cache.list({
@@ -517,7 +768,7 @@ describe("ProofreadingCache", () => {
       count: 10,
     });
 
-    expect(worker.run).toHaveBeenCalledTimes(1);
+    expect(worker.runProofreading).toHaveBeenCalledTimes(1);
     expect(window.data.rows.map((row) => row.row_id)).toEqual(["1", "2"]);
     expect(window.data.rows.filter((row) => row.kind === "item")[1]?.item).toMatchObject({
       item_id: 2,
@@ -526,14 +777,39 @@ describe("ProofreadingCache", () => {
     });
   });
 
+  it("评估修订前进而正文尚未同步时拒绝混读旧文本", async () => {
+    const revisions = { files: 1, items: 1, quality: 1, proofreading: 0 };
+    const cache_port = create_cache_read_port({ revisions });
+    const reader = create_test_reader(cache_port);
+    const service = new ProofreadingCache({
+      readPages: async () => [],
+      cache: cache_port,
+      workerClient: create_worker(),
+      queryPort: reader,
+    });
+    await service.sync();
+    revisions.items = 2;
+
+    expect(() => reader.read_items_by_row_ids({ row_ids: ["1"] })).toThrow(
+      expect.objectContaining({
+        code: "request.validation_failed",
+        diagnostic_context: { reason: "stale_proofreading_text", item_id: 1 },
+      }),
+    );
+
+    await service.sync();
+    expect(reader.read_items_by_row_ids({ row_ids: ["1"] })).toHaveLength(1);
+  });
+
   it("quality 变化会失效已同步的文本评估", async () => {
     const worker = create_worker();
     const revisions = { files: 1, items: 1, quality: 1, proofreading: 0 };
+    const cache_port = create_cache_read_port({ revisions });
     const cache = new ProofreadingCache({
       readPages: async () => [],
-      cache: create_cache_read_port({ revisions }),
+      cache: cache_port,
       workerClient: worker,
-      reader: createProofreadingReader(),
+      queryPort: create_test_reader(cache_port),
     });
     await cache.sync();
     revisions.quality = 2;
@@ -546,7 +822,112 @@ describe("ProofreadingCache", () => {
     });
     await cache.sync();
 
-    expect(worker.run).toHaveBeenCalledTimes(2);
+    expect(worker.runProofreading).toHaveBeenCalledTimes(2);
+  });
+
+  it("真实 ItemCache 的投影保留姓名与内部路径，完整构建与增量一致", async () => {
+    const initial_item = create_cache_item({
+      file_path: "game.json",
+      file_type: "RPGMAKER_MV_MZ",
+      src: "HP",
+      dst: "HP",
+      name_src: ["角色", "旁白"],
+      name_dst: ["角色", "旁白"],
+      extra_field: {
+        rpgmaker_mv_mz: {
+          internal_file_path: "data/Actors.json",
+          usage: "text",
+          location: { kind: "field", path: [1, "name"] },
+          private_blob: "宽元数据".repeat(512),
+        },
+      },
+      tag: "private tag",
+      skip_internal_filter: true,
+    });
+    const updated_item = {
+      ...initial_item,
+      dst: "生命值",
+      name_dst: ["Role", "Narration"],
+    };
+    const revisions = { files: 1, items: 1, quality: 1, proofreading: 0 };
+    const storage = new ItemCache();
+    storage.replace([initial_item]);
+    const port = create_cache_read_port({ revisions, items: [initial_item] });
+    port.files.readFileEntries = () => [
+      { rel_path: "game.json", file_type: "RPGMAKER_MV_MZ", sort_index: 0 },
+    ];
+    const worker = create_worker();
+    const effective_port = { ...port, items: storage };
+    const service = new ProofreadingCache({
+      readPages: async () => [],
+      cache: effective_port,
+      workerClient: worker,
+      queryPort: create_test_reader(effective_port),
+    });
+
+    const sync = await service.sync();
+    const view = await service.list({
+      filters: sync.data.defaultFilters,
+      keyword: "",
+      scope: "all",
+      is_regex: false,
+      sort_state: null,
+    });
+    const warnings = await service.warnings({
+      warning_types: [...PROOFREADING_WARNING_CODES],
+      keywords: [],
+      scope: "all",
+      offset: 0,
+      limit: 20,
+    });
+    expect(view.data.window_rows[0]).toMatchObject({
+      kind: "item",
+      item: {
+        item_id: 1,
+        name_src: ["角色", "旁白"],
+        name_dst: ["角色", "旁白"],
+        internal_file_path: "data/Actors.json",
+      },
+    });
+    expect(warnings.data.total_item_count).toBe(1);
+    expect(service.rawItem(1).data).toEqual(initial_item);
+
+    revisions.items = 2;
+    storage.applyChange({ mode: "delta", records: [updated_item] });
+    const read_text_after_commit = vi.spyOn(storage, "readItem");
+    await service.applyChange({
+      ...create_delta_change({ items: { mode: "delta", records: [updated_item] } }),
+      sectionRevisions: revisions,
+    });
+    // 基础事实已先覆盖旧正文，旧计数只能来自常驻评估事实。
+    expect(read_text_after_commit).not.toHaveBeenCalled();
+    read_text_after_commit.mockRestore();
+    const delta_rows = await service.itemsByRowIds({ row_ids: ["1"] });
+
+    const full_storage = new ItemCache();
+    full_storage.replace([updated_item]);
+    const full_port = create_cache_read_port({ revisions, items: [updated_item] });
+    full_port.files.readFileEntries = port.files.readFileEntries;
+    const full_worker = create_worker();
+    const full_effective_port = { ...full_port, items: full_storage };
+    const full_service = new ProofreadingCache({
+      readPages: async () => [],
+      cache: full_effective_port,
+      workerClient: full_worker,
+      queryPort: create_test_reader(full_effective_port),
+    });
+    await full_service.sync();
+    const full_rows = await full_service.itemsByRowIds({ row_ids: ["1"] });
+
+    expect(delta_rows.data).toEqual(full_rows.data);
+    expect(delta_rows.data[0]).toMatchObject({
+      item_id: 1,
+      dst: "生命值",
+      name_dst: ["Role", "Narration"],
+      internal_file_path: "data/Actors.json",
+    });
+    await worker.dispose();
+    await full_worker.dispose();
   });
 });
 
@@ -582,7 +963,7 @@ it("页面修订号单独触发补读，滚动和文本增量复用页面与评�
     cache,
     readPages,
     workerClient: worker,
-    reader: createProofreadingReader(),
+    queryPort: create_test_reader(cache),
   });
   const initial = await service.sync();
   const view = await service.list({
@@ -598,13 +979,13 @@ it("页面修订号单独触发补读，滚动和文本增量复用页面与评�
   const updated = await service.sync();
   await service.window({ view_id: view.data.view_id, start: 0, count: 10 });
   expect(updated.data.revisions.pdf).toBe(2);
-  expect(worker.run).toHaveBeenCalledTimes(1);
+  expect(worker.runProofreading).toHaveBeenCalledTimes(1);
   expect(readPages).toHaveBeenCalledTimes(2);
   revisions.items++;
   await service.applyChange({ ...create_delta_change(), sectionRevisions: revisions });
   await service.sync();
   expect(readPages).toHaveBeenCalledTimes(2);
-  expect(worker.run).toHaveBeenCalledTimes(1);
+  expect(worker.runProofreading).toHaveBeenCalledTimes(1);
   revisions.quality++;
   await service.applyChange({
     ...create_delta_change({ updatedSections: ["quality"] }),
@@ -612,7 +993,7 @@ it("页面修订号单独触发补读，滚动和文本增量复用页面与评�
   });
   await service.sync();
   expect(readPages).toHaveBeenCalledTimes(2);
-  expect(worker.run).toHaveBeenCalledTimes(2);
+  expect(worker.runProofreading).toHaveBeenCalledTimes(2);
   expect(
     (
       await service.list({
@@ -629,16 +1010,17 @@ it("页面修订号单独触发补读，滚动和文本增量复用页面与评�
 it("页面读取排队期间撤销同步，迟到页面不能恢复旧工程索引", async () => {
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  const reader = createProofreadingReader();
+  const cache = create_cache_read_port({});
+  const reader = create_test_reader(cache);
   const service = new ProofreadingCache({
-    cache: create_cache_read_port({}),
+    cache,
     readPages: async () => {
       entered.resolve();
       await release.promise;
       return [];
     },
     workerClient: create_worker(),
-    reader,
+    queryPort: reader,
   });
   const sync = service.sync();
   const rejected = expect(sync).rejects.toMatchObject({ code: "request.validation_failed" });
@@ -656,13 +1038,13 @@ it("撤销同步后，迟到计算结果不能恢复旧工程索引", async () =
   });
   const cache = create_cache_read_port({});
   const worker = create_worker(() => pending);
-  const reader = createProofreadingReader();
+  const reader = create_test_reader(cache);
   const readPages = vi.fn(async () => []);
   const service = new ProofreadingCache({
     cache,
     readPages,
     workerClient: worker,
-    reader,
+    queryPort: reader,
   });
   const sync = service.sync();
   const rejected = expect(sync).rejects.toThrow();
@@ -693,16 +1075,21 @@ it.each(["files", "items"] as const)(
       { rel_path: "b.txt", file_type: "TXT", sort_index: 1 },
     ]);
     cache.files.readFileEntries = files;
-    const worker = create_worker(() => pending);
-    const reader = createProofreadingReader();
+    const entered = Promise.withResolvers<void>();
+    const worker = create_worker(async () => {
+      entered.resolve();
+      await pending;
+    });
+    const reader = create_test_reader(cache);
     const service = new ProofreadingCache({
       cache,
       workerClient: worker,
-      reader,
+      queryPort: reader,
       readPages: async () => [],
     });
     const sync = service.sync();
     const rejected = section === "items" ? expect(sync).rejects.toThrow() : null;
+    await entered.promise;
     revisions[section]++;
     files.mockReturnValue([
       { rel_path: "b.txt", file_type: "TXT", sort_index: 0 },
@@ -733,15 +1120,42 @@ it.each(["files", "items"] as const)(
       });
       expect(view.data.window_rows.map((row) => row.row_id)).toEqual(["2", "1"]);
     }
-    expect(worker.run).toHaveBeenCalledTimes(1);
+    expect(worker.runProofreading).toHaveBeenCalledTimes(1);
   },
 );
 
+it("生产会话创建遇到存储错误时每个身份只自动重建一次", async () => {
+  const cache = create_cache_read_port({});
+  const create = vi.fn(async (): Promise<never> => {
+    throw new AppError("file.io_failed", {
+      diagnostic_context: { reason: "test_proofreading_query_storage" },
+    });
+  });
+  const service = new ProofreadingCache({
+    cache,
+    createQueryPort: create,
+    workerClient: create_worker(),
+    readPages: async () => [],
+  });
+  await expect(service.sync()).rejects.toMatchObject({ code: "file.io_failed" });
+  await expect(service.sync()).rejects.toMatchObject({ code: "file.io_failed" });
+  // 第二次失败后保留首次原因并停止自动重试，查询不再创建会话。
+  await expect(service.sync()).rejects.toMatchObject({ code: "file.io_failed" });
+  expect(create).toHaveBeenCalledTimes(2);
+
+  // 清理工程或身份变化后重新允许一次自动重建。
+  service.clearProject();
+  await expect(service.sync()).rejects.toMatchObject({ code: "file.io_failed" });
+  expect(create).toHaveBeenCalledTimes(3);
+  await service.dispose();
+});
+
 it("热同步响应的修订号绑定返回快照，不借用等待期间发生的新文件修订", async () => {
   const revisions = { files: 1, items: 1, quality: 1, proofreading: 0 };
+  const cache_port = create_cache_read_port({ revisions });
   const service = new ProofreadingCache({
-    cache: create_cache_read_port({ revisions }),
-    reader: createProofreadingReader(),
+    cache: cache_port,
+    queryPort: create_test_reader(cache_port),
     workerClient: create_worker(),
     readPages: async () => [],
   });
@@ -758,4 +1172,129 @@ it("热同步响应的修订号绑定返回快照，不借用等待期间发生�
   const current = await service.sync();
   expect(current.data.revisions.files).toBe(2);
   expect(current.sectionRevisions.files).toBe(2);
+});
+
+it("热同步文件存储失败后自动重建一次并成功", async () => {
+  const revisions = { files: 1, items: 1, quality: 1, proofreading: 0 };
+  const cache = create_cache_read_port({ revisions });
+  const create = vi.fn(async () => {
+    const reader = create_test_reader(cache);
+    let sync_files_calls = 0;
+    let failed = false;
+    return {
+      ...reader,
+      is_available: () => !failed,
+      sync_files: (...args: Parameters<typeof reader.sync_files>) => {
+        sync_files_calls += 1;
+        // 首次冷同步成功后，第二次文件同步模拟会话存储故障。
+        if (sync_files_calls === 2) {
+          failed = true;
+          throw new AppError("file.io_failed", {
+            diagnostic_context: { reason: "test_proofreading_query_storage" },
+          });
+        }
+        return reader.sync_files(...args);
+      },
+    };
+  });
+  const service = new ProofreadingCache({
+    cache,
+    createQueryPort: create,
+    workerClient: create_worker(),
+    readPages: async () => [],
+  });
+  await service.sync();
+  revisions.files = 2;
+  await expect(service.sync()).rejects.toMatchObject({ code: "file.io_failed" });
+  expect(create).toHaveBeenCalledTimes(1);
+
+  // 下一次查询按同一身份自动重建一次。
+  const rebuilt = await service.sync();
+  expect(rebuilt.sectionRevisions.files).toBe(2);
+  expect(create).toHaveBeenCalledTimes(2);
+  await service.dispose();
+});
+
+it("同一身份第二次热同步存储故障后停止自动重建", async () => {
+  const revisions = { files: 1, items: 1, quality: 1, proofreading: 0 };
+  const cache = create_cache_read_port({ revisions });
+  const create = vi.fn(async () => {
+    const reader = create_test_reader(cache);
+    let sync_files_calls = 0;
+    let failed = false;
+    return {
+      ...reader,
+      is_available: () => !failed,
+      sync_files: (...args: Parameters<typeof reader.sync_files>) => {
+        sync_files_calls += 1;
+        if (sync_files_calls === 2) {
+          failed = true;
+          throw new AppError("file.io_failed", {
+            diagnostic_context: { reason: "test_proofreading_query_storage" },
+          });
+        }
+        return reader.sync_files(...args);
+      },
+    };
+  });
+  const service = new ProofreadingCache({
+    cache,
+    createQueryPort: create,
+    workerClient: create_worker(),
+    readPages: async () => [],
+  });
+  await service.sync();
+
+  revisions.files = 2;
+  await expect(service.sync()).rejects.toMatchObject({ code: "file.io_failed" });
+  expect(create).toHaveBeenCalledTimes(1);
+  await service.sync();
+  expect(create).toHaveBeenCalledTimes(2);
+
+  // 同一身份第二次故障后保留错误并停止自动重建，直到身份变化。
+  revisions.files = 3;
+  await expect(service.sync()).rejects.toMatchObject({ code: "file.io_failed" });
+  expect(create).toHaveBeenCalledTimes(2);
+  await expect(service.sync()).rejects.toMatchObject({ code: "file.io_failed" });
+  expect(create).toHaveBeenCalledTimes(2);
+  await service.dispose();
+});
+
+it("等待列表读取期间修订前进时拒绝迟到结果", async () => {
+  const revisions = { files: 1, items: 1, quality: 1, proofreading: 0 };
+  const cache = create_cache_read_port({ revisions });
+  const base = create_test_reader(cache);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const port = {
+    ...base,
+    read_list_view: (query: Parameters<typeof base.read_list_view>[0]) => {
+      // 结果在修订前进前已经读出，迟到发布必须由缓存重新校验身份。
+      const view = base.read_list_view(query);
+      entered.resolve();
+      return release.promise.then(() => view);
+    },
+  };
+  const service = new ProofreadingCache({
+    cache,
+    workerClient: create_worker(),
+    queryPort: port,
+    readPages: async () => [],
+  });
+  const initial = await service.sync();
+  const pending = service.list({
+    filters: initial.data.defaultFilters,
+    keyword: "",
+    scope: "all",
+    is_regex: false,
+    sort_state: null,
+  });
+  const rejected = expect(pending).rejects.toMatchObject({
+    code: "request.validation_failed",
+    diagnostic_context: expect.objectContaining({ reason: "stale_proofreading_sync" }),
+  });
+  await entered.promise;
+  revisions.items = 2;
+  release.resolve();
+  await rejected;
 });

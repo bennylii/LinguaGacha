@@ -234,6 +234,7 @@ export class BackendServices {
       database: options.database,
       logManager: this.logManager,
       workerClient: this.compute_worker_client,
+      queryCacheRootDir: () => paths.get_query_cache_root_dir(),
     });
     const apply_committed_change = this.cache_manager.applyCommittedChange.bind(this.cache_manager);
     /** 缓存提交后生成公开工程事件，空变更结束本次发布。 */
@@ -559,6 +560,11 @@ export class BackendServices {
     }
     try {
       await file_operations; // 目录恢复和业务收尾完成后才能释放准备线程。
+    } catch (error) {
+      errors.push(error);
+    }
+    try {
+      await this.cache_manager.dispose();
     } catch (error) {
       errors.push(error);
     }

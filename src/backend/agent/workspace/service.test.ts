@@ -1242,6 +1242,9 @@ async function create_fixture(temp_dir: string, native_fs?: NativeFs) {
   const cache: CacheReadPort = {
     items: {
       readItems: () => items,
+      readBatches: (_budget, _project) => {
+        throw new Error("Unexpected batch read in workspace fixture.");
+      },
       readItem: (item_id) => item_by_id.get(item_id) ?? null,
     },
     files: {

@@ -3,11 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { ProjectDatabase, ProjectDatabaseAccess } from "../database/database-operations";
 import type { LogManager } from "../log/log-manager";
-import type { ComputeWorkerClient } from "../worker/compute-worker-client";
-import {
-  evaluateProofreadingSlice,
-  type ProofreadingSyncInput,
-} from "../../shared/proofreading/proofreading-reader";
+import { ComputeWorkerClient } from "../worker/compute-worker-client";
 import { build_project_committed_change } from "../project/project-committed-change";
 import { CacheManager } from "./cache-manager";
 import { build_proofreading_page_row_id } from "../../shared/proofreading/proofreading-types";
@@ -85,16 +81,10 @@ function create_database(
 }
 
 /** 使用真实评估函数，记录重算次数。 */
-function create_worker(): ComputeWorkerClient & { run: ReturnType<typeof vi.fn> } {
-  return {
-    run: vi.fn(async (task: { type: string; input: ProofreadingSyncInput }) => {
-      if (task.type === "proofreading_sync") {
-        return evaluateProofreadingSlice(task.input);
-      }
-      return {};
-    }),
-    dispose: vi.fn(async () => undefined),
-  } as unknown as ComputeWorkerClient & { run: ReturnType<typeof vi.fn> };
+function create_worker(): ComputeWorkerClient {
+  const client = new ComputeWorkerClient({ execution: { kind: "in_process" } });
+  vi.spyOn(client, "runProofreading");
+  return client;
 }
 
 /** 用真实缓存组合根串联数据库替身与评估器。 */
@@ -310,11 +300,11 @@ describe("CacheManager", () => {
     expect((await cache.proofreading.warningSummary()).data).toEqual(warnings.data);
     expect(cache.snapshot().epoch).toBe(epoch);
     expect(database.get_all_items).toHaveBeenCalledTimes(1);
-    expect(read_items).toHaveBeenCalledTimes(1);
+    expect(read_items).not.toHaveBeenCalled();
     expect(database.get_rules).not.toHaveBeenCalled();
     expect(database.get_rule_text).not.toHaveBeenCalled();
     expect(pages).toHaveBeenCalledTimes(1);
-    expect(worker.run).toHaveBeenCalledTimes(1);
+    expect(worker.runProofreading).toHaveBeenCalledTimes(1);
   });
 
   it("卸载清理当前工程缓存", async () => {

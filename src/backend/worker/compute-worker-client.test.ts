@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { prepare_quality_statistics_task_input } from "../../shared/quality/quality-statistics-input";
 import { ComputeWorkerClient } from "./compute-worker-client";
 import type { ComputeWorkerTask } from "./compute-worker-task";
+import type { ComputeWorkerIncomingMessage } from "./compute-worker-entry";
 
 const worker_threads_mock = vi.hoisted(() => {
   type Listener = (...args: unknown[]) => void;
@@ -68,6 +69,36 @@ describe("ComputeWorkerClient", () => {
     worker_threads_mock.FakeWorker.instances.length = 0;
   });
 
+  it("线程取消后保留活动槽位，收到旧任务收尾回包后才派发下一项", async () => {
+    const client = new ComputeWorkerClient({
+      execution: {
+        kind: "worker_threads",
+        computeWorkerEntryUrl: new URL("file:///compute-worker-entry.js"),
+        gamePrepareWorkerEntryUrl: new URL("file:///game.js"),
+        planningWorkerEntryUrl: new URL("file:///planning.js"),
+        workUnitWorkerEntryUrl: new URL("file:///unit.js"),
+      },
+    });
+    const worker = worker_threads_mock.FakeWorker.instances[0]!;
+    const controller = new AbortController();
+    const first = client.run(create_quality_task("HP"), controller.signal);
+    const rejected = expect(first).rejects.toMatchObject({ code: "runtime.cancelled" });
+    const next = client.run(create_quality_task("MP"), new AbortController().signal);
+    const sent = worker.posted_messages[0] as ComputeWorkerIncomingMessage;
+    controller.abort();
+    expect(worker.posted_messages).toHaveLength(2);
+    expect(worker.posted_messages[1]).toEqual({ id: sent.id, type: "cancel" });
+    await rejected;
+    expect(worker.posted_messages).toHaveLength(2);
+    worker.emit("message", { id: sent.id, ok: true, data: {} });
+    await vi.waitFor(() => expect(worker.posted_messages).toHaveLength(3));
+    const next_request = worker.posted_messages[2] as ComputeWorkerIncomingMessage;
+    expect(next_request.type).toBe("run");
+    worker.emit("message", { id: next_request.id, ok: true, data: { done: true } });
+    await expect(next).resolves.toEqual({ done: true });
+    await client.dispose();
+  });
+
   it("在 in_process 模式下按提交顺序执行后台 task", async () => {
     const client = new ComputeWorkerClient({ execution: { kind: "in_process" } });
 
@@ -91,13 +122,14 @@ describe("ComputeWorkerClient", () => {
     const first = client.run(create_quality_task("HP"), new AbortController().signal);
     const controller = new AbortController();
     const queued = client.run(create_quality_task("MP"), controller.signal);
+    const cancelled = expect(queued).rejects.toMatchObject({ code: "runtime.cancelled" });
 
     controller.abort();
 
     await expect(first).resolves.toMatchObject({
       hits_by_entry_id: { HP: 1 },
     });
-    await expect(queued).rejects.toMatchObject({ code: "runtime.cancelled" });
+    await cancelled;
 
     await client.dispose();
   });
@@ -122,11 +154,13 @@ describe("ComputeWorkerClient", () => {
     const client = new ComputeWorkerClient({ execution: { kind: "in_process" } });
     const running = client.run(create_quality_task("HP"), new AbortController().signal);
     const queued = client.run(create_quality_task("MP"), new AbortController().signal);
+    const running_rejected = expect(running).rejects.toMatchObject({ code: "runtime.disposed" });
+    const queued_rejected = expect(queued).rejects.toMatchObject({ code: "runtime.disposed" });
 
     await client.dispose();
 
-    await expect(running).rejects.toMatchObject({ code: "runtime.disposed" });
-    await expect(queued).rejects.toMatchObject({ code: "runtime.disposed" });
+    await running_rejected;
+    await queued_rejected;
     await expect(
       client.run(create_quality_task("TP"), new AbortController().signal),
     ).rejects.toMatchObject({ code: "runtime.disposed" });

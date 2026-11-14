@@ -25,6 +25,9 @@ function create_cache_read_port(): AnalysisCacheReadPort {
     readSectionRevisions: vi.fn(() => ({ items: 1, quality: 1 })),
     items: {
       readItems: vi.fn(() => port.items_value.map((item) => ({ ...item }))),
+      readBatches: (_budget, _project) => {
+        throw new Error("Unexpected batch read in statistics fixture.");
+      },
       readItem: (_item_id: number) => null,
     },
     quality: {
