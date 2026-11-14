@@ -38,6 +38,7 @@ export interface GuiBackendBootstrapOptions {
   pickSavePath: (defaultName: string) => Promise<string | null>; // 原生保存选择，取消返回 null
   focusWindow?: (() => Promise<void>) | undefined; // 聚焦本实例窗口，供其他实例的切换请求调用
   openProjectWindow?: ((projectPath: string) => Promise<void>) | undefined; // 以 --project 启动新窗口
+  openNewProjectWindow?: (() => Promise<void>) | undefined; // 启动进入工程主页的空窗口，隔离当前窗口运行租约
   remoteAuthHost?: RemoteAuthHost | undefined; // 内嵌登录窗口与续期，Electron main 提供、CLI 缺席
   workerExecution: BackendWorkerExecution; // 正式 worker_threads 与测试执行策略
   shutdownTrace?: ShutdownTrace; // 退出阶段追踪；日志系统不可用时仍能留下最后到达的阶段
@@ -118,6 +119,7 @@ export class GuiBackendBootstrap {
         openOutputFolder: this.options.openDirectory,
         focusWindow: this.options.focusWindow,
         openProjectWindow: this.options.openProjectWindow,
+        openNewProjectWindow: this.options.openNewProjectWindow,
         remoteAuthHost: this.options.remoteAuthHost,
         pdfHost: this.options.pdfHost,
         workspaceRuntimeDirectory: this.options.workspaceRuntimeDirectory,

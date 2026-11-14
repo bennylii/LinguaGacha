@@ -199,6 +199,7 @@ export const en_us_app = {
     load_failed: "Failed to read the window list …",
     focus_failed: "Failed to switch windows …",
     open_failed: "Failed to open the project window …",
+    create_failed: "Failed to open the new project window …",
   },
   profile: {
     status: "Ciallo～(∠・ω< )⌒✮",

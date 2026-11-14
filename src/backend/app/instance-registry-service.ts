@@ -38,6 +38,7 @@ export interface InstanceRegistryServiceOptions {
   app_version: string;
   focus_window?: () => Promise<void>; // GUI 宿主提供；CLI 缺席时聚焦与开窗均不可用
   open_project_window?: (project_path: string) => Promise<void>;
+  open_new_project_window?: () => Promise<void>; // 新建工程专用空窗口，不绑定工程路径
   native_fs?: NativeFs;
   now?: () => number;
   pid?: number;
@@ -56,6 +57,7 @@ export class InstanceRegistryService {
   private readonly app_version: string;
   private readonly focus_window: (() => Promise<void>) | null;
   private readonly open_project_window: ((project_path: string) => Promise<void>) | null;
+  private readonly open_new_project_window: (() => Promise<void>) | null;
   private readonly native_fs: NativeFs;
   private readonly now: () => number;
   private readonly pid: number;
@@ -75,6 +77,7 @@ export class InstanceRegistryService {
     this.app_version = options.app_version;
     this.focus_window = options.focus_window ?? null;
     this.open_project_window = options.open_project_window ?? null;
+    this.open_new_project_window = options.open_new_project_window ?? null;
     this.native_fs = options.native_fs ?? default_native_fs;
     this.now = options.now ?? Date.now;
     this.pid = options.pid ?? process.pid;
@@ -187,6 +190,16 @@ export class InstanceRegistryService {
     // 传回解析后的原始大小写路径，注册表比较才使用平台归一化形式。
     await this.open_project_window(resolved_path);
     return { action: "opened", instance: null };
+  }
+
+  /**
+   * 新建工程：请求宿主启动进入工程主页的新窗口。
+   * 当前窗口可能正持有 Agent 或批量任务的运行租约，新建写入因此必须在独立后端执行；
+   * 这里不读取工程路径，也不占用当前实例的任何运行状态。
+   */
+  public async open_project_home_window(): Promise<void> {
+    if (this.open_new_project_window === null) throw new AppError("remote.window_unsupported");
+    await this.open_new_project_window();
   }
 
   public get_directory(): string {

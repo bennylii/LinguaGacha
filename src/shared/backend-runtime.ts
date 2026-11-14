@@ -29,7 +29,8 @@ export type BackendRuntimeHostOperation =
   | { kind: "open_directory"; path: string }
   | { kind: "pick_save_path"; defaultName: string }
   | { kind: "focus_window" }
-  | { kind: "open_project_window"; project_path: string };
+  | { kind: "open_project_window"; project_path: string }
+  | { kind: "open_new_project_window" };
 
 export type BackendRuntimeDiagnosticLevel = "warning" | "error" | "fatal";
 

@@ -195,6 +195,7 @@ export const zh_cn_app = {
     load_failed: "读取窗口列表失败 …",
     focus_failed: "切换窗口失败 …",
     open_failed: "打开工程窗口失败 …",
+    create_failed: "打开新建工程窗口失败 …",
   },
   profile: {
     status: "Ciallo～(∠・ω< )⌒✮",

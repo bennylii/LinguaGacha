@@ -12,10 +12,7 @@ import {
   type LogErrorContextInput,
 } from "../../shared/error";
 import type { LocaleKey } from "../../shared/i18n";
-import {
-  WORKER_STOP_TIMEOUT_MS,
-  WORKER_TERMINATE_TIMEOUT_MS,
-} from "../../shared/shutdown-timing";
+import { WORKER_STOP_TIMEOUT_MS, WORKER_TERMINATE_TIMEOUT_MS } from "../../shared/shutdown-timing";
 import { is_timeout_error, with_timeout } from "../../shared/utils/timeout";
 import { create_shutdown_trace, type ShutdownTrace } from "../../native/shutdown-trace";
 import type {
@@ -60,6 +57,7 @@ export class BackendRuntimeClient {
       pickSavePath: (defaultName: string) => Promise<string | null>;
       focusWindow: () => Promise<void>;
       openProjectWindow: (projectPath: string) => Promise<void>;
+      openNewProjectWindow: () => Promise<void>;
       remoteAuthHost?: RemoteAuthHost;
       onUnexpectedExit: (error: Error) => void;
     },
@@ -232,6 +230,9 @@ export class BackendRuntimeClient {
           break;
         case "open_project_window":
           data = await this.options.openProjectWindow(operation.project_path);
+          break;
+        case "open_new_project_window":
+          data = await this.options.openNewProjectWindow();
           break;
         case "open_remote_login_window":
         case "remote_auth_refresh":

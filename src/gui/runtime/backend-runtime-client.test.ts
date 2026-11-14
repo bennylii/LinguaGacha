@@ -256,6 +256,28 @@ describe("BackendRuntimeClient", () => {
     });
   });
 
+  it("新建工程窗口宿主操作不需要工程路径，成功回包", async () => {
+    const { client, open_new_project_window } = create_client();
+    const start = client.start();
+    const worker = get_worker();
+    worker.emit("message", { type: "ready", data: READY } satisfies BackendRuntimeWorkerMessage);
+    await start;
+
+    worker.emit("message", {
+      type: "host_request",
+      requestId: "new-project-1",
+      operation: { kind: "open_new_project_window" },
+    } satisfies BackendRuntimeWorkerMessage);
+
+    await vi.waitFor(() => expect(worker.posted_messages).toHaveLength(1));
+    expect(open_new_project_window).toHaveBeenCalledOnce();
+    expect(worker.posted_messages).toContainEqual({
+      type: "host_response",
+      requestId: "new-project-1",
+      result: { ok: true, data: undefined },
+    });
+  });
+
   it("ready 后意外退出会拒绝 pending 请求并上报一次", async () => {
     const { client, on_unexpected_exit } = create_client();
     const start = client.start();
@@ -353,6 +375,7 @@ function create_client(
   const pick_save_path = vi.fn(async (_name: string): Promise<string | null> => null);
   const focus_window = vi.fn(async () => {});
   const open_project_window = vi.fn(async (_project_path: string) => {});
+  const open_new_project_window = vi.fn(async () => {});
   const on_unexpected_exit = vi.fn();
   return {
     client: new BackendRuntimeClient({
@@ -365,6 +388,7 @@ function create_client(
       pickSavePath: pick_save_path,
       focusWindow: focus_window,
       openProjectWindow: open_project_window,
+      openNewProjectWindow: open_new_project_window,
       ...(pdfHost === undefined ? {} : { pdfHost }),
       imageHost,
       onUnexpectedExit: on_unexpected_exit,
@@ -374,6 +398,7 @@ function create_client(
     pick_save_path,
     focus_window,
     open_project_window,
+    open_new_project_window,
     on_unexpected_exit,
   };
 }

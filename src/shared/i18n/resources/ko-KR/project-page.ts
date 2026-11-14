@@ -21,6 +21,7 @@ export const ko_kr_project_page = {
     ready_status: "원본 파일 {COUNT}개 선택됨",
     loading_toast: "프로젝트 생성 중 …",
     unavailable: "선택한 항목에 지원되는 원본 파일이 없습니다",
+    runtime_busy: "작업이 실행 중입니다. 상단의 새 프로젝트에서 별도 창을 열어 주세요 …",
     default_preset_loaded: "기본 프리셋을 자동으로 불러왔습니다: {NAMES} …",
     default_presets: {
       glossary: "용어집",

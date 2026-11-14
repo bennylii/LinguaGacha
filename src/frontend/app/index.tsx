@@ -40,6 +40,7 @@ import { with_timeout } from "@shared/utils/timeout";
 import {
   useDesktopState,
   useBatchTranslationSnapshot,
+  useRuntimeSnapshot,
 } from "@frontend/app/state/use-desktop-state";
 import { DesktopProgressToast } from "@frontend/app/feedback/desktop-progress-toast";
 import { AgentCompletionAttention } from "@frontend/app/feedback/agent-completion-attention";
@@ -60,6 +61,7 @@ import { AppConfirmDialog } from "@frontend/widgets/app-alert-dialog";
 import { LogWindowPage } from "@frontend/pages/log-window-page/page";
 import {
   read_update_release,
+  resolve_create_project_action,
   resolve_disabled_route_ids,
   resolve_project_route_after_snapshot,
   resolve_route_selection,
@@ -125,6 +127,7 @@ function AppContent(): JSX.Element {
   } = useDesktopState();
 
   const { t } = useI18n();
+  const runtime_snapshot = useRuntimeSnapshot();
   const shell_info = window.desktopApp.shell;
   const [selected_route, set_selected_route] = useState<RouteId>(DEFAULT_ROUTE_ID);
   // 请求与实际导航共同提交，工程选择期间保留，离开目标流程时清除。
@@ -143,6 +146,8 @@ function AppContent(): JSX.Element {
   const previous_project_path_ref = useRef<string>(project_snapshot.path);
   const previous_project_session_status_ref = useRef(project_session_status);
   const log_badge_project_path_ref = useRef<string | null>(null);
+  // 新窗口启动是进程级副作用，重复点击只会产生空窗口，因此在宿主返回前阻止再次提交。
+  const is_opening_project_home_window_ref = useRef(false);
   const [log_badge_visible, set_log_badge_visible] = useState<boolean>(false);
   const active_screen = SCREEN_REGISTRY[selected_route] ?? SCREEN_REGISTRY[DEFAULT_ROUTE_ID]!;
   const ScreenComponent = active_screen.component;
@@ -557,6 +562,31 @@ function AppContent(): JSX.Element {
     }
   }
 
+  /**
+   * 顶栏新建工程：空窗口复用当前窗口进入工程主页；
+   * 已加载工程或运行占用非空闲时改开新窗口，避免当前工程被替换、Agent 被中断或新建写入撞上运行租约。
+   */
+  function handle_create_project(): void {
+    if (is_opening_project_home_window_ref.current) return;
+    if (
+      resolve_create_project_action({
+        project_loaded: project_snapshot.loaded,
+        runtime_owner: runtime_snapshot.owner,
+      }) === "navigate"
+    ) {
+      handle_select_route("project-home");
+      return;
+    }
+    is_opening_project_home_window_ref.current = true;
+    void api_fetch("/api/app/instances/new-project", {})
+      .catch((error: unknown) => {
+        push_error_toast(t("app.project_switcher.create_failed"), error);
+      })
+      .finally(() => {
+        is_opening_project_home_window_ref.current = false;
+      });
+  }
+
   return (
     <>
       <RendererDiagnosticsSync
@@ -594,9 +624,7 @@ function AppContent(): JSX.Element {
                 current_project_path={project_snapshot.loaded ? project_snapshot.path : ""}
                 recent_projects={settings_snapshot.recent_projects}
                 on_open_in_current_window={handle_switch_project}
-                on_create_project={() => {
-                  handle_select_route("project-home");
-                }}
+                on_create_project={handle_create_project}
               />
             }
           />

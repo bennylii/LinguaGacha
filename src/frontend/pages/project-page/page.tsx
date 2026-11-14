@@ -766,6 +766,12 @@ export function ProjectPage(_props: ProjectPageProps): JSX.Element {
         await handle_select_source_paths(selected_source.source_paths);
       }
 
+      if (error instanceof DesktopApiError && error.code === "runtime.busy") {
+        // 正常入口已在运行占用时改开新窗口；这里只兜住竞态或旧窗口的残留请求。
+        push_toast("warning", t("project_page.create.runtime_busy"));
+        return;
+      }
+
       push_error_toast(t("app.feedback.create_failed"), error);
       return;
     } finally {

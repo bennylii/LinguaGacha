@@ -45,6 +45,15 @@ export interface GuiEntryOptions {
 
 const PROXY_BYPASS_RULES = "localhost,127.0.0.1,[::1]"; // 本机回环固定直连，与后端路由保持一致
 
+/** 启动独立窗口进程；子进程不继承当前窗口的生命周期。 */
+function spawn_detached_window(args: readonly string[]): void {
+  const child = spawn(process.execPath, [...args], {
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+}
+
 /**
  * 启动 Electron GUI 入口。模块导入本身不注册 Electron 事件，便于顶层 index 分发 CLI。
  */
@@ -114,11 +123,11 @@ export function run_gui_entry(options: GuiEntryOptions): void {
       const args = process.defaultApp
         ? [app.getAppPath(), "--project", project_path]
         : ["--project", project_path];
-      const child = spawn(process.execPath, args, {
-        detached: true,
-        stdio: "ignore",
-      });
-      child.unref();
+      spawn_detached_window(args);
+    },
+    openNewProjectWindow: async () => {
+      // 不带 --project 的窗口以工程主页为首屏，创建工程不会触碰当前窗口的会话与运行租约。
+      spawn_detached_window(process.defaultApp ? [app.getAppPath()] : []);
     },
     onUnexpectedExit: (error) => {
       try_show_native_error_dialog("LinguaGacha 后端异常退出", error.message);
@@ -263,7 +272,10 @@ export function run_gui_entry(options: GuiEntryOptions): void {
     if (shutdown_promise !== null) return shutdown_promise;
     // 先保存 Promise 再清理，关闭窗口触发的重入请求共用同一次退出。
     shutdown_promise = Promise.resolve().then(async () => {
-      const trace = create_shutdown_trace({ directory: backend_ready?.logDir ?? null, scope: "main" });
+      const trace = create_shutdown_trace({
+        directory: backend_ready?.logDir ?? null,
+        scope: "main",
+      });
       const started_at = Date.now();
       trace("quit.begin", { exit_code });
       const watchdog = setTimeout(() => {

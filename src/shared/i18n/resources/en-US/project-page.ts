@@ -22,6 +22,7 @@ export const en_us_project_page = {
     ready_status: "{COUNT} source files selected",
     loading_toast: "Creating project …",
     unavailable: "The selection contains no supported source files",
+    runtime_busy: "A task is running. Use New project in the top bar to open a separate window …",
     default_preset_loaded: "Default presets loaded: {NAMES} …",
     default_presets: {
       glossary: "Glossary",

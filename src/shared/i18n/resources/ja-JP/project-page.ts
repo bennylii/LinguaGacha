@@ -21,6 +21,8 @@ export const ja_jp_project_page = {
     ready_status: "元ファイルを {COUNT} 個選択しました",
     loading_toast: "プロジェクトを作成中 …",
     unavailable: "選択した内容に対応するソースファイルがありません",
+    runtime_busy:
+      "タスクの実行中です。上部の「新しいプロジェクト」から別ウィンドウを開いてください …",
     default_preset_loaded: "既定のプリセットを自動で読み込みました：{NAMES} …",
     default_presets: {
       glossary: "用語集",

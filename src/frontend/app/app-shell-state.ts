@@ -1,6 +1,7 @@
 import type { GithubReleaseUpdate } from "@frontend/app/desktop/desktop-api";
 import { DEFAULT_ROUTE_ID } from "@frontend/app/navigation/schema";
 import type { RouteId } from "@frontend/app/navigation/types";
+import type { RuntimeActivityOwner } from "@shared/runtime-activity";
 
 export type UpdateDialogState =
   | { phase: "idle" }
@@ -84,6 +85,17 @@ export function resolve_selectable_route(route_id: RouteId): RouteId {
     return "pre-translation-replacement";
   }
   return route_id;
+}
+
+/**
+ * 新建工程入口：空窗口直接进入工程主页；已加载工程或运行占用非空闲时改开独立窗口。
+ * 当前窗口的工程与运行租约在后者中保持不动，新建写入由新窗口的独立后端承担。
+ */
+export function resolve_create_project_action(args: {
+  project_loaded: boolean;
+  runtime_owner: RuntimeActivityOwner | null;
+}): "navigate" | "new_window" {
+  return !args.project_loaded && args.runtime_owner === null ? "navigate" : "new_window";
 }
 
 /** 按项目加载与准备状态计算可用入口。 */

@@ -196,6 +196,7 @@ export const ko_kr_app = {
     load_failed: "창 목록을 읽지 못했습니다 …",
     focus_failed: "창 전환에 실패했습니다 …",
     open_failed: "프로젝트 창을 열지 못했습니다 …",
+    create_failed: "새 프로젝트 창을 열지 못했습니다 …",
   },
   profile: {
     status: "Ciallo～(∠・ω< )⌒✮",

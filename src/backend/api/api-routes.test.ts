@@ -42,6 +42,7 @@ const POST_PATHS = new Set([
   "/api/app/instances",
   "/api/app/instances/focus",
   "/api/app/instances/open",
+  "/api/app/instances/new-project",
   "/api/app/focus",
   "/api/runtime/snapshot",
   "/api/agent/input-status",
@@ -300,6 +301,14 @@ describe("register_api_routes", () => {
     expect(fixture.update_settings).toHaveBeenCalledWith({ app_language: "ZH" });
   });
 
+  it("新建工程窗口路由只请求宿主开窗，不读取路径", async () => {
+    const fixture = create_route_fixture();
+    await expect(
+      read_post_handler(fixture.post_json, "/api/app/instances/new-project")({}),
+    ).resolves.toEqual({});
+    expect(fixture.open_project_home_window).toHaveBeenCalledOnce();
+  });
+
   it("译文生成路由原样转交工程和输出目录", () => {
     const fixture = create_route_fixture();
     const request = { project_path: "E:/demo.lg", output_directory: "E:/output" };
@@ -360,6 +369,7 @@ function create_route_fixture() {
     request,
   }));
   const update_settings = vi.fn((request: JsonRecord) => ({ settings: request }));
+  const open_project_home_window = vi.fn(async () => {});
   const generate_files = vi.fn();
   const select_model = vi.fn((request: JsonRecord) => ({ selected: request }));
   const copy_model = vi.fn();
@@ -397,6 +407,7 @@ function create_route_fixture() {
   const services = {
     modelCatalog: { get_snapshot: () => catalog_snapshot },
     app: { metadata: {}, settings: {}, updateSettings: update_settings },
+    instances: { open_project_home_window },
     project: {
       lifecycle: { summarize_source_files },
       summary: {},
@@ -470,6 +481,7 @@ function create_route_fixture() {
     start_task,
     stop,
     update_settings,
+    open_project_home_window,
     generate_files,
     select_model,
     copy_model,

@@ -87,6 +87,7 @@ export interface BackendServicesOptions {
   openOutputFolder: OutputFolderOpener; // GUI 专用副作用，CLI 注入空实现
   focusWindow?: (() => Promise<void>) | undefined; // GUI 宿主窗口聚焦；CLI 缺席
   openProjectWindow?: ((project_path: string) => Promise<void>) | undefined; // 新进程窗口入口
+  openNewProjectWindow?: (() => Promise<void>) | undefined; // 新进程空窗口入口，用于隔离当前窗口的运行租约
   remoteAuthHost?: RemoteAuthHost | undefined; // 内嵌登录窗口与续期；CLI 缺席时登录拒绝、刷新停用
   workerExecution: BackendWorkerExecution; // 入口层注入的 Backend worker 执行配置
   noveliaFetch?: typeof globalThis.fetch; // 允许跟随 302 的专用 transport；测试可省略
@@ -324,6 +325,9 @@ export class BackendServices {
       ...(options.openProjectWindow === undefined
         ? {}
         : { open_project_window: options.openProjectWindow }),
+      ...(options.openNewProjectWindow === undefined
+        ? {}
+        : { open_new_project_window: options.openNewProjectWindow }),
     });
 
     this.task_runtime = new BatchTranslationRuntime(session_state, database, this.runtime_gate);

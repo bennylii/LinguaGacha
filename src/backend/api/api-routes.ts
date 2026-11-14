@@ -72,6 +72,10 @@ export function register_api_routes(context: ApiRouteContext): void {
     const project_path = require_body_path(body);
     return { result: (await services.instances.open(project_path)) as unknown as JsonValue };
   });
+  context.postJson("/api/app/instances/new-project", async () => {
+    await services.instances.open_project_home_window();
+    return {};
+  });
   context.postJson("/api/app/focus", async () => {
     await services.instances.focus_self();
     return {};

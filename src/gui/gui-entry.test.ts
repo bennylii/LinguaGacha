@@ -80,6 +80,7 @@ const mocks = vi.hoisted(() => {
     configure_debugging: vi.fn(),
     configure_crash_reporting: vi.fn(),
     create_main_window: vi.fn(() => ({ kind: "main" })),
+    spawn_child: vi.fn(() => ({ unref: vi.fn() })),
     create_log_window_host: vi.fn(() => ({ close: vi.fn() })),
     register_ipc: vi.fn(),
     install_fatal_handler: vi.fn(),
@@ -109,6 +110,7 @@ vi.mock("electron", () => ({
   shell: { openPath: mocks.open_path },
   dialog: { showSaveDialog: mocks.show_save_dialog },
 }));
+vi.mock("node:child_process", () => ({ spawn: mocks.spawn_child }));
 vi.mock("../native/pdf-host", () => ({
   create_pdf_host: () => Object.assign(vi.fn(), { dispose: mocks.dispose_pdf }),
 }));
@@ -284,6 +286,34 @@ describe("run_gui_entry", () => {
     );
     mocks.show_save_dialog.mockResolvedValueOnce({ canceled: true });
     await expect(options.pickSavePath("结果.md")).resolves.toBeNull();
+  });
+
+  it("新窗口入口以独立进程打开工程或空工程主页", async () => {
+    run_gui_entry({
+      desktopBundleDir: "E:/app/dist-electron",
+      backendRuntimeWorkerEntryUrl: new URL("file:///worker.js"),
+    });
+    await vi.waitFor(() => expect(mocks.create_main_window).toHaveBeenCalledOnce());
+    const options = mocks.backend_instances[0] as {
+      openProjectWindow: (project_path: string) => Promise<void>;
+      openNewProjectWindow: () => Promise<void>;
+    };
+    // 开发态必须显式带上应用目录，打包态直接交给可执行文件。
+    const app_arguments = process.defaultApp ? ["E:/app.asar"] : [];
+
+    await options.openProjectWindow("E:/demo.lg");
+    expect(mocks.spawn_child).toHaveBeenLastCalledWith(
+      process.execPath,
+      [...app_arguments, "--project", "E:/demo.lg"],
+      { detached: true, stdio: "ignore" },
+    );
+
+    await options.openNewProjectWindow();
+    expect(mocks.spawn_child).toHaveBeenLastCalledWith(process.execPath, app_arguments, {
+      detached: true,
+      stdio: "ignore",
+    });
+    expect(mocks.spawn_child.mock.results.at(-1)?.value.unref).toHaveBeenCalledOnce();
   });
 
   it("Backend 完整就绪前不注册 macOS 恢复窗口入口", async () => {

@@ -19,6 +19,7 @@ export const zh_cn_project_page = {
     ready_status: "已选择 {COUNT} 个源文件",
     loading_toast: "正在创建工程 …",
     unavailable: "所选内容中没有支持的源文件",
+    runtime_busy: "当前任务正在运行，请从顶栏「新建工程」打开新窗口 …",
     default_preset_loaded: "已自动加载默认预设：{NAMES} …",
     default_presets: {
       glossary: "术语表",

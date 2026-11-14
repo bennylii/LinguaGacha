@@ -209,6 +209,7 @@ export const de_de_app = {
     load_failed: "Fensterliste konnte nicht gelesen werden …",
     focus_failed: "Fensterwechsel fehlgeschlagen …",
     open_failed: "Projektfenster konnte nicht geöffnet werden …",
+    create_failed: "Fenster für neues Projekt konnte nicht geöffnet werden …",
   },
   profile: {
     status: "Ciallo～(∠・ω< )⌒✮",

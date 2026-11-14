@@ -204,6 +204,7 @@ export const ja_jp_app = {
     load_failed: "ウィンドウ一覧の読み込みに失敗しました …",
     focus_failed: "ウィンドウの切り替えに失敗しました …",
     open_failed: "プロジェクトウィンドウを開けませんでした …",
+    create_failed: "新しいプロジェクトのウィンドウを開けませんでした …",
   },
   profile: {
     status: "Ciallo～(∠・ω< )⌒✮",

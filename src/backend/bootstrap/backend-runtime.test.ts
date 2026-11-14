@@ -143,6 +143,8 @@ describe("run_backend_runtime", () => {
       proxyResolver: { resolveProxy: (url: string) => Promise<string> };
       openDirectory: (path: string) => Promise<void>;
       pickSavePath: (name: string) => Promise<string | null>;
+      openProjectWindow: (project_path: string) => Promise<void>;
+      openNewProjectWindow: () => Promise<void>;
     };
     expect(bootstrap_options).toMatchObject({
       appRoot: "E:/app",
@@ -178,6 +180,29 @@ describe("run_backend_runtime", () => {
       });
       await expect(saved).resolves.toBe(destination);
     }
+
+    const opened_project = bootstrap_options.openProjectWindow("E:/demo.lg");
+    const open_project_request = get_host_request(port, "open_project_window");
+    expect(open_project_request.operation).toEqual({
+      kind: "open_project_window",
+      project_path: "E:/demo.lg",
+    });
+    port.emit({
+      type: "host_response",
+      requestId: open_project_request.requestId,
+      result: { ok: true, data: null },
+    });
+    await expect(opened_project).resolves.toBeUndefined();
+
+    const opened_project_home = bootstrap_options.openNewProjectWindow();
+    const open_project_home_request = get_host_request(port, "open_new_project_window");
+    expect(open_project_home_request.operation).toEqual({ kind: "open_new_project_window" });
+    port.emit({
+      type: "host_response",
+      requestId: open_project_home_request.requestId,
+      result: { ok: true, data: null },
+    });
+    await expect(opened_project_home).resolves.toBeUndefined();
 
     port.emit({ type: "read_app_language", requestId: "language-1" });
     port.emit({

@@ -48,6 +48,7 @@ function create_service(args: {
   now?: () => number;
   focus_window?: () => Promise<void>;
   open_project_window?: (project_path: string) => Promise<void>;
+  open_new_project_window?: () => Promise<void>;
 }): InstanceRegistryService {
   return new InstanceRegistryService({
     paths: { get_user_data_path: (...parts) => path.join(args.root, ...parts) },
@@ -59,6 +60,9 @@ function create_service(args: {
     ...(args.open_project_window === undefined
       ? {}
       : { open_project_window: args.open_project_window }),
+    ...(args.open_new_project_window === undefined
+      ? {}
+      : { open_new_project_window: args.open_new_project_window }),
   });
 }
 
@@ -274,6 +278,28 @@ describe("InstanceRegistryService", () => {
       code: "project.not_found",
     });
     await service.stop();
+  });
+
+  it("新建工程窗口不读取路径，宿主缺失时报告不支持", async () => {
+    const open_new_project_window = vi.fn(async () => {});
+    const service = create_service({
+      root,
+      session: create_session(),
+      now: () => fixed_now,
+      open_new_project_window,
+    });
+    await service.start("http://127.0.0.1:4567");
+
+    await service.open_project_home_window();
+    expect(open_new_project_window).toHaveBeenCalledOnce();
+    await service.stop();
+
+    const unsupported = create_service({ root, session: create_session(), now: () => fixed_now });
+    await unsupported.start("http://127.0.0.1:4567");
+    await expect(unsupported.open_project_home_window()).rejects.toMatchObject({
+      code: "remote.window_unsupported",
+    });
+    await unsupported.stop();
   });
 
   it("损坏或非回环注册项会被删除", async () => {

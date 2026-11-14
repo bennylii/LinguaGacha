@@ -127,6 +127,9 @@ export async function run_backend_runtime(args: {
     openProjectWindow: async (project_path) => {
       await call_host({ kind: "open_project_window", project_path });
     },
+    openNewProjectWindow: async () => {
+      await call_host({ kind: "open_new_project_window" });
+    },
     remoteAuthHost: async (operation, signal) => {
       const result = (await call_host(operation, signal)) as RemoteAuthHostResult;
       if (!is_remote_auth_result(result)) {

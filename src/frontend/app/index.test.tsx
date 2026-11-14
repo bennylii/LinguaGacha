@@ -27,6 +27,7 @@ vi.mock("./state/use-desktop-state", () => ({
     settings_snapshot: { app_language: "ZH" },
   }),
   useBatchTranslationSnapshot: () => ({ progress: {} }),
+  useRuntimeSnapshot: () => ({ revision: 0, owner: null }),
 }));
 vi.mock("./navigation/screen-registry", () => ({
   SCREEN_REGISTRY: {

@@ -22,6 +22,8 @@ export const de_de_project_page = {
     ready_status: "{COUNT} Quelldateien ausgewählt",
     loading_toast: "Projekt wird erstellt …",
     unavailable: "Die Auswahl enthält keine unterstützten Quelldateien",
+    runtime_busy:
+      "Eine Aufgabe läuft. Öffne über „Projekt erstellen“ in der oberen Leiste ein separates Fenster …",
     default_preset_loaded: "Standard-Voreinstellungen geladen: {NAMES} …",
     default_presets: {
       glossary: "Glossar",
