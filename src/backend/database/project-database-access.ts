@@ -9,8 +9,17 @@ import { DatabaseSync } from "node:sqlite";
 import { ZstdTool } from "./zstd-tool";
 import { JsonTool } from "../../shared/utils/json-tool";
 import * as AppErrors from "../../shared/error";
+import { create_item } from "../../domain/item";
 import type { ProjectItemWriteFields } from "../../shared/project/project-item-update";
 import { normalize_project_item_field_patch } from "../../shared/project/project-item-update";
+import {
+  build_project_item_duplicate_key,
+  is_project_item_coordinator_status,
+} from "../../shared/project/project-item-duplicates";
+import {
+  build_project_item_duplicate_hash,
+  create_item_duplicate_scope_writer,
+} from "./item-duplicate-scope";
 import {
   add_project_translation_status_count,
   create_project_translation_status_counts,
@@ -346,6 +355,16 @@ export class ProjectDatabaseAccess {
     return this.with_project_connection(project_path, (db) => this.read_items_by_ids(db, item_ids));
   }
 
+  /**
+   * 事务快照内读取显式目标及同组协调成员；显式目标无论状态都保留。
+   * 哈希只作候选索引，命中后按完整重复身份确认，避免碰撞混入写入范围。
+   */
+  public read_item_write_scope(project_path: string, item_ids: readonly number[]): JsonRecord[] {
+    return this.with_project_connection(project_path, (db) =>
+      this.read_item_write_scope_records(db, item_ids),
+    );
+  }
+
   /** 替换整个条目集合，调用方事务负责与相关工程事实一起提交。 */
   public set_items(project_path: string, items: JsonValue[]): number[] {
     return this.with_project_connection(project_path, (db) => this.replace_items(db, items));
@@ -526,6 +545,11 @@ export class ProjectDatabaseAccess {
       }));
   }
 
+  /** 条目回读共享资产格式身份，避免每个读口各自扫描 assets。 */
+  private read_asset_file_types(db: DatabaseSync): Map<string, string> {
+    return new Map(this.read_all_asset_records(db).map((asset) => [asset.path, asset.file_type]));
+  }
+
   /**
    * 文件数量直接由 SQL 聚合读取，manifest 不为计数预热 files section
    */
@@ -548,9 +572,7 @@ export class ProjectDatabaseAccess {
    * 读取全部条目事实，供项目数据读取和任务快照重建
    */
   private read_all_items(db: DatabaseSync): JsonRecord[] {
-    const file_types = new Map(
-      this.read_all_asset_records(db).map((asset) => [asset.path, asset.file_type]),
-    );
+    const file_types = this.read_asset_file_types(db);
     return db
       .prepare("SELECT id, data FROM items ORDER BY id")
       .all()
@@ -635,9 +657,7 @@ export class ProjectDatabaseAccess {
     if (normalized_ids.length === 0) {
       return [];
     }
-    const file_types = new Map(
-      this.read_all_asset_records(db).map((asset) => [asset.path, asset.file_type]),
-    );
+    const file_types = this.read_asset_file_types(db);
     const rows_by_id = new Map<number, JsonRecord>();
     for_each_sqlite_in_clause_chunk(normalized_ids, (chunk) => {
       const placeholders = chunk.map(() => "?").join(",");
@@ -654,10 +674,80 @@ export class ProjectDatabaseAccess {
   }
 
   /**
+   * 显式目标直接按主键读取；同组成员先按哈希取候选，再比较完整重复身份。
+   * 结果按持久 id 升序，调用方无需依赖请求顺序。
+   */
+  private read_item_write_scope_records(
+    db: DatabaseSync,
+    item_ids: readonly number[],
+  ): JsonRecord[] {
+    const requested_ids = [
+      ...new Set(
+        item_ids
+          .map((item_id) => Number(item_id))
+          .filter((item_id) => Number.isInteger(item_id) && item_id > 0),
+      ),
+    ];
+    if (requested_ids.length === 0) {
+      return [];
+    }
+    const file_types = this.read_asset_file_types(db);
+    const records_by_id = new Map<number, JsonRecord>();
+    const requested_keys = new Set<string>();
+    const requested_hashes = new Map<string, Buffer>();
+    for_each_sqlite_in_clause_chunk(requested_ids, (chunk) => {
+      const placeholders = chunk.map(() => "?").join(",");
+      for (const row of db
+        .prepare(`SELECT id, data FROM items WHERE id IN (${placeholders})`)
+        .all(...chunk)) {
+        const record = this.read_item_record(row, file_types);
+        const item = create_item(record);
+        const item_id = row_number(row, "id");
+        records_by_id.set(item_id, record);
+        const key = build_project_item_duplicate_key(item);
+        requested_keys.add(key);
+        const hash = build_project_item_duplicate_hash(item);
+        requested_hashes.set(hash.toString("hex"), hash);
+      }
+    });
+    if (requested_hashes.size === 0) {
+      return [];
+    }
+
+    for_each_sqlite_in_clause_chunk([...requested_hashes.values()], (chunk) => {
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = db
+        .prepare(
+          `SELECT i.id, i.data
+           FROM item_duplicate_scope AS scope
+           JOIN items AS i ON i.id = scope.item_id
+           WHERE scope.hash IN (${placeholders})
+           ORDER BY i.id`,
+        )
+        .all(...chunk);
+      for (const row of rows) {
+        const item_id = row_number(row, "id");
+        const record = this.read_item_record(row, file_types);
+        const item = create_item(record);
+        // 范围表只应保存协调状态成员；读取侧再确认一次，避免历史缺口改变写入语义。
+        if (!is_project_item_coordinator_status(item.status)) continue;
+        if (!requested_keys.has(build_project_item_duplicate_key(item))) continue;
+        records_by_id.set(item_id, record);
+      }
+    });
+
+    return [...records_by_id.entries()]
+      .sort(([left_id], [right_id]) => left_id - right_id)
+      .map(([, record]) => record);
+  }
+
+  /**
    * 批量写入条目事实，确保导入和重置链路高效落盘
    */
   private replace_items(db: DatabaseSync, items: JsonValue[]): number[] {
     db.prepare("DELETE FROM items").run();
+    const scope_writer = create_item_duplicate_scope_writer(db);
+    scope_writer?.clear();
     const insert_with_id = db.prepare("INSERT INTO items (id, data) VALUES (?, ?)");
     const insert = db.prepare("INSERT INTO items (data) VALUES (?)");
     const ids: number[] = [];
@@ -668,12 +758,22 @@ export class ProjectDatabaseAccess {
       delete data["id"];
       delete data["file_type"];
       delete data["text_type"];
+      const scope_item = create_item(data);
+      let stored_id: number;
       if (item_id !== undefined && item_id !== null && item_id !== "") {
-        insert_with_id.run(Number(item_id), JsonTool.stringifyStrict(data));
-        ids.push(Number(item_id));
+        stored_id = Number(item_id);
+        insert_with_id.run(stored_id, JsonTool.stringifyStrict(data));
       } else {
-        ids.push(Number(insert.run(JsonTool.stringifyStrict(data)).lastInsertRowid));
+        stored_id = Number(insert.run(JsonTool.stringifyStrict(data)).lastInsertRowid);
       }
+      ids.push(stored_id);
+      scope_writer?.write({
+        item_id: stored_id,
+        status: scope_item.status,
+        file_path: scope_item.file_path,
+        src: scope_item.src,
+        name_src: scope_item.name_src,
+      });
     }
     return ids;
   }
@@ -684,8 +784,9 @@ export class ProjectDatabaseAccess {
     patches: readonly ProjectItemTranslationWrite[],
   ): void {
     const statement = db.prepare(
-      "UPDATE items SET data = json_set(data, '$.dst', ?, '$.name_dst', json(?), '$.status', ?) WHERE id = ?",
+      "UPDATE items SET data = json_set(data, '$.dst', ?, '$.name_dst', json(?), '$.status', ?) WHERE id = ? RETURNING data",
     );
+    const scope_writer = create_item_duplicate_scope_writer(db);
     for (const { item_id, next } of patches) {
       const fields = normalize_project_item_field_patch(next);
       if (
@@ -700,15 +801,25 @@ export class ProjectDatabaseAccess {
           diagnostic_context: { reason: "invalid_translation_fields", item_id },
         });
       }
-      const result = statement.run(
+      const row = statement.get(
         fields.dst,
         JsonTool.stringifyStrict(fields.name_dst),
         fields.status,
         item_id,
       );
-      if (Number(result.changes) !== 1) {
+      if (row === undefined) {
         throw new AppErrors.AppError("request.validation_failed", {
           diagnostic_context: { reason: "translation_patch_item_not_found", item_id },
+        });
+      }
+      if (scope_writer !== null) {
+        const item = create_item(json_parse(row["data"]));
+        scope_writer.write({
+          item_id,
+          status: item.status,
+          file_path: item.file_path,
+          src: item.src,
+          name_src: item.name_src,
         });
       }
     }

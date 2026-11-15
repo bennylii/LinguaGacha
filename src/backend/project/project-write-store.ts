@@ -166,6 +166,8 @@ export class ProjectWriteStore {
     this.database = database;
     this.apply_committed_change = apply_committed_change;
     this.project_change_publisher = project_change_publisher;
+    // Q5f 前保留注入点以维持调用方契约；写入范围已改由事务内数据库读取。
+    void this.cache;
   }
 
   /**
@@ -238,7 +240,6 @@ export class ProjectWriteStore {
         const items = this.read_item_write_records(
           revision_context.database,
           request.projectPath,
-          revision_context.meta,
           request.itemIds,
         );
         const actual_changes = plan_project_item_changes({
@@ -685,7 +686,6 @@ export class ProjectWriteStore {
         : this.read_item_scope_records(
             database,
             request.projectPath,
-            meta,
             request.batch.items.map((item) => item.item_id),
           );
     const quality_kinds = QUALITY_RULE_KINDS.filter((kind) => {
@@ -1055,27 +1055,22 @@ export class ProjectWriteStore {
     return (database) => database.delete_asset(project_path, write.path);
   }
 
-  /** 缓存缺失或落后时回读全表，事务内事实始终拥有最终解释权。 */
+  /** 事务快照内按显式目标与同组协调成员读取，不再依赖全量条目缓存。 */
   private read_item_scope_records(
     database: ProjectDatabaseAccess,
     project: string,
-    meta: JsonRecord,
     ids: readonly number[],
   ): JsonRecord[] {
-    const scope = this.cache?.readItemWriteScope(project, ids);
-    return scope != null && scope.revision === get_section_revision(meta, "items")
-      ? database.get_items_by_ids(project, scope.ids)
-      : database.get_all_items(project);
+    return database.read_item_write_scope(project, ids);
   }
 
   /** 事务内读取并归一候选 Item，供局部意图和重复组协调共同使用。 */
   private read_item_write_records(
     database: ProjectDatabaseAccess,
     project_path: string,
-    meta: JsonRecord,
     ids: readonly number[],
   ): ProjectItemWriteRecord[] {
-    const raw_items = this.read_item_scope_records(database, project_path, meta, ids);
+    const raw_items = this.read_item_scope_records(database, project_path, ids);
     return raw_items.flatMap((value) => {
       const item = create_item(value);
       if (item.id === undefined || item.id <= 0) return [];
@@ -1093,7 +1088,6 @@ export class ProjectWriteStore {
     const items = this.read_item_write_records(
       database,
       project_path,
-      meta,
       patches.map((patch) => patch.item_id),
     );
     const current_by_id = new Map(items.map((item) => [item.item_id, item]));

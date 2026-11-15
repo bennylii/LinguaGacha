@@ -1,5 +1,8 @@
 import type { ProjectItemPublicRecord } from "../../domain/item";
-import { build_project_item_duplicate_key } from "../../shared/project/project-item-duplicates";
+import {
+  build_project_item_duplicate_key,
+  is_project_item_coordinator_status,
+} from "../../shared/project/project-item-duplicates";
 import type { ProjectCommittedItems } from "../project/project-committed-change";
 import type { ItemBatchBudget, ItemBatchProjection } from "./cache-types";
 import { AppError } from "../../shared/error";
@@ -77,13 +80,7 @@ export class ItemCache {
       visited.add(key);
       for (const member of this.duplicate_groups.get(key) ?? []) {
         const status = this.items_by_id.get(member)?.status;
-        if (
-          status === "NONE" ||
-          status === "DUPLICATED" ||
-          status === "PROCESSED" ||
-          status === "ERROR"
-        )
-          ids.add(member);
+        if (status !== undefined && is_project_item_coordinator_status(status)) ids.add(member);
       }
     }
     return [...ids].sort((a, b) => a - b);

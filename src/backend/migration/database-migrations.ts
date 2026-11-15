@@ -6,6 +6,7 @@ import type { DatabaseWritebackMigration } from "./migration-types";
 import { JsonTool } from "../../shared/utils/json-tool";
 import { row_text } from "./migration-row";
 import { run_project_schema_migration } from "./database/project-schema-migration";
+import { run_project_item_duplicate_scope_migration } from "./database/project-item-duplicate-scope-migration";
 import { run_project_item_public_contract_migration } from "./database/project-item-public-contract-migration";
 import { run_project_item_stable_metadata_migration } from "./database/project-item-stable-metadata-migration";
 import { run_project_rule_storage_migration } from "./database/project-rule-storage-migration";
@@ -21,6 +22,7 @@ const DATABASE_WRITEBACK_MIGRATIONS: readonly DatabaseWritebackMigration[] = [
   { id: "project-item-public-contract", run: run_project_item_public_contract_migration },
   { id: "asset-file-type", run: run_asset_file_type_migration },
   { id: "renpy-rpy-file-type", run: run_renpy_rpy_file_type_migration },
+  { id: "project-item-duplicate-scope", run: run_project_item_duplicate_scope_migration },
 ];
 export const PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY =
   "applied_writeback_migrations";

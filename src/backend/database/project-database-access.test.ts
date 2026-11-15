@@ -4,7 +4,10 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { beforeEach, afterEach, it, expect } from "vitest";
 import { ProjectDatabase } from "./database-operations";
+import { build_project_item_duplicate_hash } from "./item-duplicate-scope";
 import { ZstdTool } from "./zstd-tool";
+import { build_project_item_public_record, create_item } from "../../domain/item";
+import { plan_project_item_changes } from "../../shared/project/project-item-write-planner";
 import { read_pdf_document } from "../file/pdf/pdf-document";
 import { create_pdf_fixture } from "../file/pdf/test-support";
 
@@ -127,6 +130,121 @@ it("批量替换 item 后保持回查顺序并支持字段补丁", async () => {
       status: "PROCESSED",
     },
   ]);
+});
+
+it("写入范围保留显式目标并补入同文协调成员", async () => {
+  const { database, lg_path } = await create_database_project("write-scope");
+  await database.transaction(lg_path, (writer) => {
+    writer.add_asset(lg_path, "a.txt", Buffer.from("source"), "TXT", null);
+    writer.set_items(lg_path, [
+      { id: 1, file_path: "a.txt", src: "同文", name_src: "Alice", status: "NONE" },
+      { id: 2, file_path: "a.txt", src: "同文", name_src: "Alice", status: "DUPLICATED" },
+      { id: 3, file_path: "a.txt", src: "同文", name_src: "Alice", status: "PROCESSED" },
+      { id: 4, file_path: "a.txt", src: "同文", name_src: "Alice", status: "RULE_SKIPPED" },
+      { id: 5, file_path: "a.txt", src: "同文", name_src: "Alice", status: "EXCLUDED" },
+      { id: 6, file_path: "a.txt", src: "其它", name_src: "Alice", status: "NONE" },
+      { id: 7, file_path: "a.txt", src: "同文", name_src: "Bob", status: "NONE" },
+      { id: 8, file_path: "a.txt", src: "同文", name_src: ["Alice", "格式"], status: "NONE" },
+      { id: 9, file_path: "b.txt", src: "同文", name_src: "Alice", status: "NONE" },
+    ]);
+  });
+  const read_scope = (item_ids: number[]) =>
+    database.read(lg_path, (reader) => reader.read_item_write_scope(lg_path, item_ids));
+  const ids = async (item_ids: number[]) => (await read_scope(item_ids)).map((item) => item["id"]);
+
+  expect(await ids([5])).toEqual([1, 2, 3, 5, 8]);
+  expect(await ids([4])).toEqual([1, 2, 3, 4, 8]);
+  expect(await ids([8, 1, 8])).toEqual([1, 2, 3, 8]);
+  expect(await ids([999])).toEqual([]);
+  expect(await read_scope([9])).toEqual([
+    expect.objectContaining({ id: 9, file_type: "NONE", src: "同文" }),
+  ]);
+
+  await database.transaction(lg_path, (writer) =>
+    writer.patch_item_translation_fields(lg_path, [
+      { item_id: 1, next: { dst: "", name_dst: null, status: "EXCLUDED" } },
+      { item_id: 4, next: { dst: "", name_dst: null, status: "NONE" } },
+      { item_id: 2, next: { dst: "", name_dst: null, status: "RULE_SKIPPED" } },
+    ]),
+  );
+  expect(await ids([3])).toEqual([3, 4, 8]);
+  expect(await ids([1])).toEqual([1, 3, 4, 8]);
+});
+
+it("写入范围按完整重复身份和协调状态过滤哈希候选", async () => {
+  const { database, lg_path } = await create_database_project("write-scope-guard");
+  await database.transaction(lg_path, (writer) => {
+    writer.set_items(lg_path, [
+      { id: 1, file_path: "a.txt", src: "同文", name_src: "Alice", status: "NONE" },
+      { id: 2, file_path: "a.txt", src: "其它", name_src: "Alice", status: "NONE" },
+      { id: 3, file_path: "a.txt", src: "同文", name_src: "Alice", status: "RULE_SKIPPED" },
+    ]);
+  });
+  const shared_hash = build_project_item_duplicate_hash(
+    create_item({ file_path: "a.txt", src: "同文", name_src: "Alice" }),
+  );
+  await database.close_project(lg_path);
+  using raw = new DatabaseSync(lg_path);
+  // 人为制造候选哈希命中：一个身份不同，一个状态不参与协调。
+  raw.prepare("UPDATE item_duplicate_scope SET hash = ? WHERE item_id = 2").run(shared_hash);
+  raw.prepare("INSERT INTO item_duplicate_scope (item_id, hash) VALUES (?, ?)").run(3, shared_hash);
+
+  const scope = await database.read(lg_path, (reader) =>
+    reader.read_item_write_scope(lg_path, [1]),
+  );
+  expect(scope.map((item) => item["id"])).toEqual([1]);
+});
+
+it("局部写入范围与全量重复协调结果等价", async () => {
+  const { database, lg_path } = await create_database_project("scope-equivalence");
+  await database.transaction(lg_path, (writer) =>
+    writer.set_items(lg_path, [
+      { id: 1, src: "同文", status: "NONE", name_src: ["甲", "乙"] },
+      { id: 2, src: "同文", status: "DUPLICATED", name_src: ["甲", "乙"] },
+      { id: 3, src: "同文", status: "ERROR", name_src: ["甲", "乙"] },
+      { id: 4, src: "同文", status: "RULE_SKIPPED", name_src: ["甲", "乙"] },
+      { id: 5, src: "同文", status: "NONE", name_src: ["丙"] },
+      { id: 6, src: "同文", status: "NONE", name_src: ["甲", "乙"], file_path: "other.txt" },
+    ]),
+  );
+  const items = await database.read(lg_path, (reader) =>
+    reader
+      .get_all_items(lg_path)
+      .map((record) => build_project_item_public_record(create_item(record))),
+  );
+  const read_scope_ids = async (item_id: number): Promise<Set<number>> =>
+    new Set(
+      (
+        await database.read(lg_path, (reader) => reader.read_item_write_scope(lg_path, [item_id]))
+      ).map((record) => Number(record["id"])),
+    );
+  expect([...(await read_scope_ids(1))].sort((left, right) => left - right)).toEqual([1, 2, 3]);
+  expect([...(await read_scope_ids(4))].sort((left, right) => left - right)).toEqual([1, 2, 3, 4]);
+
+  for (const target of items) {
+    const scope_ids = await read_scope_ids(target.item_id);
+    const scoped_items = items.filter((item) => scope_ids.has(item.item_id));
+    for (const status of ["NONE", "DUPLICATED", "PROCESSED", "ERROR", "EXCLUDED"] as const) {
+      for (const enabled of [false, true]) {
+        const explicit_changes = [
+          { item_id: target.item_id, current: target, next: { ...target, status } },
+        ];
+        expect(
+          plan_project_item_changes({
+            items: scoped_items,
+            explicit_changes,
+            duplicate_filter_enabled: enabled,
+          }),
+        ).toEqual(
+          plan_project_item_changes({
+            items,
+            explicit_changes,
+            duplicate_filter_enabled: enabled,
+          }),
+        );
+      }
+    }
+  }
 });
 
 it("事务同步写入 item、规则和 meta，并让工程摘要反映当前事实", async () => {

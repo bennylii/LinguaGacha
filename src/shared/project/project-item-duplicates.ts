@@ -20,6 +20,21 @@ export type ProjectDuplicateStatusChange = Readonly<{
   status: "NONE" | "DUPLICATED"; // 协调器拥有的两个状态
 }>;
 
+/** 会参与重复协调的状态；写入范围只补入这些成员。 */
+export const PROJECT_ITEM_COORDINATOR_STATUSES = [
+  "NONE",
+  "DUPLICATED",
+  "PROCESSED",
+  "ERROR",
+] as const;
+
+const PROJECT_ITEM_COORDINATOR_STATUS_SET = new Set<ItemStatus>(PROJECT_ITEM_COORDINATOR_STATUSES);
+
+/** 判断条目状态是否由重复协调器维护，决定是否进入写入范围表。 */
+export function is_project_item_coordinator_status(status: ItemStatus): boolean {
+  return PROJECT_ITEM_COORDINATOR_STATUS_SET.has(status);
+}
+
 type DuplicateGroup = {
   candidates: ProjectDuplicateItem[]; // 可在 NONE 与 DUPLICATED 间协调的成员
   has_anchor: boolean; // PROCESSED 或 ERROR 已承担组代表

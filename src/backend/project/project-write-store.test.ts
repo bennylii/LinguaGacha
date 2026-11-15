@@ -1,7 +1,5 @@
 import { adapt_project_change } from "./project-write-event-adapter";
 import { ProjectSessionState } from "./project-session-state";
-import { ItemCache } from "../cache/item-cache";
-import { ProjectDataReader } from "./project-data-reader";
 import { read_pdf_document } from "../file/pdf/pdf-document";
 import { create_item, type Item } from "../../domain/item";
 import { create_pdf_fixture } from "../file/pdf/test-support";
@@ -216,22 +214,11 @@ describe("ProjectWriteStore", () => {
     ]);
   });
 
-  it("缓存范围在相同修订下局部读取，落后时回退并包含被动重复变化", async () => {
-    const { database, project_path } = await create_store("scope");
+  it("事务范围读取目标及同文协调成员，不依赖全量缓存", async () => {
+    const { database, project_path, store } = await create_store("scope");
     await seed_duplicate_items(database, project_path);
-    const items = new ItemCache();
-    items.replace(
-      (
-        await database.read(project_path, (access) => ({
-          item_records: new ProjectDataReader(access).read_items(project_path),
-        }))
-      ).item_records,
-    );
     const all = vi.spyOn(database, "get_all_items");
-    const partial = vi.spyOn(ProjectDatabaseAccess.prototype, "get_items_by_ids");
-    const store = new ProjectWriteStore(database, () => undefined, null, {
-      readItemWriteScope: (_project, ids) => ({ ids: items.readWriteScope(ids), revision: 0 }),
-    });
+    const scope = vi.spyOn(ProjectDatabaseAccess.prototype, "read_item_write_scope");
     const first = await store.apply_translation_item_patches({
       projectPath: project_path,
       items: [{ item_id: 1, patch: { status: "EXCLUDED" } }],
@@ -239,7 +226,7 @@ describe("ProjectWriteStore", () => {
     });
     expect(first).toEqual({ changed_item_ids: [1, 2], section_revisions: { items: 1 } });
     expect(all).not.toHaveBeenCalled();
-    expect(partial).toHaveBeenCalledWith(project_path, [1, 2]);
+    expect(scope).toHaveBeenCalledWith(project_path, [1]);
     await database.transaction(project_path, async (writer) =>
       writer.set_items(project_path, [
         ...(await writer.get_all_items(project_path)),
@@ -252,6 +239,7 @@ describe("ProjectWriteStore", () => {
       translationExtras: {},
     });
     expect(second).toEqual({ changed_item_ids: [2, 3], section_revisions: { items: 2 } });
+    expect(scope).toHaveBeenLastCalledWith(project_path, [2]);
     expect((await database.get_items_by_ids(project_path, [3]))[0]).toMatchObject({
       status: "NONE",
     });

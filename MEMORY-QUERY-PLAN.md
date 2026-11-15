@@ -920,6 +920,34 @@ WAL 在批次写入、发布、单条增量、候选丢弃和旧代回收后观�
 - 工作台刷新改为 SQL 聚合，`read_item_status_counts()` 会扫描 `items.data` 的 `file_path`/`status`；大样本延迟与并发会话影响未实测，属于后续性能验证。
 - 不撤 `ItemCache`，不迁移质量统计、写入范围、工作区、批量规划或加载提交路径。
 
+#### Q5b 写入范围实现（2026-11-15）
+
+**存储裁决与依据：**
+
+- 采用协调状态范围表 `item_duplicate_scope(item_id INTEGER PRIMARY KEY, hash BLOB NOT NULL)` 和 `idx_item_duplicate_scope_hash`，只保存 `NONE`、`DUPLICATED`、`PROCESSED`、`ERROR` 成员。三者对比证据见 `lg-memory-query-q5b-backfill-calibration-20261115-01`：C 回填约 `17.6 s`、WAL 高水位 `38,303,672` 字节、主库增量 `38,027,264` 字节；B 为 `27.3 s` / `76,644,392` 字节 / `76,144,640` 字节；A 为 `75.6 s` / `418,979,312` 字节 / `88,166,400` 字节。
+- C 表内 `458,146` 行、`418,172` 个不同哈希、最大协调组 `1,874` 行；Q0d 的 `458,898` 行空正文 `RULE_SKIPPED` 组不进入范围表，候选查询不再读取该组。基线为 `347,926,528` 字节、`917,793` 行、`SHA-256 65B613AF15F7AE8246877DD47E0EA418170D3AA2D392B481124E46029C6C5769`。
+- 哈希固定为 SHA-256；SQLite 3.50.4 无 `sha3`。哈希只用于候选索引，命中后始终比较 `build_project_item_duplicate_key()` 的完整键。
+
+**实现落点：**
+
+- `project-schema-migration` 幂等创建范围表和哈希索引；写回迁移 `project-item-duplicate-scope` 追加在 `renpy-rpy-file-type` 之后，在同一事务内删除索引、清空范围表、按最终 item 事实插入协调成员并重建索引。损坏 JSON 跳过并保留原文，非协调状态不进入范围表。
+- `ProjectDatabaseAccess.read_item_write_scope()` 在事务快照内先按主键读取显式目标，再按哈希读取候选，最后按完整重复身份和协调状态过滤；显式目标无论状态都保留，结果按持久 id 升序，`file_type` 继续由 assets 补齐。`read_items_by_ids()` 与全量读取共享同一资产格式映射。
+- 写入维护集中在 `create_item_duplicate_scope_writer()`：`set_items` 重建范围成员；`patch_item_translation_fields` 在状态进入或离开协调集合时增删成员；`write_item_migration` 只在数据实际写回后维护，且范围写入失败不会被逐行容错吞掉。
+- `ProjectWriteStore` 的写入范围改为 `read_item_write_scope()`，不再按 items revision 选择缓存或全表回退；`ItemCache` 与构造参数保留到 `Q5f`，当前构造参数只维持调用方契约。
+
+**验证：**
+
+- `npm run typecheck`、`npm run lint`、`npm run check`、本任务文件格式化检查通过。
+- `5` 文件 `71` 项定向测试通过：`project-database-access`、`project-write-store`、`database-migrations`、`item-migration`、`item-cache`。
+- 覆盖范围表 schema 与迁移顺序、损坏 JSON 跳过、状态进入/离开协调集合、身份变化后的哈希更新、显式非协调目标、同组非协调成员排除、哈希碰撞与过期范围行的读取侧过滤、升序与去重，以及局部范围规划与全量重复协调的等价矩阵。
+
+**边界：**
+
+- 未构建或启动应用，未跑性能、真实模型或远端；未暂存、提交或推送。
+- 首次打开旧工程的迁移耗时、`set_items` 重建范围表和单条状态写入的额外主键操作只在测试自有 SQLite 副本上量过，未接产品进程或真实磁盘并发。
+- 范围表是数据库派生事实，依赖应用内所有身份/状态写入口维护；直接执行 SQL 改写 items 的测试或外部工具不会自动同步。
+- 不撤 `ItemCache`，不迁移工作区、质量统计、批量规划或加载提交路径；`Q3` v1 `448 MiB` 与 schema v2 上限均未改写。
+
 ### Q6 — 真实产品集成、正式 A/B 与交付决定
 
 - 每个保留候选既对比上一通过阶段，也最终对比固定 `U0`。禁止逐步移动基线来掩盖累积回退。
