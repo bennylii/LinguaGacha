@@ -17,8 +17,6 @@ import { wolf_files } from "../../test/wolf-fixture";
 import { wolf_archive_fixture } from "../../test/wolf-archive-fixture";
 import { evb_fixture } from "../../test/evb-fixture";
 import { rgss_archive_fixture } from "../../test/rgss-archive-fixture";
-import { CacheManager } from "../cache/cache-manager";
-import type { ComputeWorkerClient } from "../worker/compute-worker-client";
 import { ProjectSummaryService } from "./project-summary-service";
 import { read_zip_fixture, write_zip, zip_text } from "../../test/zip-fixture";
 import {
@@ -2068,7 +2066,7 @@ describe("ProjectContentService", () => {
     }
   });
 
-  it("预览、导入、缓存查询和工作台命令按准确路径区分空格文件，并关联 KVJSON 与 PDF 事实", async () => {
+  it("预览、导入、工作台查询和工作台命令按准确路径区分空格文件，并关联 KVJSON 与 PDF 事实", async () => {
     const { database, service, session_state, lg_path } = await create_service();
     const settings = {
       source_language: "ALL",
@@ -2076,12 +2074,7 @@ describe("ProjectContentService", () => {
       skip_duplicate_source_text_enable: false,
     };
     await database.transaction(lg_path, (writer) => writer.upsert_meta_entries(lg_path, settings));
-    const cache = new CacheManager({
-      database,
-      logManager: null,
-      workerClient: { run: vi.fn(), dispose: vi.fn() } as unknown as ComputeWorkerClient,
-    });
-    const summary = new ProjectSummaryService(session_state, cache);
+    const summary = new ProjectSummaryService(session_state, database);
     const source_paths = [" a.json", "a.json", " book.pdf"].map(project_path);
     fs.writeFileSync(source_paths[0]!, JSON.stringify({ "line\nother": "", line: "" }));
     fs.writeFileSync(source_paths[1]!, JSON.stringify({ plain: "" }));
@@ -2114,9 +2107,8 @@ describe("ProjectContentService", () => {
           imported.map((item) => ({ ...item, dst: "keep", status: "PROCESSED" })),
         ),
       );
-      /** 从真实缓存查询获取命令路径与修订，覆盖持久化后的消费链。 */
+      /** 从数据库读取命令路径与修订，覆盖持久化后的消费链。 */
       async function read_planning_state() {
-        await cache.warmProject(lg_path);
         const result = await summary.read();
         return { files: result.snapshot.entries, section_revisions: result.sectionRevisions };
       }

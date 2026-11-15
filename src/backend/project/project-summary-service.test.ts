@@ -1,77 +1,46 @@
 import type { JsonRecord } from "../../domain/json";
 import type { ProjectDatabaseAccess } from "../database/database-operations";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ProjectDatabaseAccess as DatabaseAccess } from "../database/database-operations";
-import { build_project_committed_change } from "./project-committed-change";
-import type { ProjectDataSection } from "../../shared/project-event";
+import {
+  add_project_translation_status_count,
+  create_project_translation_status_counts,
+  type ProjectTranslationStatusCounts,
+} from "../../shared/project-translation-stats";
 import { create_pdf_fixture } from "../file/pdf/test-support";
 import { read_pdf_document } from "../file/pdf/pdf-document";
 
-import { CacheManager } from "../cache/cache-manager";
 import { ProjectDatabase } from "../database/database-operations";
 import { ProjectSessionState } from "./project-session-state";
-import type { ComputeWorkerClient } from "../worker/compute-worker-client";
 import { ProjectSummaryService } from "./project-summary-service";
 import type { PDFSummary } from "../../shared/pdf";
 
-it("工作台同步读取提交缓存，PDF 修改、文本提交及文件删除与修订一致", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lg-summary-cache-"));
+it("工作台摘要按数据库提交事实返回文件进度与修订", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lg-summary-db-"));
   const project = path.join(root, "test.lg");
   const bytes = create_pdf_fixture();
   const document = read_pdf_document(bytes);
   const database = new ProjectDatabase("1.0.0");
   const session = new ProjectSessionState();
-  const cache = new CacheManager({
-    database,
-    logManager: null,
-    workerClient: {} as ComputeWorkerClient,
-  });
-  const summaries = vi.spyOn(DatabaseAccess.prototype, "read_pdf_summaries");
   try {
     await database.create_project(project, "test", (writer) => {
       writer.add_asset(project, "book.pdf", bytes, "PDF", document);
       writer.add_asset(project, "script.txt", Buffer.from("こんにちは"), "TXT", null);
       writer.set_items(project, [create_item({})]);
     });
-    await cache.warmProject(project);
-    expect(summaries).toHaveBeenCalledTimes(1);
     await session.mark_loaded(project);
-    const service = new ProjectSummaryService(session, cache);
-    summaries.mockClear();
-    expect(service.read().snapshot.entries[0]?.progress.completed_count).toBe(0);
-    expect(summaries).not.toHaveBeenCalled();
-    const commit = async (
-      sections: ProjectDataSection[],
-      write: (writer: ProjectDatabaseAccess) => void,
-    ) => {
-      const change = await database.transaction(project, (writer) => {
-        write(writer);
-        const meta = writer.get_all_meta(project);
-        return build_project_committed_change(
-          writer,
-          {
-            projectPath: project,
-            source: "test",
-            updatedSections: sections,
-            qualityStatisticsScope: "none",
-            changedItemIds: [1],
-          },
-          meta,
-        );
-      });
-      await cache.applyCommittedChange(change);
-    };
-    await commit(["pdf"], (writer) => {
+    const service = new ProjectSummaryService(session, database);
+    expect((await service.read()).snapshot.entries[0]?.progress.completed_count).toBe(0);
+    await database.transaction(project, (writer) => {
       writer.write_pdf_page(project, "book.pdf", {
         ...document.pages[0]!,
         translation: { kind: "keep", reason: "封面" },
       });
       writer.set_meta(project, "project_runtime_revision.pdf", 1);
     });
-    expect(service.read()).toMatchObject({
+    expect(await service.read()).toMatchObject({
       sectionRevisions: { pdf: 1 },
       snapshot: {
         entries: expect.arrayContaining([
@@ -79,32 +48,25 @@ it("工作台同步读取提交缓存，PDF 修改、文本提交及文件删除
         ]),
       },
     });
-    expect(summaries).toHaveBeenCalledTimes(1);
-    summaries.mockClear();
-    await commit(["items"], (writer) => {
+    await database.transaction(project, (writer) => {
       writer.patch_item_translation_fields(project, [
         { item_id: 1, next: { dst: "译文", name_dst: null, status: "PROCESSED" } },
       ]);
       writer.set_meta(project, "project_runtime_revision.items", 2);
     });
-    expect(service.read().sectionRevisions.items).toBe(2);
-    expect(service.read_translation_stats().stats.completed_count).toBe(1);
-    expect(summaries).not.toHaveBeenCalled();
-    await commit(["files", "pdf"], (writer) => {
+    expect((await service.read()).sectionRevisions.items).toBe(2);
+    expect((await service.read_translation_stats()).stats.completed_count).toBe(1);
+    await database.transaction(project, (writer) => {
       writer.delete_asset(project, "book.pdf");
       writer.set_meta(project, "project_runtime_revision.files", 1);
       writer.set_meta(project, "project_runtime_revision.pdf", 2);
     });
-    expect(service.read()).toMatchObject({
+    expect(await service.read()).toMatchObject({
       sectionRevisions: { files: 1, pdf: 2, items: 2 },
       snapshot: { entries: [{ rel_path: "script.txt", progress: { completed_count: 1 } }] },
     });
-    expect(cache.pdf.readBlock()).toEqual({});
-    expect(summaries).toHaveBeenCalledTimes(1);
-    cache.clearProject();
-    expect(cache.pdf.readBlock()).toEqual({});
+    expect(await database.read_pdf_summaries(project)).toEqual({});
   } finally {
-    summaries.mockRestore();
     await database.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -130,7 +92,7 @@ function create_item(overrides: JsonRecord): JsonRecord {
 }
 
 describe("ProjectSummaryService", () => {
-  it("从 CacheManager 返回项目摘要与 revision", async () => {
+  it("从数据库返回项目摘要与 revision", async () => {
     const { service } = await create_service([
       create_item({ id: 1, status: "PROCESSED" }),
       create_item({ id: 2, src: "失敗", status: "ERROR" }),
@@ -182,7 +144,7 @@ describe("ProjectSummaryService", () => {
       ],
     );
 
-    const result = service.read_translation_stats();
+    const result = await service.read_translation_stats();
     expect(result).toMatchObject({
       projectPath: "E:/Project/demo.lg",
       stats: {
@@ -216,6 +178,52 @@ describe("ProjectSummaryService", () => {
     ]);
   });
 
+  it("工程统计包含无文件路径条目，工作台只按资产列文件", async () => {
+    const { service } = await create_service([
+      create_item({ id: 1, file_path: "", status: "PROCESSED" }),
+      create_item({ id: 2, file_path: "script.txt", status: "NONE" }),
+    ]);
+
+    expect((await service.read_translation_stats()).stats).toMatchObject({
+      total_items: 2,
+      completed_count: 1,
+      pending_count: 1,
+    });
+    expect((await service.read()).snapshot.entries).toMatchObject([
+      { rel_path: "script.txt", progress: { total_count: 1, pending_count: 1 } },
+    ]);
+  });
+
+  it("零条目文本资产仍返回全零进度", async () => {
+    const { service } = await create_service(
+      [],
+      [
+        { path: "empty.txt", sort_order: 0, file_type: "TXT" },
+        { path: "book.pdf", sort_order: 1, file_type: "PDF" },
+      ],
+      {
+        "book.pdf": { pages: 2, translated_pages: 1, omitted_pages: 1, kept_pages: 0 },
+      },
+    );
+
+    const entries = (await service.read()).snapshot.entries;
+    expect(entries[0]).toEqual({
+      rel_path: "empty.txt",
+      file_type: "TXT",
+      sort_index: 0,
+      progress: {
+        unit: "line",
+        total_count: 0,
+        completed_count: 0,
+        skipped_count: 0,
+        failed_count: 0,
+        pending_count: 0,
+        completion_percent: 0,
+      },
+    });
+    expect(entries[1]?.progress.total_count).toBe(2);
+  });
+
   it("PDF 按原页汇总译稿、确认保留和省略，失败状态不适用", async () => {
     const { service } = await create_service(
       [],
@@ -240,10 +248,10 @@ describe("ProjectSummaryService", () => {
         },
       },
     ]);
-    expect(service.read_translation_stats().stats.total_items).toBe(0);
+    expect((await service.read_translation_stats()).stats.total_items).toBe(0);
   });
 
-  // 通过 CacheManager 热机后再构造 query service，覆盖首次页面 query 依赖的真实缓存路径。
+  // 轻量数据库桩只覆盖文件到进度的映射；SQL 分组由访问层测试覆盖。
   async function create_service(
     items: Record<string, unknown>[],
     asset_records: Array<{ path: string; sort_order: number; file_type: string }> = [
@@ -253,32 +261,36 @@ describe("ProjectSummaryService", () => {
   ): Promise<{
     service: ProjectSummaryService;
   }> {
+    const status_counts = build_status_counts(items);
     const database = {
-      read_pdf_summaries: () => pdf_summaries,
       async read<T>(_path: string, callback: (reader: ProjectDatabaseAccess) => T): Promise<T> {
         return callback(this as unknown as ProjectDatabaseAccess);
       },
       get_all_meta: () => ({
         "project_runtime_revision.items": 7,
       }),
-      get_all_items: () => items,
       get_all_asset_records: () => asset_records,
-      get_rules: () => [],
-      get_rule_text: () => "",
+      read_pdf_summaries: () => pdf_summaries,
+      read_item_status_counts: () => status_counts,
     } as unknown as ProjectDatabase;
-    const cache = new CacheManager({
-      database,
-      logManager: null,
-      workerClient: {
-        run: async () => ({}),
-        dispose: async () => undefined,
-      } as unknown as ComputeWorkerClient,
-    });
-    await cache.warmProject("E:/Project/demo.lg");
     const session_state = new ProjectSessionState();
-    session_state.mark_loaded("E:/Project/demo.lg");
+    await session_state.mark_loaded("E:/Project/demo.lg");
     return {
-      service: new ProjectSummaryService(session_state, cache),
+      service: new ProjectSummaryService(session_state, database),
     };
   }
 });
+
+/** 测试桩按共享分类器生成与 SQL 聚合相同形状的文件桶。 */
+function build_status_counts(
+  items: readonly Record<string, unknown>[],
+): Map<string, ProjectTranslationStatusCounts> {
+  const counts_by_file = new Map<string, ProjectTranslationStatusCounts>();
+  for (const item of items) {
+    const file_path = String(item.file_path ?? "");
+    const counts = counts_by_file.get(file_path) ?? create_project_translation_status_counts();
+    add_project_translation_status_count(counts, String(item.status ?? "NONE"));
+    counts_by_file.set(file_path, counts);
+  }
+  return counts_by_file;
+}

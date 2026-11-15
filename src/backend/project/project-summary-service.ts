@@ -1,9 +1,12 @@
 import type { ProjectFileRecord } from "./project-file-records";
 import {
-  build_project_translation_stats,
+  build_project_translation_stats_from_counts,
   calculate_completion_percent,
+  create_project_translation_status_counts,
+  merge_project_translation_status_counts,
+  type ProjectTranslationStatusCounts,
 } from "../../shared/project-translation-stats";
-import type { ProjectItemPublicRecord } from "../../domain/item";
+import type { ProjectDatabase } from "../database/database-operations";
 import type { PDFSummary } from "../../shared/pdf";
 import type {
   WorkbenchFileEntry,
@@ -11,70 +14,82 @@ import type {
   WorkbenchQueryResponse,
 } from "../../shared/workbench/workbench-query";
 import type { ProjectTranslationStatsResponse } from "../../shared/project-translation-stats";
-import type { CacheReadPort } from "../cache/cache-types";
+import { build_section_revisions_from_meta } from "./project-data-reader";
 
 import type { ProjectSessionState } from "./project-session-state";
 
 /**
- * 后端查询服务从 cache 门面读取热数据，并返回页面级快照。
+ * 后端查询服务从已提交数据库事实读取轻量统计，并返回页面级快照。
  */
 export class ProjectSummaryService {
   /**
-   * session_state 提供工程身份，cache 提供当前项目热读事实。
+   * session_state 提供工程身份，database 提供资产顺序、状态计数、PDF 摘要与修订。
    */
   public constructor(
     private readonly session_state: ProjectSessionState,
-    private readonly cache: CacheReadPort,
+    private readonly database: ProjectDatabase,
   ) {}
 
   /**
-   * 工作台快照承接文件列表，跨页面翻译统计由独立查询提供。
+   * 工作台快照一次读取资产顺序、PDF 摘要、条目状态计数和修订。
    */
-  public read(): WorkbenchQueryResponse {
+  public async read(): Promise<WorkbenchQueryResponse> {
     const project_path = this.session_state.require_loaded_project_path();
-    const items = this.cache.items.readItems();
-    const cached_file_entries = this.cache.files.readFileEntries();
-    const pdf = this.cache.pdf.readBlock();
+    // 资产、PDF、状态计数和修订必须来自同一数据库批次，避免提交窗口内拼出新旧事实。
+    const snapshot = await this.database.read(project_path, (reader) => {
+      const files = reader.get_all_asset_records(project_path).map((asset): ProjectFileRecord => ({
+        rel_path: asset.path,
+        file_type: asset.file_type,
+        sort_index: asset.sort_order,
+      }));
+      return {
+        files,
+        pdf: reader.read_pdf_summaries(project_path),
+        status_counts: reader.read_item_status_counts(project_path),
+        section_revisions: build_section_revisions_from_meta(reader.get_all_meta(project_path)),
+      };
+    });
     return {
       projectPath: project_path,
-      sectionRevisions: this.cache.readSectionRevisions(),
+      sectionRevisions: snapshot.section_revisions,
       snapshot: {
-        entries: this.build_file_entries(items, cached_file_entries, pdf),
+        entries: this.build_file_entries(snapshot.files, snapshot.status_counts, snapshot.pdf),
       },
     };
   }
 
-  /** 工程身份随统计返回，供共享缓存隔离切换期间的响应。 */
-  public read_translation_stats(): ProjectTranslationStatsResponse {
+  /** 工程身份随统计返回，供工程切换期间的迟到响应识别。 */
+  public async read_translation_stats(): Promise<ProjectTranslationStatsResponse> {
     const projectPath = this.session_state.require_loaded_project_path();
+    const status_counts = await this.database.read(projectPath, (reader) =>
+      reader.read_item_status_counts(projectPath),
+    );
+    const totals = create_project_translation_status_counts();
+    // 空路径桶也参与汇总，工程统计与工作台逐文件口径保持分离。
+    for (const counts of status_counts.values()) {
+      merge_project_translation_status_counts(totals, counts);
+    }
     return {
       projectPath,
-      stats: build_project_translation_stats(this.cache.items.readItems()),
+      stats: build_project_translation_stats_from_counts(totals),
     };
   }
 
   /**
-   * 按文件路径聚合列表与进度，顺序由 FileCache 拥有。
+   * 按文件路径聚合列表与进度，顺序由数据库资产顺序拥有。
    */
   private build_file_entries(
-    items: ProjectItemPublicRecord[],
-    cached_file_entries: ProjectFileRecord[],
+    files: readonly ProjectFileRecord[],
+    status_counts: ReadonlyMap<string, ProjectTranslationStatusCounts>,
     pdf_summaries: Record<string, PDFSummary>,
   ): WorkbenchFileEntry[] {
-    const entries_by_path = new Map<string, ProjectItemPublicRecord[]>();
-    for (const item of items) {
-      const file_path = item.file_path;
-      if (file_path === "") {
-        continue;
-      }
-      const bucket = entries_by_path.get(file_path) ?? [];
-      bucket.push(item);
-      entries_by_path.set(file_path, bucket);
-    }
-    return cached_file_entries.map((file_entry) => {
-      const file_items = entries_by_path.get(file_entry.rel_path) ?? [];
-      return this.build_project_file_entry(file_entry, file_items, pdf_summaries);
-    });
+    return files.map((file_entry) =>
+      this.build_project_file_entry(
+        file_entry,
+        status_counts.get(file_entry.rel_path),
+        pdf_summaries,
+      ),
+    );
   }
 
   /**
@@ -82,12 +97,12 @@ export class ProjectSummaryService {
    */
   private build_project_file_entry(
     file_entry: ProjectFileRecord,
-    file_items: ProjectItemPublicRecord[],
+    status_counts: ProjectTranslationStatusCounts | undefined,
     pdf_summaries: Record<string, PDFSummary>,
   ): WorkbenchFileEntry {
     let progress: WorkbenchFileProgress;
     if (file_entry.file_type === "PDF") {
-      // ProjectDataReader 以页面摘要的键标记 PDF 文件，缓存与数据库写入同步更新。
+      // ProjectDataReader 以页面摘要的键标记 PDF 文件，数据库写入同步更新。
       const pdf = pdf_summaries[file_entry.rel_path]!;
       const skipped_count = pdf.kept_pages + pdf.omitted_pages; // 两种处置均完成处理，导出时仍区分保留与省略。
       progress = {
@@ -104,7 +119,9 @@ export class ProjectSummaryService {
         ),
       };
     } else {
-      const { total_items, ...stats } = build_project_translation_stats(file_items);
+      const { total_items, ...stats } = build_project_translation_stats_from_counts(
+        status_counts ?? create_project_translation_status_counts(),
+      );
       progress = { unit: "line", total_count: total_items, ...stats };
     }
     return {

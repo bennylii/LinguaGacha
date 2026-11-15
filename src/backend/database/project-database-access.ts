@@ -11,6 +11,11 @@ import { JsonTool } from "../../shared/utils/json-tool";
 import * as AppErrors from "../../shared/error";
 import type { ProjectItemWriteFields } from "../../shared/project/project-item-update";
 import { normalize_project_item_field_patch } from "../../shared/project/project-item-update";
+import {
+  add_project_translation_status_count,
+  create_project_translation_status_counts,
+  type ProjectTranslationStatusCounts,
+} from "../../shared/project-translation-stats";
 
 import {
   read_json_record,
@@ -322,6 +327,15 @@ export class ProjectDatabaseAccess {
     return this.with_project_connection(project_path, (db) => this.read_item_count(db));
   }
 
+  /** 按文件聚合条目状态计数，工作台和工程统计不复制完整条目。 */
+  public read_item_status_counts(
+    project_path: string,
+  ): Map<string, ProjectTranslationStatusCounts> {
+    return this.with_project_connection(project_path, (db) =>
+      this.read_item_status_counts_with_db(db),
+    );
+  }
+
   /** 通过 SQL 聚合条目状态，供进度统计读取。 */
   public get_item_status_summary(project_path: string): JsonRecord {
     return this.with_project_connection(project_path, (db) => this.read_item_status_summary(db));
@@ -549,6 +563,35 @@ export class ProjectDatabaseAccess {
   private read_item_count(db: DatabaseSync): number {
     const row = db.prepare("SELECT COUNT(*) AS count FROM items").get();
     return row === undefined ? 0 : row_number(row, "count");
+  }
+
+  /**
+   * 每个文件只返回状态计数；空文件路径单独成桶，项目统计仍包含这些条目。
+   */
+  private read_item_status_counts_with_db(
+    db: DatabaseSync,
+  ): Map<string, ProjectTranslationStatusCounts> {
+    const counts_by_file = new Map<string, ProjectTranslationStatusCounts>();
+    const rows = db
+      .prepare(
+        `SELECT COALESCE(json_extract(data, '$.file_path'), '') AS file_path,
+                COALESCE(json_extract(data, '$.status'), 'NONE') AS status,
+                COUNT(*) AS count
+         FROM items
+         GROUP BY file_path, status`,
+      )
+      .all();
+    for (const row of rows) {
+      const file_path = row_text(row, "file_path");
+      const counts = counts_by_file.get(file_path) ?? create_project_translation_status_counts();
+      add_project_translation_status_count(
+        counts,
+        row_text(row, "status"),
+        row_number(row, "count"),
+      );
+      counts_by_file.set(file_path, counts);
+    }
+    return counts_by_file;
   }
 
   /**

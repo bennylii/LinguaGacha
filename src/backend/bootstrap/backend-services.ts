@@ -387,7 +387,7 @@ export class BackendServices {
             });
       },
 
-      summary: new ProjectSummaryService(session_state, this.cache_manager),
+      summary: new ProjectSummaryService(session_state, options.database),
       content: project_content,
       translationTransfer: new ProjectTranslationTransferService(
         options.database,

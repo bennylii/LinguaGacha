@@ -301,6 +301,11 @@ export class ProjectDatabase {
   ): Promise<ReturnType<ProjectDatabaseAccess["read_file_counts"]>> {
     return this.read(args[0], (reader) => reader.read_file_counts(...args));
   }
+  public read_item_status_counts(
+    ...args: Parameters<ProjectDatabaseAccess["read_item_status_counts"]>
+  ): Promise<ReturnType<ProjectDatabaseAccess["read_item_status_counts"]>> {
+    return this.read(args[0], (reader) => reader.read_item_status_counts(...args));
+  }
   public read_pdf_summaries(
     ...args: Parameters<ProjectDatabaseAccess["read_pdf_summaries"]>
   ): Promise<ReturnType<ProjectDatabaseAccess["read_pdf_summaries"]>> {

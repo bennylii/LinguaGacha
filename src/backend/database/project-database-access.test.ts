@@ -328,3 +328,50 @@ it("文件候选按外层路径统计全部条目", async () => {
     ]),
   );
 });
+
+it("按文件聚合条目状态计数，并保留空路径与未匹配资产的条目", async () => {
+  const { database, lg_path } = await create_database_project("item-status-counts");
+  await database.transaction(lg_path, (writer) => {
+    writer.add_asset(lg_path, "a.txt", Buffer.from("source"), "TXT", null);
+    writer.add_asset(lg_path, "empty.txt", Buffer.from("source"), "TXT", null);
+    writer.set_items(lg_path, [
+      { file_path: "a.txt", src: "完成", status: "PROCESSED" },
+      { file_path: "a.txt", src: "失败", status: "ERROR" },
+      { file_path: "a.txt", src: "排除", status: "EXCLUDED" },
+      { file_path: "a.txt", src: "规则跳过", status: "RULE_SKIPPED" },
+      { file_path: "a.txt", src: "语言跳过", status: "LANGUAGE_SKIPPED" },
+      { file_path: "a.txt", src: "重复", status: "DUPLICATED" },
+      { file_path: "a.txt", src: "待处理", status: "NONE" },
+      { file_path: "orphan.txt", src: "无资产", status: "PROCESSED" },
+      { file_path: "", src: "无路径", status: "PROCESSED" },
+    ]);
+  });
+
+  const counts = await database.read_item_status_counts(lg_path);
+  expect(counts.size).toBe(3);
+  expect(counts.get("a.txt")).toEqual({
+    total_count: 7,
+    completed_count: 1,
+    failed_count: 1,
+    skipped_count: 4,
+    pending_count: 1,
+  });
+  expect(counts.get("orphan.txt")).toEqual({
+    total_count: 1,
+    completed_count: 1,
+    failed_count: 0,
+    skipped_count: 0,
+    pending_count: 0,
+  });
+  expect(counts.get("")).toEqual({
+    total_count: 1,
+    completed_count: 1,
+    failed_count: 0,
+    skipped_count: 0,
+    pending_count: 0,
+  });
+  expect((await database.get_all_asset_records(lg_path)).map((asset) => asset.path)).toEqual([
+    "a.txt",
+    "empty.txt",
+  ]);
+});
