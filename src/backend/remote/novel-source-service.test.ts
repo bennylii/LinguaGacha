@@ -1303,6 +1303,75 @@ describe("NovelSourceService", () => {
     }
   });
 
+  it("按绑定资产读取旧条目，相同行号的其它资产不参与对齐", async () => {
+    const fixture = await create_fixture({ text: CURRENT_TEXT, remote_text: CURRENT_TEXT });
+    const existing = await fixture.database.get_all_items(fixture.lg_path);
+    await fixture.database.transaction(fixture.lg_path, (writer) => {
+      writer.add_asset(fixture.lg_path, "其它.txt", Buffer.from("其它"), "TXT", null);
+      writer.set_items(fixture.lg_path, [
+        ...existing,
+        {
+          id: 100,
+          row: 0,
+          src: "其它标题",
+          dst: "其它:其它标题",
+          status: "PROCESSED",
+          file_path: "其它.txt",
+        },
+        {
+          id: 101,
+          row: 1,
+          src: "其它一",
+          dst: "其它:其它一",
+          status: "PROCESSED",
+          file_path: "其它.txt",
+        },
+        {
+          id: 102,
+          row: 2,
+          src: "其它二",
+          dst: "其它:其它二",
+          status: "PROCESSED",
+          file_path: "其它.txt",
+        },
+        { id: 200, src: "缺行", dst: "缺行译文", status: "PROCESSED", file_path: ASSET_PATH },
+      ]);
+    });
+    const read_all_items = vi.spyOn(fixture.database, "get_all_items");
+    const read_asset_items = vi.spyOn(fixture.database, "get_items_by_file_path");
+    try {
+      const preview = await fixture.service.preview_sync();
+      const align = fixture.service.read_align_preview({
+        stash_id: preview.stash_id,
+        chapter_index: 0,
+      });
+      expect(align.rows.map((row) => [row.row, row.old_src, row.old_dst])).toEqual([
+        [0, "# 第一章", "译文:# 第一章"],
+        [1, "第一行", "译文:第一行"],
+        [2, "第二行", "译文:第二行"],
+      ]);
+      expect(read_all_items).not.toHaveBeenCalled();
+      expect(read_asset_items).toHaveBeenCalledWith(fixture.lg_path, ASSET_PATH);
+    } finally {
+      await fixture.database.close();
+    }
+  });
+
+  it("绑定资产缺失时在读取条目前拒绝预览", async () => {
+    const fixture = await create_fixture({ text: CURRENT_TEXT, remote_text: CURRENT_TEXT });
+    const read_asset_items = vi.spyOn(fixture.database, "get_items_by_file_path");
+    vi.spyOn(fixture.database, "read_asset_content").mockResolvedValueOnce(null);
+    try {
+      await expect(fixture.service.preview_sync()).rejects.toMatchObject({
+        code: "remote.source_not_bound",
+        public_details: { reason: "asset_missing", asset_path: ASSET_PATH },
+      });
+      expect(read_asset_items).not.toHaveBeenCalled();
+    } finally {
+      await fixture.database.close();
+    }
+  });
+
   it("预览保留章级差异，auto 应用写入快照并消费人工覆盖", async () => {
     const remote_text = `${CURRENT_TEXT}\n# 第三章\n第四行`;
     const fixture = await create_fixture({ text: CURRENT_TEXT, remote_text });

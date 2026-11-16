@@ -33,6 +33,7 @@ const ASSET_TEXT = "# 第一章\n本文一\n本文二";
 interface Fixture {
   service: RemoteWorkspaceSubmissionService;
   database: ProjectDatabase;
+  lg_path: string;
   write_chapter_translation: ReturnType<typeof vi.fn>;
   read_chapter_task: ReturnType<typeof vi.fn>;
 }
@@ -179,6 +180,7 @@ async function create_fixture(options: {
   return {
     service,
     database,
+    lg_path,
     write_chapter_translation: client.write_chapter_translation,
     read_chapter_task: client.read_chapter_task,
   };
@@ -257,6 +259,90 @@ describe("RemoteWorkspaceSubmissionService", () => {
         totals: { chapters: 1, uploaded: 1, skipped: 0, failed: 0 },
         chapters: [{ state: "uploaded", ready: 2, missing: 0, message: null }],
       });
+    } finally {
+      await fixture.database.close();
+    }
+  });
+
+  it("只提交绑定资产的条目，不串用相同行号的其它资产", async () => {
+    const fixture = await create_fixture({
+      workspace: workspace(1),
+      tasks: [task({ old_paragraph_zh: ["站点一", "站点二"] })],
+    });
+    const existing = await fixture.database.get_all_items(fixture.lg_path);
+    await fixture.database.transaction(fixture.lg_path, (writer) => {
+      writer.add_asset(fixture.lg_path, "其它.txt", Buffer.from(ASSET_TEXT), "TXT", null);
+      writer.set_items(fixture.lg_path, [
+        ...existing,
+        {
+          id: 20,
+          row: 0,
+          src: "# 第一章",
+          dst: "其它标题",
+          status: "PROCESSED",
+          file_path: "其它.txt",
+        },
+        {
+          id: 21,
+          row: 1,
+          src: "本文一",
+          dst: "其它一",
+          status: "PROCESSED",
+          file_path: "其它.txt",
+        },
+        {
+          id: 22,
+          row: 2,
+          src: "本文二",
+          dst: "其它二",
+          status: "PROCESSED",
+          file_path: "其它.txt",
+        },
+        {
+          id: 23,
+          row: "invalid",
+          src: "本文二",
+          dst: "坏行",
+          status: "PROCESSED",
+          file_path: ASSET_PATH,
+        },
+      ]);
+    });
+    const read_all_items = vi.spyOn(fixture.database, "get_all_items");
+    const read_asset_items = vi.spyOn(fixture.database, "get_items_by_file_path");
+    try {
+      await fixture.service.start();
+      await wait_for_status(fixture.service, "completed");
+
+      expect(fixture.write_chapter_translation).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ chapter_id: "chapter-1" }),
+        { glossary_id: "glossary-1", paragraphs_zh: ["工程一", "工程二"] },
+        expect.any(AbortSignal),
+      );
+      expect(read_all_items).not.toHaveBeenCalled();
+      expect(read_asset_items).toHaveBeenCalledTimes(1);
+      expect(read_asset_items).toHaveBeenCalledWith(fixture.lg_path, ASSET_PATH);
+    } finally {
+      await fixture.database.close();
+    }
+  });
+
+  it("绑定资产缺失时在读取条目前拒绝启动", async () => {
+    const fixture = await create_fixture({
+      workspace: workspace(1),
+      tasks: [task()],
+    });
+    await fixture.database.transaction(fixture.lg_path, (writer) => {
+      writer.delete_asset(fixture.lg_path, ASSET_PATH);
+    });
+    const read_asset_items = vi.spyOn(fixture.database, "get_items_by_file_path");
+    try {
+      await expect(fixture.service.start()).rejects.toMatchObject({
+        code: "remote.source_not_bound",
+        public_details: { reason: "asset_missing", asset_path: ASSET_PATH },
+      });
+      expect(read_asset_items).not.toHaveBeenCalled();
     } finally {
       await fixture.database.close();
     }
@@ -564,6 +650,66 @@ describe("RemoteWorkspaceSubmissionService", () => {
         totals: { chapters: 1, uploaded: 1, skipped: 0, failed: 0 },
         chapters: [{ state: "uploaded", ready: 2, missing: 0, message: null }],
       });
+    } finally {
+      await fixture.database.close();
+    }
+  });
+
+  it("文库整本 EPUB：只按绑定 EPUB 的行号读取段落", async () => {
+    const fixture = await create_fixture({
+      novel_url: WENKU_URL,
+      workspace: {
+        ...workspace(1),
+        chapters: [
+          {
+            chapter_id: "OEBPS.Text.ch1.xhtml",
+            volume_id: "1.epub",
+            title: "第一章",
+            translated: false,
+          },
+        ],
+      },
+      tasks: [task({ paragraph_jp: ["日本語一", "日本語二"] })],
+      items: [
+        { src: "日本語一", dst: "工程一", status: "PROCESSED" },
+        { src: "日本語二", dst: "工程二", status: "PROCESSED" },
+      ],
+      epub: {
+        with_map: true,
+        documents: [
+          { href: "Text/ch1.xhtml", heading: "第一章", paragraphs: ["日本語一", "日本語二"] },
+        ],
+      },
+    });
+    const existing = await fixture.database.get_all_items(fixture.lg_path);
+    const bytes = await fixture.database.read_asset_content(fixture.lg_path, EPUB_ASSET_PATH);
+    await fixture.database.transaction(fixture.lg_path, (writer) => {
+      writer.add_asset(fixture.lg_path, "其它.epub", bytes!, "EPUB", null);
+      writer.set_items(fixture.lg_path, [
+        ...existing,
+        ...existing
+          .filter((item) => item["file_path"] === EPUB_ASSET_PATH)
+          .map((item, index) => ({
+            ...item,
+            id: 100 + index,
+            file_path: "其它.epub",
+            dst: "其它译文",
+          })),
+      ]);
+    });
+    const read_asset_items = vi.spyOn(fixture.database, "get_items_by_file_path");
+    try {
+      await fixture.service.start();
+      await wait_for_status(fixture.service, "completed");
+
+      expect(fixture.write_chapter_translation).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ chapter_id: "OEBPS.Text.ch1.xhtml" }),
+        { glossary_id: "glossary-1", paragraphs_zh: ["工程一", "工程二"] },
+        expect.any(AbortSignal),
+      );
+      expect(read_asset_items).toHaveBeenCalledTimes(1);
+      expect(read_asset_items).toHaveBeenCalledWith(fixture.lg_path, EPUB_ASSET_PATH);
     } finally {
       await fixture.database.close();
     }
