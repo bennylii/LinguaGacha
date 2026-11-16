@@ -137,7 +137,7 @@ export class BatchTranslationRunner {
       app_language = run_context.config_snapshot["app_language"];
       const quality_snapshot = this.task_store.build_quality_snapshot();
       this.log_task_run_start(run_context, quality_snapshot, app_language);
-      const items = this.task_store.get_translation_items();
+      const items = await this.task_store.get_translation_items();
       const prepared = prepare_translation_targets(
         items,
         command.item_ids,

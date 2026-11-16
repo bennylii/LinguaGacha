@@ -85,6 +85,21 @@ describe("BatchTranslationProjectStore", () => {
     ]);
   });
 
+  it("任务启动快照从已提交事实读取，不暴露热缓存引用", async () => {
+    const { database, project_path, cache_manager, store } = await create_store();
+    await seed_items(database, project_path);
+    await cache_manager.warmProject(project_path);
+
+    const items = await store.get_translation_items();
+    expect(items).toMatchObject([
+      { item_id: 1, src: "原文", file_path: "demo.txt", row_number: 7 },
+      { item_id: 2, src: "待翻", file_path: "demo.txt", row_number: 8 },
+    ]);
+
+    items[0]!["src"] = "任务内改写";
+    expect((await database.get_all_items(project_path))[0]).toMatchObject({ src: "原文" });
+  });
+
   it("重翻结果推进 proofreading revision 并返回已提交条目 id", async () => {
     const { database, project_path, store, published_changes } = await create_store();
     await seed_items(database, project_path);

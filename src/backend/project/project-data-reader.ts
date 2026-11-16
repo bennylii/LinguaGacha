@@ -7,7 +7,10 @@ import {
 } from "../../shared/quality/quality-rule-state";
 import { build_project_file_records, type ProjectFileRecord } from "./project-file-records";
 import type { JsonRecord, JsonValue } from "../../domain/json";
-import { ProjectDatabaseAccess } from "../database/database-operations";
+import {
+  ProjectDatabaseAccess,
+  type ProjectItemWindowBudget,
+} from "../database/database-operations";
 import { TRANSLATION_PROMPT, type ProjectPrompts } from "../../domain/prompt";
 import { QualityRule, type QualityRuleKind } from "../../domain/quality";
 import {
@@ -210,6 +213,24 @@ export class ProjectDataReader {
     return this.database
       .get_all_items(project_path)
       .map((item) => this.normalize_item_record(item));
+  }
+
+  /**
+   * 任务启动等快照消费者按持久 id 游标冻结完整条目；调用方需在同一个读取作用域内消费，
+   * 避免跨窗口混入中途提交，同时不复制常驻条目缓存。
+   */
+  public read_items_snapshot(
+    project_path: string,
+    budget: ProjectItemWindowBudget,
+  ): ProjectItemPublicRecord[] {
+    const items: ProjectItemPublicRecord[] = [];
+    let after_item_id = 0;
+    while (true) {
+      const window = this.database.read_items_window(project_path, after_item_id, budget);
+      if (window.items.length === 0) return items;
+      for (const item of window.items) items.push(this.normalize_item_record(item));
+      after_item_id = window.next_item_id;
+    }
   }
 
   /**

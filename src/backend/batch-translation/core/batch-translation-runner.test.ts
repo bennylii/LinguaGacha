@@ -63,7 +63,7 @@ describe("BatchTranslationRunner", () => {
         llmClient: create_unused_llm_client(),
         builtinRoot: create_template_root(),
         taskStore: create_task_store({
-          get_translation_items: () => {
+          get_translation_items: async () => {
             if (preparation_failed) throw new Error("preparation failed");
             return [];
           },
@@ -141,7 +141,7 @@ describe("BatchTranslationRunner", () => {
       taskPlanner: create_test_task_planner(),
       logManager: create_log_manager(),
       taskStore: create_task_store({
-        get_translation_items: () => items,
+        get_translation_items: async () => items,
         commit_translation_batch: async (updated) => {
           committed.push(...updated);
           return { changed_item_ids: [], section_revisions: {} };
@@ -178,7 +178,7 @@ describe("BatchTranslationRunner", () => {
       llmClient: create_unused_llm_client(),
       builtinRoot: path.join(process.cwd(), "builtin"),
       taskStore: create_task_store({
-        get_translation_items: () => [create_pending_item()],
+        get_translation_items: async () => [create_pending_item()],
         commit_translation_batch: async (
           items: MutableJsonRecord[],
           translation_extras: BatchTranslationProgress,
@@ -420,7 +420,7 @@ describe("BatchTranslationRunner", () => {
       llmClient: create_unused_llm_client(),
       builtinRoot: path.join(process.cwd(), "builtin"),
       taskStore: create_task_store({
-        get_translation_items: () => [],
+        get_translation_items: async () => [],
         update_translation_progress: async (request: MutableJsonRecord) => {
           translation_extras = {
             ...(request as MutableJsonRecord),
@@ -463,7 +463,7 @@ describe("BatchTranslationRunner", () => {
       llmClient: create_unused_llm_client(),
       builtinRoot: path.join(process.cwd(), "builtin"),
       taskStore: create_task_store({
-        get_translation_items: () => [],
+        get_translation_items: async () => [],
       }),
       taskRuntime: task_runtime,
       executorClient: create_unused_executor(),
@@ -498,7 +498,7 @@ describe("BatchTranslationRunner", () => {
     const runner = new BatchTranslationRunner({
       llmClient: create_unused_llm_client(),
       builtinRoot: path.join(process.cwd(), "builtin"),
-      taskStore: create_task_store({ get_translation_items: () => [create_pending_item()] }),
+      taskStore: create_task_store({ get_translation_items: async () => [create_pending_item()] }),
       taskRuntime: runtime,
       executorClient: { execute_unit: execute },
       taskPlanner: create_test_task_planner(),
@@ -564,7 +564,7 @@ describe("BatchTranslationRunner", () => {
         taskPlanner: create_test_task_planner(),
         logManager: create_log_manager(),
         taskStore: create_task_store({
-          get_translation_items: () => items,
+          get_translation_items: async () => items,
           commit_translation_batch: async (items) => {
             committed.push(...items);
             return { changed_item_ids: [], section_revisions: {} };
@@ -648,7 +648,7 @@ describe("BatchTranslationRunner", () => {
       const runner = new BatchTranslationRunner({
         builtinRoot: builtin_root,
         taskStore: create_task_store({
-          get_translation_items: () => [
+          get_translation_items: async () => [
             create_pending_item(1, "demo.txt", "甲\n续行"),
             create_pending_item(2, "demo.txt", "乙"),
           ],
@@ -721,7 +721,7 @@ describe("BatchTranslationRunner", () => {
       llmClient: create_unused_llm_client(),
       builtinRoot: path.join(process.cwd(), "builtin"),
       taskStore: create_task_store({
-        get_translation_items: () => [
+        get_translation_items: async () => [
           create_pending_item(1, "demo.txt", "很长的第一条原文".repeat(20)),
           create_pending_item(2, "demo.txt", "很长的第二条原文".repeat(20)),
         ],
@@ -778,7 +778,7 @@ describe("BatchTranslationRunner", () => {
       llmClient: create_unused_llm_client(),
       builtinRoot: builtin_root,
       taskStore: create_task_store({
-        get_translation_items: () => [],
+        get_translation_items: async () => [],
       }),
       taskRuntime: task_runtime,
       executorClient: create_unused_executor(),
@@ -817,7 +817,7 @@ describe("BatchTranslationRunner", () => {
       llmClient: create_unused_llm_client(),
       builtinRoot: path.join(process.cwd(), "builtin"),
       taskStore: create_task_store({
-        get_translation_items: () => [create_pending_item()],
+        get_translation_items: async () => [create_pending_item()],
       }),
       taskRuntime: task_runtime,
       executorClient: {
@@ -936,9 +936,9 @@ describe("BatchTranslationRunner", () => {
     await task_runtime.execute(handle, () => task_engine.run(handle, command, run_context));
   }
 
-  /** 等待终态发布失败后的异步资源释放。 */
+  /** 等待终态发布失败后的异步资源释放；任务启动读取快照会额外让出微任务。 */
   async function wait_until(predicate: () => boolean | Promise<boolean>): Promise<void> {
-    for (let index = 0; index < 10; index += 1) {
+    for (let index = 0; index < 50; index += 1) {
       if (await predicate()) {
         return;
       }
@@ -958,7 +958,7 @@ describe("BatchTranslationRunner", () => {
 
       commit_translation_batch: async () => ({ changed_item_ids: [], section_revisions: {} }),
 
-      get_translation_items: () => [],
+      get_translation_items: async () => [],
 
       update_translation_progress: async () => undefined,
       ...overrides,

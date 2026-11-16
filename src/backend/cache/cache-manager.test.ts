@@ -40,6 +40,7 @@ function create_database(
 ): ProjectDatabaseAccess & {
   get_all_items: ReturnType<typeof vi.fn>;
   get_items_by_ids: ReturnType<typeof vi.fn>;
+  read_items_window: ReturnType<typeof vi.fn>;
   get_rules: ReturnType<typeof vi.fn>;
   get_rule_text: ReturnType<typeof vi.fn>;
 } {
@@ -55,6 +56,20 @@ function create_database(
       ids.has(Number(item["id"] ?? item["item_id"] ?? 0)),
     );
   });
+  const read_items_window = vi.fn(
+    (_project_path: string, after_item_id: number, budget: { max_items: number }) => {
+      const items = (options.items ?? [])
+        .filter((item) => Number(item["id"] ?? item["item_id"] ?? 0) > after_item_id)
+        .slice(0, budget.max_items);
+      return {
+        items,
+        next_item_id:
+          items.length === 0
+            ? after_item_id
+            : Number(items.at(-1)?.["id"] ?? items.at(-1)?.["item_id"] ?? after_item_id),
+      };
+    },
+  );
   const get_rules = vi.fn((_project_path: string, rule_type: string) => {
     return options.rules?.[rule_type] ?? [];
   });
@@ -65,12 +80,14 @@ function create_database(
     get_all_meta: vi.fn(() => options.meta ?? {}),
     get_all_items,
     get_items_by_ids,
+    read_items_window,
     get_all_asset_records: vi.fn(() => [{ path: "script.txt", sort_order: 0, file_type: "TXT" }]),
     get_rules,
     get_rule_text,
   } as unknown as ProjectDatabaseAccess & {
     get_all_items: ReturnType<typeof vi.fn>;
     get_items_by_ids: ReturnType<typeof vi.fn>;
+    read_items_window: ReturnType<typeof vi.fn>;
     get_rules: ReturnType<typeof vi.fn>;
     get_rule_text: ReturnType<typeof vi.fn>;
   };
@@ -204,6 +221,21 @@ describe("CacheManager", () => {
         sort_index: 0,
       },
     ]);
+  });
+
+  it("任务条目快照从已提交事实按窗口读取，不复用热缓存", async () => {
+    const items = [create_item({ id: 1 }), create_item({ id: 2, src: "第二行" })];
+    const database = create_database({ items });
+    const cache = create_cache({ database });
+    await cache.warmProject("E:/Project/demo.lg");
+
+    items[0]!["src"] = "热机后的提交";
+    const snapshot = await cache.readTranslationItems();
+
+    expect(snapshot.map((item) => item.item_id)).toEqual([1, 2]);
+    expect(snapshot[0]?.src).toBe("热机后的提交");
+    expect(database.get_all_items).toHaveBeenCalledTimes(1); // 仅热机读取完整表，任务快照走窗口。
+    expect(database.read_items_window).toHaveBeenCalled();
   });
 
   it("文件重排只更新文件索引，复用文本评估和页面内容并使旧排序窗口失效", async () => {

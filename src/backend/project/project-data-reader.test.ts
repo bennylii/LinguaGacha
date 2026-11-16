@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
-import type { ProjectDatabaseAccess } from "../database/database-operations";
+import type {
+  ProjectDatabaseAccess,
+  ProjectItemWindowBudget,
+} from "../database/database-operations";
 
 import {
   build_section_revisions_from_meta,
@@ -16,6 +19,7 @@ type ProjectDataDatabase = Pick<
   | "get_asset_count"
   | "get_item_count"
   | "get_items_by_ids"
+  | "read_items_window"
   | "get_rules"
   | "get_rule_text"
 >;
@@ -30,6 +34,10 @@ function create_database_stub(overrides: Partial<ProjectDataDatabase> = {}): Pro
     get_asset_count: () => 0,
     get_item_count: () => 0,
     get_items_by_ids: () => [],
+    read_items_window: (_project_path: string, after_item_id: number) => ({
+      items: [],
+      next_item_id: after_item_id,
+    }),
     get_rules: () => [],
     get_rule_text: () => "",
     ...overrides,
@@ -189,5 +197,65 @@ describe("ProjectDataReader", () => {
       },
     ]);
     expect(get_items_by_ids).toHaveBeenCalledWith("E:/demo/demo.lg", [2, 3]);
+  });
+
+  it("任务快照按 id 游标循环读取窗口并返回规范化条目", () => {
+    const read_items_window = vi.fn(
+      (_project_path: string, after_item_id: number, _budget: ProjectItemWindowBudget) => {
+        if (after_item_id === 0)
+          return {
+            items: [
+              {
+                id: 1,
+                file_path: "chapter01.txt",
+                row: 0,
+                src: "一",
+                dst: "",
+                name_src: null,
+                name_dst: null,
+                extra_field: "",
+                tag: "",
+                file_type: "TXT",
+                status: "NONE",
+                skip_internal_filter: false,
+              },
+            ],
+            next_item_id: 1,
+          };
+        if (after_item_id === 1)
+          return {
+            items: [
+              {
+                id: 2,
+                file_path: "chapter02.txt",
+                row: 1,
+                src: "二",
+                dst: "",
+                name_src: null,
+                name_dst: null,
+                extra_field: "",
+                tag: "",
+                file_type: "TXT",
+                status: "NONE",
+                skip_internal_filter: false,
+              },
+            ],
+            next_item_id: 2,
+          };
+        return { items: [], next_item_id: after_item_id };
+      },
+    );
+    const service = new ProjectDataReader(create_database_stub({ read_items_window }));
+    const budget = { max_items: 1, max_bytes: 1024 };
+
+    expect(service.read_items_snapshot("E:/demo/demo.lg", budget)).toMatchObject([
+      { item_id: 1, row_number: 0, src: "一", file_path: "chapter01.txt" },
+      { item_id: 2, row_number: 1, src: "二", file_path: "chapter02.txt" },
+    ]);
+    expect(read_items_window.mock.calls).toEqual([
+      ["E:/demo/demo.lg", 0, budget],
+      ["E:/demo/demo.lg", 1, budget],
+      ["E:/demo/demo.lg", 2, budget],
+    ]);
   });
 });

@@ -1,6 +1,7 @@
 import type { BatchTranslationProgress } from "../../domain/batch-translation";
 
 import { normalize_batch_translation_progress } from "../../domain/batch-translation";
+import type { ProjectItemPublicRecord } from "../../domain/item";
 import type { CacheReadPort } from "../cache/cache-types";
 import { ProjectWriteStore, type ProjectWriteSectionAck } from "../project/project-write-store";
 import { ProjectSessionState } from "../project/project-session-state";
@@ -11,14 +12,23 @@ import {
   type TextTaskItemRecord,
 } from "../../shared/text/text-processing";
 
+/** 批量任务启动只读取文件、质量、提示词和一次性条目快照。 */
+export type BatchTranslationProjectReadPort = Pick<
+  CacheReadPort,
+  "files" | "quality" | "prompts"
+> & {
+  /** 从已提交事实读取任务启动时的完整条目快照。 */
+  readTranslationItems(): Promise<ProjectItemPublicRecord[]>;
+};
+
 /**
  * 项目任务存储端口，是 BatchTranslationRunner 读写项目任务事实的唯一内部入口
  */
 export class BatchTranslationProjectStore {
-  /** 组合工程身份、事实缓存与统一写入口。 */
+  /** 组合工程身份、任务读取端口与统一写入口。 */
   public constructor(
     private readonly session_state: ProjectSessionState, // 当前 loaded 工程是唯一读写目标。
-    private readonly cache: CacheReadPort, // 热读 items、quality 与 prompts。
+    private readonly cache: BatchTranslationProjectReadPort, // 质量、提示词与任务启动快照。
     private readonly write_store: ProjectWriteStore, // 统一提交事务与项目变更事件。
   ) {}
 
@@ -70,9 +80,9 @@ export class BatchTranslationProjectStore {
     });
   }
 
-  /** 读取隔离的完整工程事实；目标准备由规划层负责。 */
-  public get_translation_items(): TextTaskItemRecord[] {
+  /** 从已提交事实冻结完整条目快照；后续规划不再回读数据库或常驻缓存。 */
+  public async get_translation_items(): Promise<TextTaskItemRecord[]> {
     this.session_state.require_loaded_project_path();
-    return structuredClone(this.cache.items.readItems());
+    return await this.cache.readTranslationItems();
   }
 }

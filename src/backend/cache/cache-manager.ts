@@ -1,6 +1,6 @@
 import type { PDFSummary } from "../../shared/pdf";
 import { AppError } from "../../shared/error";
-import { normalize_item_name_field } from "../../domain/item";
+import { normalize_item_name_field, type ProjectItemPublicRecord } from "../../domain/item";
 import type { ProjectDatabase, ProjectItemWindow } from "../database/database-operations";
 import type { LogManager } from "../log/log-manager";
 import {
@@ -25,6 +25,12 @@ import { ProofreadingCache } from "./proofreading-cache";
 import { QualityRuleStatisticsCache } from "./quality-rule-statistics-cache";
 import { ProofreadingQuerySession } from "../database/proofreading-query-session";
 import { default_native_fs, type NativeFs } from "../../native/native-fs";
+
+/** 任务启动快照沿用质量统计的窗口预算，避免一次解析整个工程条目。 */
+const TRANSLATION_ITEMS_WINDOW_BUDGET: ItemBatchBudget = Object.freeze({
+  max_items: 20_000,
+  max_bytes: 16 * 1024 * 1024,
+});
 
 /**
  * 数据块缓存只隔离顶层对象，嵌套 JSON 按不可变值使用。
@@ -252,6 +258,21 @@ export class CacheManager implements CacheReadPort {
   ): Promise<ProjectItemWindow> {
     if (this.project_path === "") throw new AppError("project.not_loaded");
     return this.database.read_items_window(this.project_path, after_item_id, budget);
+  }
+
+  /**
+   * 任务启动时从已提交事实冻结完整条目快照；不读取常驻 ItemCache。
+   * 所有窗口在同一个数据库读取作用域内完成，避免目标与上下文混入中途提交。
+   */
+  public readTranslationItems(): Promise<ProjectItemPublicRecord[]> {
+    this.recover_if_needed();
+    if (this.project_path === "") throw new AppError("project.not_loaded");
+    return this.database.read(this.project_path, (reader) =>
+      new ProjectDataReader(reader).read_items_snapshot(
+        this.project_path,
+        TRANSLATION_ITEMS_WINDOW_BUDGET,
+      ),
+    );
   }
 
   /**
