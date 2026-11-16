@@ -339,6 +339,11 @@ export class ProjectDatabase {
   ): Promise<ReturnType<ProjectDatabaseAccess["get_items_by_ids"]>> {
     return this.read(args[0], (reader) => reader.get_items_by_ids(...args));
   }
+  public get_items_by_file_path(
+    ...args: Parameters<ProjectDatabaseAccess["get_items_by_file_path"]>
+  ): Promise<ReturnType<ProjectDatabaseAccess["get_items_by_file_path"]>> {
+    return this.read(args[0], (reader) => reader.get_items_by_file_path(...args));
+  }
   public read_items_window(
     ...args: Parameters<ProjectDatabaseAccess["read_items_window"]>
   ): Promise<ReturnType<ProjectDatabaseAccess["read_items_window"]>> {

@@ -174,6 +174,29 @@ it("批量替换 item 后保持回查顺序并支持字段补丁", async () => {
   ]);
 });
 
+it("按资产路径只读取该文件的条目并保留 id 顺序", async () => {
+  const { database, lg_path } = await create_database_project("items-by-file");
+  await database.transaction(lg_path, (writer) => {
+    writer.add_asset(lg_path, "a.txt", Buffer.from("a"), "TXT", null);
+    writer.add_asset(lg_path, "b.epub", Buffer.from("b"), "EPUB", null);
+    writer.set_items(lg_path, [
+      { id: 10, file_path: "a.txt", row: 1, src: "甲一" },
+      { id: 11, file_path: "b.epub", row: 0, src: "乙零" },
+      { id: 12, file_path: "a.txt", row: 0, src: "甲零" },
+      { id: 13, row: 0, src: "无路径" },
+    ]);
+  });
+
+  expect(await database.get_items_by_file_path(lg_path, "a.txt")).toEqual([
+    { id: 10, file_path: "a.txt", row: 1, src: "甲一", file_type: "TXT" },
+    { id: 12, file_path: "a.txt", row: 0, src: "甲零", file_type: "TXT" },
+  ]);
+  expect(await database.get_items_by_file_path(lg_path, "b.epub")).toEqual([
+    { id: 11, file_path: "b.epub", row: 0, src: "乙零", file_type: "EPUB" },
+  ]);
+  expect(await database.get_items_by_file_path(lg_path, "missing.txt")).toEqual([]);
+});
+
 it("按资产顺序流式读取条目，同级资产按 id 排序并保留未知路径首组", async () => {
   const { database, lg_path } = await create_database_project("asset-ordered-items");
   await database.transaction(lg_path, (writer) => {

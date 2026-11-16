@@ -186,6 +186,7 @@ export class RemoteWorkspaceSubmissionService {
   private async read_epub_chapter_paragraphs(args: {
     project_path: string;
     asset_path: string;
+    items: readonly AssetItem[];
     map: RemoteEpubMap;
     chapters: readonly RemoteWorkspaceChapter[];
   }): Promise<Map<string, AssetItem[]>> {
@@ -221,11 +222,7 @@ export class RemoteWorkspaceSubmissionService {
       items.push(line.item);
       items_by_doc.set(doc_path, items);
     }
-    const items_by_row = new Map(
-      (await this.read_asset_items(args.project_path, args.asset_path)).map(
-        (item) => [item.row, item] as const,
-      ),
-    );
+    const items_by_row = new Map(args.items.map((item) => [item.row, item] as const));
     const zip = await JSZip.loadAsync(bytes);
     const result = new Map<string, AssetItem[]>();
     for (const doc_path of doc_paths) {
@@ -275,6 +272,7 @@ export class RemoteWorkspaceSubmissionService {
         : await this.read_epub_chapter_paragraphs({
             project_path,
             asset_path: binding.asset_path,
+            items: asset_items,
             map: epub_map,
             chapters: workspace.chapters,
           });
@@ -466,9 +464,8 @@ export class RemoteWorkspaceSubmissionService {
   }
 
   private async read_asset_items(project_path: string, asset_path: string): Promise<AssetItem[]> {
-    const records = await this.database.get_all_items(project_path);
+    const records = await this.database.get_items_by_file_path(project_path, asset_path);
     return records
-      .filter((item) => item["file_path"] === asset_path)
       .flatMap((item) => {
         const row = item["row"];
         if (typeof row !== "number" || !Number.isSafeInteger(row)) return [];

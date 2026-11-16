@@ -544,10 +544,15 @@ describe("RemoteWorkspaceSubmissionService", () => {
         ],
       },
     });
+    const read_all_items = vi.spyOn(fixture.database, "get_all_items");
+    const read_asset_items = vi.spyOn(fixture.database, "get_items_by_file_path");
     try {
       await fixture.service.start();
       await wait_for_status(fixture.service, "completed");
 
+      expect(read_all_items).not.toHaveBeenCalled();
+      expect(read_asset_items).toHaveBeenCalledTimes(1);
+      expect(read_asset_items).toHaveBeenCalledWith(expect.any(String), EPUB_ASSET_PATH);
       expect(fixture.write_chapter_translation).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({ chapter_id: "OEBPS.Text.ch1.xhtml" }),

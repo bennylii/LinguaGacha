@@ -1109,14 +1109,13 @@ export class NovelSourceService implements RemoteNovelImportPort {
         public_details: { reason: "asset_missing", asset_path: binding.asset_path },
       });
     }
-    const raw_items = await this.database.get_all_items(project_path);
-    const asset_records = raw_items.filter((record) => record["file_path"] === binding.asset_path);
+    const raw_items = await this.database.get_items_by_file_path(project_path, binding.asset_path);
     const items: RemoteOldItem[] = [];
     let text: string;
     if (asset.file_type === "EPUB") {
       const source = await read_epub_remote_source(bytes, binding.asset_path);
       const records_by_row = new Map<number, JsonRecord>();
-      for (const record of asset_records) {
+      for (const record of raw_items) {
         const row = record["row"];
         if (typeof row === "number" && Number.isSafeInteger(row)) records_by_row.set(row, record);
       }
@@ -1132,7 +1131,7 @@ export class NovelSourceService implements RemoteNovelImportPort {
       text = source.text;
     } else {
       text = bytes.toString("utf8");
-      for (const record of asset_records) {
+      for (const record of raw_items) {
         const row = record["row"];
         if (typeof row !== "number" || !Number.isSafeInteger(row)) continue;
         items.push(to_remote_old_item(record, row, String(record["src"] ?? "")));

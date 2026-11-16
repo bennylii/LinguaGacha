@@ -1306,6 +1306,8 @@ describe("NovelSourceService", () => {
   it("预览保留章级差异，auto 应用写入快照并消费人工覆盖", async () => {
     const remote_text = `${CURRENT_TEXT}\n# 第三章\n第四行`;
     const fixture = await create_fixture({ text: CURRENT_TEXT, remote_text });
+    const read_all_items = vi.spyOn(fixture.database, "get_all_items");
+    const read_asset_items = vi.spyOn(fixture.database, "get_items_by_file_path");
     try {
       const preview = await fixture.service.preview_sync();
       expect(preview).toMatchObject({
@@ -1358,6 +1360,8 @@ describe("NovelSourceService", () => {
       expect(request.expectedSectionRevisions).toEqual({ files: 0, items: 0 });
       expect(request.overrides.get(1)).toEqual({ action: "keep", dst: "手改译文" });
       expect(fixture.snapshots.read(fixture.lg_path)?.text).toBe(remote_text);
+      expect(read_all_items).not.toHaveBeenCalled();
+      expect(read_asset_items).toHaveBeenCalledWith(fixture.lg_path, ASSET_PATH);
 
       await expect(
         fixture.service.apply_sync_request({ mode: "auto", stash_id: preview.stash_id }),

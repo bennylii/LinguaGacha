@@ -386,6 +386,13 @@ export class ProjectDatabaseAccess {
     return this.with_project_connection(project_path, (db) => this.read_items_by_ids(db, item_ids));
   }
 
+  /** 只读取单个资产的条目，避免远端准备与提交扫描其它文件。 */
+  public get_items_by_file_path(project_path: string, file_path: string): JsonRecord[] {
+    return this.with_project_connection(project_path, (db) =>
+      this.read_items_by_file_path(db, file_path),
+    );
+  }
+
   /** 按持久 id 游标有界读取条目；单条超预算时独占一批，游标不跳过任何条目。 */
   public read_items_window(
     project_path: string,
@@ -771,6 +778,17 @@ export class ProjectDatabaseAccess {
     return normalized_ids
       .map((item_id) => rows_by_id.get(item_id))
       .filter((item): item is JsonRecord => item !== undefined);
+  }
+
+  /**
+   * 单个资产的条目仍可能很大，SQL 直接筛出该文件，避免把其它资产读入内存。
+   */
+  private read_items_by_file_path(db: DatabaseSync, file_path: string): JsonRecord[] {
+    const file_types = this.read_asset_file_types(db);
+    return db
+      .prepare("SELECT id, data FROM items WHERE json_extract(data, '$.file_path') = ? ORDER BY id")
+      .all(file_path)
+      .map((row) => this.read_item_record(row, file_types));
   }
 
   /**
