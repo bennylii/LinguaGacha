@@ -335,9 +335,8 @@ describe("ProjectLifecycleService", () => {
       });
       expect(snapshots[0]?.files["game.trans"]).toMatchObject({ game_engine: "kag" });
       expect(snapshots[0]?.files["game.wolfrpg"]).toMatchObject({ file_type: "WOLFRPG" });
-      expect(snapshots[0]!.items).toEqual(
-        expect.arrayContaining([expect.objectContaining({ src: "原文", file_type: "WOLFRPG" })]),
-      );
+      expect(snapshots[0]!.item_count).toBe(await database.get_item_count(project_path));
+      expect(snapshots[0]!.item_count).toBeGreaterThan(0);
       reads.mockClear();
       await service.load_project({ path: project_path });
       expect(reads).toHaveBeenCalledTimes(1);
@@ -1416,6 +1415,7 @@ describe("ProjectLifecycleService", () => {
       },
       get_all_meta: vi.fn(() => options.meta ?? {}),
       get_all_items: vi.fn(() => options.items ?? []),
+      get_item_count: vi.fn(() => (options.items ?? []).length),
       get_rules: vi.fn(() => []),
       read_pdf_summaries: vi.fn(() => ({})),
       get_all_asset_records: vi.fn(() => options.asset_records ?? []),

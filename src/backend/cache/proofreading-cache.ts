@@ -176,19 +176,29 @@ export class ProofreadingCache {
     return this.query_current((port) => port.read_items_by_row_ids(query));
   }
 
-  /** 完整条目直接读取缓存事实，查看数据无需同步质量评估。 */
-  public rawItem(item_id: number): ProofreadingCacheResult<ProjectItemPublicRecord> {
-    const item = this.cache.items.readItem(item_id);
-    const snapshot = this.cache.snapshot(); // 条目读取可能恢复热缓存，修订在恢复后采集。
+  /** 完整条目按需回读数据库，查看数据无需同步质量评估。 */
+  public async rawItem(item_id: number): Promise<ProofreadingCacheResult<ProjectItemPublicRecord>> {
+    const before = this.cache.snapshot();
+    const item = await this.cache.items.readItem(item_id);
+    const after = this.cache.snapshot(); // 条目读取可能跨提交，身份和条目修订在读取后复核。
+    if (
+      before.projectPath !== after.projectPath ||
+      before.epoch !== after.epoch ||
+      Number(before.sectionRevisions.items ?? 0) !== Number(after.sectionRevisions.items ?? 0)
+    ) {
+      throw new AppErrors.AppError("request.validation_failed", {
+        diagnostic_context: { reason: "stale_proofreading_item", item_id },
+      });
+    }
     if (item === null) {
       throw new AppErrors.AppError("request.validation_failed", {
         diagnostic_context: { reason: "proofreading_item_not_found", item_id },
       });
     }
     return {
-      projectPath: snapshot.projectPath,
-      sectionRevisions: snapshot.sectionRevisions,
-      data: structuredClone(item), // 姓名数组和格式私有数据不能与缓存共享嵌套引用。
+      projectPath: after.projectPath,
+      sectionRevisions: after.sectionRevisions,
+      data: item, // 数据库读取已产生独立记录，不再与任何缓存共享嵌套引用。
     };
   }
 
@@ -547,7 +557,7 @@ export class ProofreadingCache {
     this.assert_sync_current(identity, signal);
     const header = this.build_sync_header(identity);
     const builder = port.begin_evaluated_full(header);
-    let cursor: IterableIterator<ProofreadingItemRecord[]> | null = null;
+    let cursor: AsyncIterableIterator<ProofreadingItemRecord[]> | null = null;
     try {
       cursor = this.cache.items.readBatches(PROOFREADING_BATCH_BUDGET, (item) =>
         this.to_runtime_item(item),
@@ -566,25 +576,25 @@ export class ProofreadingCache {
       this.synced_key = identity.key;
       return await this.sync_content();
     } finally {
-      cursor?.return?.();
+      await cursor?.return?.();
       builder.dispose();
     }
   }
 
-  private *read_sync_batches(
+  private async *read_sync_batches(
     identity: ProofreadingCacheIdentity,
     signal: AbortSignal,
-    cursor: IterableIterator<ProofreadingItemRecord[]>,
-  ): IterableIterator<ProofreadingItemRecord[]> {
+    cursor: AsyncIterableIterator<ProofreadingItemRecord[]>,
+  ): AsyncIterableIterator<ProofreadingItemRecord[]> {
     try {
       while (true) {
         this.assert_sync_current(identity, signal);
-        const next = cursor.next();
+        const next = await cursor.next();
         if (next.done) return;
         yield next.value;
       }
     } finally {
-      cursor.return?.();
+      await cursor.return?.();
     }
   }
 

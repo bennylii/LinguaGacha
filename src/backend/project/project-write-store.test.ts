@@ -180,7 +180,7 @@ describe("ProjectWriteStore", () => {
     }
   });
 
-  it("全量替换复用数据库分配的 ID，并按主键顺序同步缓存", async () => {
+  it("全量替换复用数据库分配的 ID，并按主键顺序读取", async () => {
     const committed = vi.fn();
     const { database, project_path, store } = await create_store("replace-order", {
       projectEventHandler: committed,
@@ -206,9 +206,7 @@ describe("ProjectWriteStore", () => {
         items: { mode: "full" },
       },
     ]);
-    expect(
-      committed.mock.calls[0]?.[0].items.records.map((item: { item_id: number }) => item.item_id),
-    ).toEqual([2, 10, 11]);
+    expect(committed.mock.calls[0]?.[0].items).toEqual({ mode: "full", itemCount: 3 });
     expect((await database.get_all_items(project_path)).map((item) => item.id)).toEqual([
       2, 10, 11,
     ]);
@@ -525,7 +523,7 @@ describe("ProjectWriteStore", () => {
       qualityStatisticsScope: "all",
       source: "project_delete_files",
       updatedSections: ["files", "items"],
-      items: { mode: "full", records: [] },
+      items: { mode: "full", itemCount: 0 },
       files: {},
     });
   });

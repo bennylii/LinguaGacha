@@ -59,7 +59,7 @@ export class ProofreadingQueryService {
           diagnostic_context: { reason: "stale_proofreading_project" },
         });
       }
-      const result = this.cache.rawItem(item_id);
+      const result = await this.cache.rawItem(item_id);
       if (result.projectPath !== project_path) {
         throw new AppErrors.AppError("request.validation_failed", {
           diagnostic_context: { reason: "stale_proofreading_project" },

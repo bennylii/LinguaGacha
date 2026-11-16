@@ -13,7 +13,7 @@ function create_cache(): ProofreadingCache {
     sectionRevisions: { items: 3, quality: 2, proofreading: 1 },
   };
   return {
-    rawItem: vi.fn(() => ({
+    rawItem: vi.fn(async () => ({
       ...base_result,
       sectionRevisions: { items: 9 },
       data: build_project_item_public_record(create_item({ id: 1, row: 1 })),
@@ -119,8 +119,8 @@ describe("ProofreadingQueryService", () => {
       diagnostic_context: { reason: "stale_proofreading_project" },
     });
     expect(cache.rawItem).not.toHaveBeenCalled();
-    const result = cache.rawItem(1);
-    vi.mocked(cache.rawItem).mockReturnValue({ ...result, projectPath: "old.lg" });
+    const result = await cache.rawItem(1);
+    vi.mocked(cache.rawItem).mockResolvedValue({ ...result, projectPath: "old.lg" });
     await expect(service.query(request)).rejects.toMatchObject({
       diagnostic_context: { reason: "stale_proofreading_project" },
     });

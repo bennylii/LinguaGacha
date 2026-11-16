@@ -7,7 +7,7 @@ import type { ProjectItemPublicRecord } from "../../domain/item";
  * 按列保存原值引用。消费方按行号或条目身份惰性组装出公开的完整记录，组装产物
  * 是临时值、不进入常驻索引。这样避免每个子系统各自展开一套全量对象数组。
  *
- * 当前为独立组件，尚未接入产品运行时；`ItemCache` 的契约与增量写入语义保持不变。
+ * 当前为独立组件，尚未接入产品运行时；全量快照和按主键读取是其输入契约。
  * 跨修订一致性、原子换索引和按工程规模分流属于后续接入步骤。
  */
 export class ItemColumnStore {
@@ -60,7 +60,7 @@ export class ItemColumnStore {
 
   /**
    * 用完整记录快照建立列式主数据。
-   * 与 `ItemCache.replace` 的 Map 语义对齐：重复身份去重、保留首次出现位置、值取最后一次。
+   * 与完整快照的 Map 语义对齐：重复身份去重、保留首次出现位置、值取最后一次。
    */
   public static from_records(records: readonly ProjectItemPublicRecord[]): ItemColumnStore {
     const seen = new Map<number, ProjectItemPublicRecord>();

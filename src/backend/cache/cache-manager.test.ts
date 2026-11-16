@@ -1,10 +1,12 @@
 import { ProjectDataReader, create_empty_quality_rule_block } from "../project/project-data-reader";
 import { describe, expect, it, vi } from "vitest";
 
+import { normalize_item_name_field } from "../../domain/item";
 import type { ProjectDatabase, ProjectDatabaseAccess } from "../database/database-operations";
 import type { LogManager } from "../log/log-manager";
 import { ComputeWorkerClient } from "../worker/compute-worker-client";
 import { build_project_committed_change } from "../project/project-committed-change";
+import type { ProjectItemTextReaderPort } from "./cache-types";
 import { CacheManager } from "./cache-manager";
 import { build_proofreading_page_row_id } from "../../shared/proofreading/proofreading-types";
 
@@ -56,6 +58,7 @@ function create_database(
       ids.has(Number(item["id"] ?? item["item_id"] ?? 0)),
     );
   });
+  const get_item_count = vi.fn(() => (options.items ?? []).length);
   const read_items_window = vi.fn(
     (_project_path: string, after_item_id: number, budget: { max_items: number }) => {
       const items = (options.items ?? [])
@@ -79,6 +82,7 @@ function create_database(
     read_pdf_documents: vi.fn(() => []),
     get_all_meta: vi.fn(() => options.meta ?? {}),
     get_all_items,
+    get_item_count,
     get_items_by_ids,
     read_items_window,
     get_all_asset_records: vi.fn(() => [{ path: "script.txt", sort_order: 0, file_type: "TXT" }]),
@@ -104,16 +108,36 @@ function create_worker(): ComputeWorkerClient {
   return client;
 }
 
+/** 测试正文源复用数据库替身的当前条目，避免打开真实 `.lg` 文件。 */
+function create_text_reader(database: ProjectDatabaseAccess): ProjectItemTextReaderPort {
+  return {
+    readItemText: (item_id) => {
+      const row = database.get_items_by_ids("", [item_id])[0];
+      if (row === undefined) return null;
+      return {
+        src: String(row["src"] ?? ""),
+        dst: String(row["dst"] ?? ""),
+        name_src: normalize_item_name_field(row["name_src"]),
+        name_dst: normalize_item_name_field(row["name_dst"]),
+      };
+    },
+    invalidate: () => undefined,
+    close: () => undefined,
+  };
+}
+
 /** 用真实缓存组合根串联数据库替身与评估器。 */
 function create_cache(options: {
   database: ProjectDatabaseAccess;
   logManager?: Pick<LogManager, "warning" | "error"> | null;
   worker?: ComputeWorkerClient;
+  createTextReader?: (projectPath: string) => ProjectItemTextReaderPort;
 }): CacheManager {
   return new CacheManager({
     database: options.database as unknown as ProjectDatabase,
     logManager: options.logManager ?? null,
     workerClient: options.worker ?? create_worker(),
+    createTextReader: options.createTextReader ?? (() => create_text_reader(options.database)),
   });
 }
 
@@ -163,11 +187,12 @@ describe("CacheManager", () => {
     });
     expect(() => cache.installProject(project, snapshot)).toThrow("install failed");
     expect(cache.snapshot().freshness).toBe("recoverable_error");
-    expect(() => cache.items.readItems()).toThrow(
-      expect.objectContaining({ code: "data.committed_sync_failed" }),
-    );
+    await expect(cache.items.readItem(1)).rejects.toMatchObject({
+      code: "data.committed_sync_failed",
+    });
     await cache.warmProject(project);
-    expect(cache.items.readItems()).toEqual(snapshot.items);
+    expect(await cache.items.readItem(1)).toMatchObject({ item_id: 1, src: "こんにちは" });
+    expect(cache.snapshot().itemCount).toBe(snapshot.item_count);
     expect(cache.files.readFileEntries()).toEqual(Object.values(snapshot.files));
     expect(cache.snapshot()).toMatchObject({
       freshness: "fresh",
@@ -199,13 +224,11 @@ describe("CacheManager", () => {
         prompts: 4,
       },
     });
-    expect(cache.items.readItems()).toEqual([
-      expect.objectContaining({
-        item_id: 1,
-        src: "こんにちは",
-        file_path: "script.txt",
-      }),
-    ]);
+    expect(await cache.items.readItem(1)).toMatchObject({
+      item_id: 1,
+      src: "こんにちは",
+      file_path: "script.txt",
+    });
     expect(cache.prompts.readBlock().translation.text).toBeNull();
     expect(cache.quality.readBlock()).toHaveProperty("glossary");
     const quality_snapshot = cache.quality.readBlock();
@@ -234,7 +257,7 @@ describe("CacheManager", () => {
 
     expect(snapshot.map((item) => item.item_id)).toEqual([1, 2]);
     expect(snapshot[0]?.src).toBe("热机后的提交");
-    expect(database.get_all_items).toHaveBeenCalledTimes(1); // 仅热机读取完整表，任务快照走窗口。
+    expect(database.get_all_items).not.toHaveBeenCalled(); // 热机与任务快照都走窗口读取。
     expect(database.read_items_window).toHaveBeenCalled();
   });
 
@@ -276,7 +299,8 @@ describe("CacheManager", () => {
     const worker = create_worker();
     const cache = create_cache({ database, worker });
     await cache.warmProject("E:/Project/demo.lg");
-    const read_items = vi.spyOn(cache.items, "readItems");
+    const read_item_window = database.read_items_window;
+    expect(read_item_window).not.toHaveBeenCalled();
     const initial = await cache.proofreading.sync();
     const query = {
       filters: initial.data.defaultFilters,
@@ -295,6 +319,7 @@ describe("CacheManager", () => {
     ]);
     database.get_rules.mockClear();
     database.get_rule_text.mockClear();
+    database.read_items_window.mockClear();
     assets.mockReturnValue([
       { path: "book.pdf", sort_order: 0, file_type: "PDF" },
       { path: "a.txt", sort_order: 1, file_type: "TXT" },
@@ -331,8 +356,7 @@ describe("CacheManager", () => {
     expect(next_view.data.window_rows[0]?.row_id).toBe("1");
     expect((await cache.proofreading.warningSummary()).data).toEqual(warnings.data);
     expect(cache.snapshot().epoch).toBe(epoch);
-    expect(database.get_all_items).toHaveBeenCalledTimes(1);
-    expect(read_items).not.toHaveBeenCalled();
+    expect(read_item_window).not.toHaveBeenCalled();
     expect(database.get_rules).not.toHaveBeenCalled();
     expect(database.get_rule_text).not.toHaveBeenCalled();
     expect(pages).toHaveBeenCalledTimes(1);
@@ -353,10 +377,49 @@ describe("CacheManager", () => {
     expect(cache.quality.readBlock()).toEqual(create_empty_quality_rule_block());
   });
 
-  it("已提交 write 后缓存维护失败会等待重新热机再报告原始错误", async () => {
-    const database = create_database({
-      items: [create_item()],
+  it("正文读取器随工程安装创建，提交失效并在卸载和关闭时释放", async () => {
+    const database = create_database({ items: [create_item()] });
+    const readers: Array<{
+      readItemText: ReturnType<typeof vi.fn>;
+      invalidate: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+    }> = [];
+    const createTextReader = vi.fn((_project_path: string) => {
+      const reader = {
+        readItemText: vi.fn(() => null),
+        invalidate: vi.fn(),
+        close: vi.fn(),
+      };
+      readers.push(reader);
+      return reader;
     });
+    const cache = create_cache({ database, createTextReader });
+    await cache.warmProject("E:/Project/demo.lg");
+    expect(createTextReader).toHaveBeenCalledTimes(1);
+    expect(createTextReader).toHaveBeenCalledWith("E:/Project/demo.lg");
+
+    await cache.applyCommittedChange({
+      projectPath: "E:/Project/demo.lg",
+      source: "project_write",
+      updatedSections: ["items"],
+      sectionRevisions: { items: 1 },
+      qualityStatisticsScope: "none",
+      items: { mode: "full", itemCount: 1 },
+    });
+    expect(readers[0]?.invalidate).toHaveBeenCalledOnce();
+
+    cache.clearProject();
+    expect(readers[0]?.close).toHaveBeenCalledOnce();
+
+    await cache.warmProject("E:/Project/demo.lg");
+    expect(createTextReader).toHaveBeenCalledTimes(2);
+    await cache.dispose();
+    expect(readers[1]?.close).toHaveBeenCalledOnce();
+  });
+
+  it("已提交 write 后缓存维护失败会等待重新热机再报告原始错误", async () => {
+    const items = [create_item()];
+    const database = create_database({ items });
     const log_manager = { warning: vi.fn(), error: vi.fn() };
     const cache = create_cache({ database, logManager: log_manager });
     await cache.warmProject("E:/Project/demo.lg");
@@ -374,7 +437,7 @@ describe("CacheManager", () => {
       throw new Error("view failed");
     });
 
-    database.get_all_items.mockReturnValue([create_item({ id: 2, src: "こんばんは" })]);
+    items.splice(0, 1, create_item({ id: 2, src: "こんばんは" }));
     await expect(
       cache.applyCommittedChange({
         ...build_project_committed_change(
@@ -394,9 +457,7 @@ describe("CacheManager", () => {
     expect(cache.snapshot().freshness).toBe("fresh");
     expect(log_manager.warning).toHaveBeenCalled();
 
-    database.get_all_items.mockReturnValue([create_item({ id: 2, src: "こんばんは" })]);
-
-    expect(cache.items.readItem(2)).toEqual(expect.objectContaining({ src: "こんばんは" }));
+    expect(await cache.items.readItem(2)).toEqual(expect.objectContaining({ src: "こんばんは" }));
     expect(cache.snapshot()).toMatchObject({
       freshness: "fresh",
       itemCount: 1,
@@ -441,8 +502,8 @@ describe("CacheManager", () => {
       freshness: "fresh",
       itemCount: 2,
     });
-    expect(cache.items.readItem(1)).toEqual(expect.objectContaining({ dst: "你好" }));
-    expect(cache.items.readItem(2)).toEqual(expect.objectContaining({ src: "こんばんは" }));
+    expect(await cache.items.readItem(1)).toEqual(expect.objectContaining({ dst: "你好" }));
+    expect(await cache.items.readItem(2)).toEqual(expect.objectContaining({ src: "こんばんは" }));
     expect(database.get_items_by_ids).toHaveBeenCalledWith("E:/Project/demo.lg", [1]);
     expect(database.get_all_items).not.toHaveBeenCalled();
     expect(database.get_rules).not.toHaveBeenCalled();

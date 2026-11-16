@@ -341,7 +341,7 @@ it("删除变更目录后继续执行技能、提交和重置", async () => {
     const script = `const {update} = await import(${JSON.stringify(pathToFileURL(entry).href)}); await update();`;
     await service.run(script, AbortSignal.timeout(RUN_TIMEOUT_MS));
     expect(await service.apply_workspace(async () => {})).toMatchObject({ status: "applied" });
-    expect(services.state.cache.items.readItems()[0]?.dst).toBe("第一版");
+    expect((await services.state.cache.items.readItem(1))?.dst).toBe("第一版");
     await writeFile(entry, module_body("第二版"));
     const result = await service.run(script, AbortSignal.timeout(RUN_TIMEOUT_MS));
     expect(result.execution.stdout).toMatchObject({

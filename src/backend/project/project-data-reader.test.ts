@@ -156,6 +156,27 @@ describe("ProjectDataReader", () => {
     expect(get_all_items).not.toHaveBeenCalled();
   });
 
+  it("安装快照只携带条目计数，不扫描完整 item payload", () => {
+    const get_all_items = vi.fn(() => {
+      throw new Error("不应读取 items");
+    });
+    const get_item_count = vi.fn(() => 7);
+    const service = new ProjectDataReader(
+      create_database_stub({
+        get_all_meta: () => ({ "project_runtime_revision.items": 9 }),
+        get_all_items,
+        get_item_count,
+      }),
+    );
+
+    const snapshot = service.read_snapshot("E:/demo/demo.lg");
+
+    expect(snapshot.item_count).toBe(7);
+    expect(snapshot.section_revisions.items).toBe(9);
+    expect(get_item_count).toHaveBeenCalledWith("E:/demo/demo.lg");
+    expect(get_all_items).not.toHaveBeenCalled();
+  });
+
   it("按 id 读取 item 时只返回后端规范行 DTO", () => {
     const get_items_by_ids = vi.fn(() => [
       {

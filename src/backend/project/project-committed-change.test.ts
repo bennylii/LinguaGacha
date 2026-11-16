@@ -60,6 +60,12 @@ it.each(["items", "files", "pdf"] as const)("提交快照只读取实际变化�
     await database.transaction(project, (writer) =>
       writer.add_asset(project, "script.txt", Buffer.from("original"), "TXT", null),
     );
+    await database.transaction(project, (writer) =>
+      writer.set_items(project, [
+        create_item({ id: 1, src: "一" }),
+        create_item({ id: 2, src: "二" }),
+      ]),
+    );
     await database.read(project, (reader) => {
       const assets = vi.spyOn(reader, "get_all_asset_records");
       const pdf = vi.spyOn(reader, "read_pdf_summaries");
@@ -78,7 +84,7 @@ it.each(["items", "files", "pdf"] as const)("提交快照只读取实际变化�
       expect(change.files === undefined).toBe(section !== "files");
       expect(change.pdf === undefined).toBe(section !== "pdf");
       if (section === "items") {
-        expect(change.items).toEqual({ mode: "full", records: [] });
+        expect(change.items).toEqual({ mode: "full", itemCount: 2 });
         expect(change.qualityStatisticsScope).toBe("all");
       }
     });

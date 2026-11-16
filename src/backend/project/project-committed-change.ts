@@ -23,10 +23,15 @@ export type ProjectWriteChangeRequest = {
 };
 
 /** 缓存消费的唯一规范条目事实。 */
-export type ProjectCommittedItems = Readonly<{
-  mode: "full" | "delta";
-  records: readonly ProjectItemPublicRecord[]; // 单次事务后的规范行，后端消费者共享同一事实。
-}>;
+export type ProjectCommittedItems =
+  | Readonly<{
+      mode: "full";
+      itemCount: number; // 全量替换只发布计数，正文由窗口读取入口提供。
+    }>
+  | Readonly<{
+      mode: "delta";
+      records: readonly ProjectItemPublicRecord[]; // 单次事务后的规范行，后端消费者共享同一事实。
+    }>;
 
 /** 单次事务形成的事实快照，提交后供缓存、通知与回执共同消费。 */
 export type ProjectCommittedChange = Readonly<{
@@ -53,7 +58,6 @@ export function build_project_committed_change(
   database: ProjectDatabaseAccess,
   request: ProjectWriteChangeRequest,
   meta: JsonRecord,
-  replacementItems?: ProjectItemPublicRecord[],
 ): ProjectCommittedChange {
   const reader = new ProjectDataReader(database);
   const project = request.projectPath;
@@ -63,7 +67,7 @@ export function build_project_committed_change(
     : request.changedItemIds === undefined
       ? {
           mode: "full",
-          records: replacementItems ?? reader.read_items(project),
+          itemCount: database.get_item_count(project),
         }
       : {
           mode: "delta",

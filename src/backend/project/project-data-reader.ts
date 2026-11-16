@@ -35,7 +35,7 @@ export type { ProjectDataSection };
 export interface ProjectDataSnapshot {
   readonly meta: JsonRecord;
   readonly pdf: Record<string, PDFSummary>;
-  readonly items: readonly ProjectItemPublicRecord[];
+  readonly item_count: number; // 条目正文由按 id 窗口的读取入口提供，快照只保留计数。
   readonly files: Readonly<Record<string, ProjectFileRecord>>;
   readonly quality: QualityRuleBlock;
   readonly prompts: ProjectPrompts;
@@ -98,16 +98,13 @@ export class ProjectDataReader {
     this.database = database;
   }
 
-  /** 调用者持有事务或读取作用域，传入已验证条目可跳过重复读取。 */
-  public read_snapshot(
-    project_path: string,
-    items: readonly ProjectItemPublicRecord[] = this.read_items(project_path),
-  ): ProjectDataSnapshot {
+  /** 调用者持有事务或读取作用域；正文由独立窗口读取，快照只统计条目数量。 */
+  public read_snapshot(project_path: string): ProjectDataSnapshot {
     const meta = this.get_all_meta(project_path);
     return {
       meta,
       pdf: this.database.read_pdf_summaries(project_path),
-      items,
+      item_count: this.database.get_item_count(project_path),
       files: this.build_files_record_block(project_path),
       quality: this.build_quality_block(project_path, meta),
       prompts: this.build_prompts_block(project_path, meta),
@@ -226,11 +223,24 @@ export class ProjectDataReader {
     const items: ProjectItemPublicRecord[] = [];
     let after_item_id = 0;
     while (true) {
-      const window = this.database.read_items_window(project_path, after_item_id, budget);
+      const window = this.read_item_window(project_path, after_item_id, budget);
       if (window.items.length === 0) return items;
-      for (const item of window.items) items.push(this.normalize_item_record(item));
+      items.push(...window.items);
       after_item_id = window.next_item_id;
     }
+  }
+
+  /** 按持久 id 游标读取一个窗口并归一公开条目，供缓存按窗口服务查询。 */
+  public read_item_window(
+    project_path: string,
+    after_item_id: number,
+    budget: ProjectItemWindowBudget,
+  ): { items: ProjectItemPublicRecord[]; next_item_id: number } {
+    const window = this.database.read_items_window(project_path, after_item_id, budget);
+    return {
+      items: window.items.map((item) => this.normalize_item_record(item)),
+      next_item_id: window.next_item_id,
+    };
   }
 
   /**

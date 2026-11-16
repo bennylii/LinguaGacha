@@ -1,14 +1,18 @@
 import type { PDFSummary } from "../../shared/pdf";
 import { AppError } from "../../shared/error";
-import { normalize_item_name_field, type ProjectItemPublicRecord } from "../../domain/item";
+import type { ProjectItemPublicRecord } from "../../domain/item";
 import type { ProjectDatabase, ProjectItemWindow } from "../database/database-operations";
+import { ProjectItemTextReader } from "../database/project-item-text-reader";
 import type { LogManager } from "../log/log-manager";
 import {
   ProjectDataReader,
   create_empty_quality_rule_block,
   type ProjectDataSnapshot,
 } from "../project/project-data-reader";
-import type { ProjectCommittedChange } from "../project/project-committed-change";
+import type {
+  ProjectCommittedChange,
+  ProjectCommittedItems,
+} from "../project/project-committed-change";
 import type { ComputeWorkerClient } from "../worker/compute-worker-client";
 import { type QualityRuleBlock } from "../../shared/quality/quality-rule-state";
 import { create_empty_project_prompts, type ProjectPrompts } from "../../domain/prompt";
@@ -18,9 +22,15 @@ import {
 } from "../../domain/project-settings";
 import type { ProofreadingTextSource } from "../../shared/proofreading/proofreading-types";
 import type { ProjectDataSectionRevisions } from "../../shared/project-event";
-import type { CacheFreshness, CacheReadPort, CacheSnapshot, ItemBatchBudget } from "./cache-types";
+import type {
+  CacheFreshness,
+  CacheReadPort,
+  CacheSnapshot,
+  ItemBatchBudget,
+  ItemBatchProjection,
+  ProjectItemTextReaderPort,
+} from "./cache-types";
 import { FileCache } from "./file-cache";
-import { ItemCache } from "./item-cache";
 import { ProofreadingCache } from "./proofreading-cache";
 import { QualityRuleStatisticsCache } from "./quality-rule-statistics-cache";
 import { ProofreadingQuerySession } from "../database/proofreading-query-session";
@@ -73,7 +83,10 @@ export class CacheManager implements CacheReadPort {
   private epoch = 0; // 每次完整热机递增，视图缓存用它隔离旧身份。
   private freshness: CacheFreshness = "empty"; // 读取前用 freshness 判断是否需要恢复。
   private section_revisions: ProjectDataSectionRevisions = {}; // 对外暴露的 section revision 快照。
-  public readonly items = new ItemCache(() => this.recover_if_needed());
+  private item_count = 0; // 条目只按窗口读取，计数随完整快照和全量替换推进。
+  private text_reader: ProjectItemTextReaderPort | null = null; // 校对同步正文按需打开只读连接。
+  private readonly create_text_reader: (projectPath: string) => ProjectItemTextReaderPort;
+  public readonly items: CacheReadPort["items"];
   public readonly files = new FileCache(() => this.recover_if_needed());
   public readonly pdf = new ProjectDataBlockCache<Record<string, PDFSummary>>(
     () => this.recover_if_needed(),
@@ -104,10 +117,18 @@ export class CacheManager implements CacheReadPort {
     workerClient: ComputeWorkerClient;
     queryCacheRootDir?: () => string | null; // 生产组合根提供会话根；测试缺省使用内存会话。
     nativeFs?: NativeFs;
+    createTextReader?: (projectPath: string) => ProjectItemTextReaderPort; // 测试注入内存正文源。
   }) {
     this.database = options.database;
     this.log_manager = options.logManager;
     const native_fs = options.nativeFs ?? default_native_fs;
+    this.create_text_reader =
+      options.createTextReader ??
+      ((projectPath) => new ProjectItemTextReader(projectPath, { nativeFs: native_fs }));
+    this.items = {
+      readItem: (itemId) => this.read_item(itemId),
+      readBatches: (budget, project) => this.read_item_batches(budget, project),
+    };
     const text_source: ProofreadingTextSource = {
       // 正文只在窗口、搜索、排序和上下文组装时读取；评估修订前进后拒绝混用旧评估。
       readItemText: (item_id, identity) => {
@@ -120,14 +141,7 @@ export class CacheManager implements CacheReadPort {
             diagnostic_context: { reason: "stale_proofreading_text", item_id },
           });
         }
-        const item = this.items.readItem(item_id);
-        if (item === null) return null;
-        return {
-          src: item.src,
-          dst: item.dst,
-          name_src: normalize_item_name_field(item.name_src),
-          name_dst: normalize_item_name_field(item.name_dst),
-        };
+        return this.require_text_reader().readItemText(item_id);
       },
     };
     this.proofreading = new ProofreadingCache({
@@ -157,10 +171,12 @@ export class CacheManager implements CacheReadPort {
 
   /** 仅安装已提交快照，生命周期准备失败时不得调用。 */
   public installProject(project_path: string, snapshot: ProjectDataSnapshot): void {
+    this.close_text_reader();
     this.project_path = project_path;
     this.epoch += 1;
     this.freshness = "recoverable_error"; // 安装中断后，下次读取必须重建全部基础事实。
-    this.items.replace(snapshot.items);
+    this.item_count = snapshot.item_count;
+    this.text_reader = this.create_text_reader(project_path);
     this.files.replace(snapshot.files);
     this.pdf.replace(snapshot.pdf);
     this.quality.replace(snapshot.quality);
@@ -183,10 +199,11 @@ export class CacheManager implements CacheReadPort {
     ) {
       return;
     }
+    this.close_text_reader();
     this.project_path = "";
     this.epoch += 1;
     this.freshness = "empty";
-    this.items.clear();
+    this.item_count = 0;
     this.files.clear();
     this.pdf.clear();
     this.quality.clear();
@@ -198,9 +215,10 @@ export class CacheManager implements CacheReadPort {
   }
 
   /**
-   * 组合根关闭时释放校对查询会话；数据库与 worker 由外层负责。
+   * 组合根关闭时释放校对查询会话和正文只读连接；数据库与 worker 由外层负责。
    */
   public async dispose(): Promise<void> {
+    this.close_text_reader();
     await this.proofreading.dispose();
   }
 
@@ -210,7 +228,7 @@ export class CacheManager implements CacheReadPort {
   public async applyCommittedChange(committed: ProjectCommittedChange): Promise<void> {
     if (committed.projectPath !== this.project_path) return;
     try {
-      if (committed.items !== undefined) this.items.applyChange(committed.items);
+      if (committed.items !== undefined) this.apply_committed_items(committed.items);
       if (committed.files !== undefined) this.files.replace(committed.files);
       if (committed.pdf !== undefined) this.pdf.replace(committed.pdf);
       if (committed.quality !== undefined) this.quality.replace(committed.quality);
@@ -229,16 +247,6 @@ export class CacheManager implements CacheReadPort {
       }
       throw cause;
     }
-  }
-
-  /** 缓存范围携带修订，事务只在相同版本下采用候选 ID。 */
-  public readItemWriteScope(
-    project_path: string,
-    ids: readonly number[],
-  ): { ids: number[]; revision: number } | null {
-    this.recover_if_needed();
-    if (project_path !== this.project_path || this.freshness !== "fresh") return null;
-    return { ids: this.items.readWriteScope(ids), revision: this.section_revisions.items ?? 0 };
   }
 
   /**
@@ -261,7 +269,7 @@ export class CacheManager implements CacheReadPort {
   }
 
   /**
-   * 任务启动时从已提交事实冻结完整条目快照；不读取常驻 ItemCache。
+   * 任务启动时从已提交事实冻结完整条目快照；不从热缓存复制常驻条目。
    * 所有窗口在同一个数据库读取作用域内完成，避免目标与上下文混入中途提交。
    */
   public readTranslationItems(): Promise<ProjectItemPublicRecord[]> {
@@ -276,6 +284,71 @@ export class CacheManager implements CacheReadPort {
   }
 
   /**
+   * 单条条目按需回读数据库，不保留全量镜像。
+   */
+  private async read_item(item_id: number): Promise<ProjectItemPublicRecord | null> {
+    this.recover_if_needed();
+    const project_path = this.project_path;
+    if (project_path === "") throw new AppError("project.not_loaded");
+    const records = await this.database.read(project_path, (reader) =>
+      new ProjectDataReader(reader).build_item_records_by_ids(project_path, [item_id]),
+    );
+    // 读取期间工程可能已切换；迟到结果不能标记为当前身份。
+    if (project_path !== this.project_path) {
+      throw new AppError("runtime.cancelled", {
+        diagnostic_context: { reason: "stale_item_read", item_id },
+      });
+    }
+    return records[0] ?? null;
+  }
+
+  /**
+   * 每个窗口单独取得数据库读取作用域，批次之间允许提交推进；游标跨作用域时用工程身份拒绝混读。
+   */
+  private async *read_item_batches<T>(
+    budget: ItemBatchBudget,
+    project: ItemBatchProjection<T>,
+  ): AsyncIterableIterator<T[]> {
+    this.recover_if_needed();
+    const project_path = this.project_path;
+    if (project_path === "") throw new AppError("project.not_loaded");
+    let after_item_id = 0;
+    while (true) {
+      const window = await this.database.read(project_path, (reader) =>
+        new ProjectDataReader(reader).read_item_window(project_path, after_item_id, budget),
+      );
+      if (project_path !== this.project_path) {
+        throw new AppError("runtime.cancelled", {
+          diagnostic_context: { reason: "stale_item_batch_cursor" },
+        });
+      }
+      if (window.items.length === 0) return;
+      after_item_id = window.next_item_id;
+      // 投影先于隔离复制，完整记录只在当前窗口内借读。
+      yield window.items.map((item) => structuredClone(project(item)));
+    }
+  }
+
+  /** 条目提交后丢弃正文分块；完整替换同时推进条目计数。 */
+  private apply_committed_items(change: ProjectCommittedItems): void {
+    if (change.mode === "full") this.item_count = change.itemCount;
+    this.text_reader?.invalidate();
+  }
+
+  /** 构造正文读取器不打开连接；首次正文读取才建立只读句柄。 */
+  private require_text_reader(): ProjectItemTextReaderPort {
+    if (this.project_path === "") throw new AppError("project.not_loaded");
+    if (this.text_reader === null) this.text_reader = this.create_text_reader(this.project_path);
+    return this.text_reader;
+  }
+
+  private close_text_reader(): void {
+    const reader = this.text_reader;
+    this.text_reader = null;
+    reader?.close();
+  }
+
+  /**
    * 返回项目身份、热机世代和 item 数量的轻量快照。
    */
   public snapshot(): CacheSnapshot {
@@ -284,7 +357,7 @@ export class CacheManager implements CacheReadPort {
       epoch: this.epoch,
       freshness: this.freshness,
       sectionRevisions: { ...this.section_revisions },
-      itemCount: this.items.size(),
+      itemCount: this.item_count,
     };
   }
 

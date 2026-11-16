@@ -5,6 +5,7 @@ import type { QualityRuleBlock } from "../../shared/quality/quality-rule-state";
 import type { ProjectPrompts } from "../../domain/prompt";
 import type { ProjectLanguageSettings } from "../../domain/project-settings";
 import type { ProjectDataSectionRevisions } from "../../shared/project-event";
+import type { ProofreadingItemText } from "../../shared/proofreading/proofreading-types";
 
 /**
  * CacheFreshness 表示 session 热读缓存是否可直接服务查询。
@@ -29,13 +30,25 @@ export type ItemBatchBudget = Readonly<{ max_items: number; max_bytes: number }>
 export type ItemBatchProjection<T> = (item: Readonly<ProjectItemPublicRecord>) => T;
 
 /**
+ * 同步正文读取器只暴露校对需要的窄字段，完整条目从数据库窗口读取；
+ * 由 `database` 层实现，写入口负责失效，缓存组合根负责关闭。
+ */
+export interface ProjectItemTextReaderPort {
+  readItemText(itemId: number): ProofreadingItemText | null;
+  invalidate(): void;
+  close(): void;
+}
+
+/**
  * CacheReadPort 限定视图缓存只能读取项目快照，不能写入底层缓存。
  */
 export interface CacheReadPort {
   readonly items: {
-    readItems(): ProjectItemPublicRecord[];
-    readBatches<T>(budget: ItemBatchBudget, project: ItemBatchProjection<T>): IterableIterator<T[]>;
-    readItem(itemId: number): ProjectItemPublicRecord | null;
+    readItem(itemId: number): Promise<ProjectItemPublicRecord | null>;
+    readBatches<T>(
+      budget: ItemBatchBudget,
+      project: ItemBatchProjection<T>,
+    ): AsyncIterableIterator<T[]>;
   };
   readonly files: {
     readFileEntries(): ProjectFileRecord[];

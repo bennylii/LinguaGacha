@@ -1405,13 +1405,10 @@ async function create_fixture(temp_dir: string, native_fs?: NativeFs) {
   );
   const cache: CacheReadPort = {
     items: {
-      readItems: () => {
-        throw new Error("Unexpected full item read in workspace fixture.");
-      },
-      readBatches: (_budget, _project) => {
+      readBatches: () => {
         throw new Error("Unexpected batch read in workspace fixture.");
       },
-      readItem: (item_id) => item_by_id.get(item_id) ?? null,
+      readItem: async (item_id) => item_by_id.get(item_id) ?? null,
     },
     files: {
       readFileEntries: () => [{ rel_path: "script.txt", file_type: "TXT", sort_index: 0 }],

@@ -10,7 +10,7 @@ it("当前会话发布提交快照，只投影变化分区并保留工程最高�
     source: "test",
     updatedSections: ["items"],
     sectionRevisions: { items: 2, quality: 9 },
-    items: { mode: "full", records: [] },
+    items: { mode: "full", itemCount: 0 },
     qualityStatisticsScope: "all",
   };
   expect(adapt_project_change(session, change)).toBeNull();

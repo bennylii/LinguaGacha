@@ -31,7 +31,7 @@ type PendingTask = {
 
 export type ProofreadingWorkerJob = {
   header: ProofreadingSyncHeader;
-  batches: Iterable<ProofreadingItemRecord[]>;
+  batches: Iterable<ProofreadingItemRecord[]> | AsyncIterable<ProofreadingItemRecord[]>; // 窗口批次按需从数据库读取。
   accept: (
     items: ProofreadingItemRecord[],
     result: ProofreadingEvaluatedSlice,
@@ -94,7 +94,7 @@ export class ComputeWorkerClient {
           );
           this.assert_current(pending);
           let sequence = 0;
-          for (const items of options.batches) {
+          for await (const items of options.batches) {
             this.assert_current(pending);
             const result = await this.send_task(
               { type: "proofreading_batch", input: { job_id, sequence, items } },

@@ -187,11 +187,11 @@ export class ProjectLifecycleService {
         for (const write of migration_writes) {
           write(writer);
         }
-        return this.align_open_project_settings(
-          writer,
-          project_path,
-          new ProjectDataReader(writer).read_snapshot(project_path),
-        );
+        const reader = new ProjectDataReader(writer);
+        const snapshot = reader.read_snapshot(project_path);
+        // 打开期重复协调需要完整条目：只在事务内借读一次，结果写回后即丢弃。
+        const items = reader.read_items(project_path);
+        return this.align_open_project_settings(writer, project_path, snapshot, items);
       });
       committed = true;
       const response = await this.activate_project(project_path, opened.snapshot);
@@ -216,8 +216,9 @@ export class ProjectLifecycleService {
     writer: ProjectDatabaseAccess,
     project_path: string,
     snapshot: ProjectDataSnapshot,
+    items: readonly ProjectItemPublicRecord[],
   ): { snapshot: ProjectDataSnapshot; alignment: ProjectSettingsAlignment | null } {
-    const { meta, items } = snapshot;
+    const { meta } = snapshot;
     const app_settings = read_app_prefilter_settings(this.app_setting_service.read_setting());
     const stored_settings = read_project_prefilter_settings(meta);
     const changed = Object.fromEntries(
@@ -228,7 +229,7 @@ export class ProjectLifecycleService {
     ) as Record<AppPrefilterSettingKey, boolean>;
     if (!Object.values(changed).some(Boolean)) {
       return {
-        snapshot: this.coordinate_open_project_duplicates(writer, project_path, snapshot),
+        snapshot: this.coordinate_open_project_duplicates(writer, project_path, snapshot, items),
         alignment: null,
       };
     }
@@ -256,7 +257,7 @@ export class ProjectLifecycleService {
     };
     writer.upsert_meta_entries(project_path, meta_entries);
     return {
-      snapshot: { ...snapshot, items: next_items, meta: { ...meta, ...meta_entries } },
+      snapshot: { ...snapshot, meta: { ...meta, ...meta_entries } },
       alignment: { settings: app_settings, changed },
     };
   }
@@ -266,8 +267,9 @@ export class ProjectLifecycleService {
     writer: ProjectDatabaseAccess,
     project_path: string,
     snapshot: ProjectDataSnapshot,
+    items: readonly ProjectItemPublicRecord[],
   ): ProjectDataSnapshot {
-    const { meta, items } = snapshot;
+    const { meta } = snapshot;
     const changes = coordinate_project_duplicate_statuses(
       items,
       read_project_prefilter_settings(meta).skip_duplicate_source_text_enable,
@@ -287,7 +289,7 @@ export class ProjectLifecycleService {
       items: next_items,
     }) as unknown as JsonValue;
     writer.set_meta(project_path, "translation_extras", translation_extras);
-    return { ...snapshot, items: next_items, meta: { ...meta, translation_extras } };
+    return { ...snapshot, meta: { ...meta, translation_extras } };
   }
 
   /** 新建与加载共用提交后激活和恢复错误协议。 */
@@ -439,12 +441,7 @@ export class ProjectLifecycleService {
               }
             }
             // 预过滤条目已分配身份并通过校验，写库只转换持久字段，提交后缓存可复用同一事实。
-            snapshot = new ProjectDataReader(writer).read_snapshot(
-              project_path,
-              Object.values(prefilter_output.items).sort(
-                (left, right) => left.item_id - right.item_id,
-              ),
-            );
+            snapshot = new ProjectDataReader(writer).read_snapshot(project_path);
           },
         );
 

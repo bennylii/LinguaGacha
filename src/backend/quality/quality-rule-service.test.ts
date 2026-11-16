@@ -536,7 +536,10 @@ describe("QualityRuleService", () => {
           },
         }),
       },
-      items: { readItems: () => [] },
+      items: {
+        readItem: async () => null,
+        readBatches: async function* () {},
+      },
     } as unknown as CacheReadPort;
   }
 });

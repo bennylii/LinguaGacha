@@ -1193,13 +1193,10 @@ describe("ProjectContentService", () => {
     });
     expect(publish_project_change.mock.calls[0]?.[0]).toMatchObject({
       updatedSections: ["project", "items"],
-      items: { mode: "full" },
+      items: { mode: "full", itemCount: 1 },
       languages: { source_language: "EN", target_language: "ZH" },
     });
     // 英文源语言保留英文条目，切回日语后同一条目被语言预过滤。
-    expect(publish_project_change.mock.calls[0]?.[0].items?.records).toMatchObject([
-      { src: "Hello", status: "NONE" },
-    ]);
     const meta = await database.get_all_meta(lg_path);
     expect(meta).toMatchObject({
       source_language: "JA",
@@ -1391,7 +1388,7 @@ describe("ProjectContentService", () => {
       projectPath: lg_path,
       source: "translation_reset",
       updatedSections: ["items"],
-      items: { mode: "full", records: expect.any(Array) },
+      items: { mode: "full", itemCount: 1 },
     });
     await database.close();
   });
@@ -1986,7 +1983,7 @@ describe("ProjectContentService", () => {
       projectPath: lg_path,
       source: "project_import_files",
       updatedSections: ["files", "items"],
-      items: { mode: "full", records: expect.any(Array) },
+      items: { mode: "full", itemCount: 1 },
     });
     await database.close();
   });
@@ -2234,7 +2231,7 @@ describe("ProjectContentService", () => {
       projectPath: lg_path,
       source: "project_reset_files",
       updatedSections: ["items"],
-      items: { mode: "full", records: expect.any(Array) },
+      items: { mode: "full", itemCount: 1 },
     });
     await database.close();
   });
@@ -2283,7 +2280,7 @@ describe("ProjectContentService", () => {
       projectPath: lg_path,
       source: "project_delete_files",
       updatedSections: ["files", "items"],
-      items: { mode: "full", records: expect.any(Array) },
+      items: { mode: "full", itemCount: 1 },
     });
     await database.close();
   });

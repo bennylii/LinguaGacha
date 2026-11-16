@@ -250,7 +250,6 @@ export class BackendServices {
       options.database,
       apply_committed_change,
       publish_project_change,
-      this.cache_manager,
     );
 
     const novelia_credentials = new NoveliaCredentialStore({ paths });

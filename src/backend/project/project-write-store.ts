@@ -1,7 +1,6 @@
 import { read_project_additional_files } from "./project-additional-files";
 import type { QualityStatisticsTextChangeScope } from "../../shared/project-event";
 import { assert_source_file_paths } from "../file/source-file-paths";
-import type { CacheManager } from "../cache/cache-manager";
 import type { PDFDocument } from "../../shared/pdf";
 import {
   ProjectDatabase,
@@ -13,7 +12,6 @@ import {
   build_project_item_public_record,
   PROJECT_ITEM_WRITE_SCHEMA,
   type Item,
-  type ProjectItemPublicRecord,
 } from "../../domain/item";
 import { Type } from "typebox";
 import { Compile } from "typebox/compile";
@@ -114,7 +112,6 @@ type RuntimeCommitRequest = {
 
 /** 事务内依据当前事实生成的数据库写入和实际事件载荷。 */
 type RuntimePreparedChange = {
-  itemRecords?: ProjectItemPublicRecord[]; // 全量替换复用已校验输入及数据库分配的主键。
   writes: ProjectDatabaseWrite[]; // 事务内按序执行的数据库操作
   updatedSections?: ProjectDataSection[]; // 事务内确定的实际变化 section
   itemChanges?: readonly ProjectItemWriteChange[]; // 保留前后事实，事务提交时统一确定行 ID 与统计影响。
@@ -161,13 +158,10 @@ export class ProjectWriteStore {
     database: ProjectDatabase,
     apply_committed_change: ProjectCommittedChangeHandler,
     project_change_publisher: ProjectChangePublisher | null,
-    private readonly cache?: Pick<CacheManager, "readItemWriteScope">,
   ) {
     this.database = database;
     this.apply_committed_change = apply_committed_change;
     this.project_change_publisher = project_change_publisher;
-    // Q5f 前保留注入点以维持调用方契约；写入范围已改由事务内数据库读取。
-    void this.cache;
   }
 
   /**
@@ -307,7 +301,6 @@ export class ProjectWriteStore {
       source: request.source,
       updatedSections: request.updatedSections,
       prepare: (revision_context) => {
-        const item_records: ProjectItemPublicRecord[] = [];
         if (request.assetWrites?.length) {
           const files = new Map<string, { path: string; file_type: string }>(
             revision_context.database
@@ -365,11 +358,7 @@ export class ProjectWriteStore {
             });
           }
           writes.push((database) => {
-            const ids = database.set_items(request.projectPath, items);
-            for (const [index, item] of items.entries()) {
-              item_records.push(build_project_item_public_record({ ...item, id: ids[index]! }));
-            }
-            item_records.sort((left, right) => left.item_id - right.item_id); // 与数据库按主键读取的顺序一致。
+            database.set_items(request.projectPath, items);
           });
         }
         if (request.meta !== undefined && Object.keys(request.meta).length > 0) {
@@ -382,7 +371,6 @@ export class ProjectWriteStore {
         return {
           writes,
           updatedSections: updated_sections,
-          ...(request.items === undefined ? {} : { itemRecords: item_records }),
         };
       },
     });
@@ -910,7 +898,6 @@ export class ProjectWriteStore {
               }),
         },
         { ...revision_context.meta, ...revision_context.pendingMeta },
-        prepared_change.itemRecords,
       );
     });
     // 事务已经提交。后续任一步失败都必须携带能够读取到的最新 revision，禁止调用方重试。

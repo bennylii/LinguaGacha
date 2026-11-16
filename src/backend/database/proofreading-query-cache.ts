@@ -220,7 +220,7 @@ function project_item(item: ProofreadingEvaluatedRecord) {
  *
  * 责任边界：只拥有构造目录下的 `cache.sqlite` 与 `-wal`/`-shm`，以及文件内的
  * 评估代、投影、稀疏证据和视图成员；不读也不写 `.lg`，不持有正文，不接生产 reader。
- * 正文仍以 `ItemCache`/`.lg` 为权威。
+ * 正文仍以 `.lg` 为权威。
  *
  * 身份边界：文件生命周期绑定 `session_key`；每个评估代保存自己的 `identity_json`。
  * 同一会话内可用新评估身份构建候选代，发布事务完成后才切换活动代与活动身份。
