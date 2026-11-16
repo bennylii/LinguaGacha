@@ -781,14 +781,20 @@ export class ProjectDatabaseAccess {
   }
 
   /**
-   * 单个资产的条目仍可能很大，SQL 直接筛出该文件，避免把其它资产读入内存。
+   * SQL 只筛出目标资产，逐行解析避免同时保留原始行数组；结果仍是该资产的全部条目。
    */
   private read_items_by_file_path(db: DatabaseSync, file_path: string): JsonRecord[] {
     const file_types = this.read_asset_file_types(db);
-    return db
+    const records: JsonRecord[] = [];
+    const rows = db
       .prepare("SELECT id, data FROM items WHERE json_extract(data, '$.file_path') = ? ORDER BY id")
-      .all(file_path)
-      .map((row) => this.read_item_record(row, file_types));
+      .iterate(file_path);
+    try {
+      for (const row of rows) records.push(this.read_item_record(row, file_types));
+    } finally {
+      rows.return?.();
+    }
+    return records;
   }
 
   /**

@@ -174,16 +174,21 @@ it("批量替换 item 后保持回查顺序并支持字段补丁", async () => {
   ]);
 });
 
-it("按资产路径只读取该文件的条目并保留 id 顺序", async () => {
+it("按资产路径只读取该文件的条目，精确匹配路径并保留 id 顺序", async () => {
   const { database, lg_path } = await create_database_project("items-by-file");
+  const special_path = "特別/『引用』'\\path.txt";
   await database.transaction(lg_path, (writer) => {
     writer.add_asset(lg_path, "a.txt", Buffer.from("a"), "TXT", null);
     writer.add_asset(lg_path, "b.epub", Buffer.from("b"), "EPUB", null);
+    writer.add_asset(lg_path, special_path, Buffer.from("c"), "TXT", null);
     writer.set_items(lg_path, [
       { id: 10, file_path: "a.txt", row: 1, src: "甲一" },
-      { id: 11, file_path: "b.epub", row: 0, src: "乙零" },
+      { id: 11, file_path: "b.epub", row: 1, src: "乙一" },
       { id: 12, file_path: "a.txt", row: 0, src: "甲零" },
       { id: 13, row: 0, src: "无路径" },
+      { id: 14, file_path: null, row: 0, src: "空路径" },
+      { id: 15, file_path: special_path, row: 0, src: "特殊路径" },
+      { id: 16, file_path: "a.txt.bak", row: 0, src: "相似路径" },
     ]);
   });
 
@@ -192,9 +197,13 @@ it("按资产路径只读取该文件的条目并保留 id 顺序", async () => 
     { id: 12, file_path: "a.txt", row: 0, src: "甲零", file_type: "TXT" },
   ]);
   expect(await database.get_items_by_file_path(lg_path, "b.epub")).toEqual([
-    { id: 11, file_path: "b.epub", row: 0, src: "乙零", file_type: "EPUB" },
+    { id: 11, file_path: "b.epub", row: 1, src: "乙一", file_type: "EPUB" },
+  ]);
+  expect(await database.get_items_by_file_path(lg_path, special_path)).toEqual([
+    { id: 15, file_path: special_path, row: 0, src: "特殊路径", file_type: "TXT" },
   ]);
   expect(await database.get_items_by_file_path(lg_path, "missing.txt")).toEqual([]);
+  expect(await database.get_items_by_file_path(lg_path, "")).toEqual([]);
 });
 
 it("按资产顺序流式读取条目，同级资产按 id 排序并保留未知路径首组", async () => {
