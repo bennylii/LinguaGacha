@@ -13,6 +13,21 @@ export const AGENT_WORKSPACE_PATHS = Object.freeze({
   sourceIssues: "source_issues.jsonl", // 宿主维护的当前原稿准备问题，与 sources 同寿命。
 } as const);
 
+/** 快照替换只覆盖这些发布目标，sources、work 与 source_issues 保持独立生命周期。 */
+export const AGENT_WORKSPACE_SNAPSHOT_PATHS = Object.freeze([
+  AGENT_WORKSPACE_PATHS.projectMeta,
+  AGENT_WORKSPACE_PATHS.contract,
+  AGENT_WORKSPACE_PATHS.reference,
+  "items",
+  "pages",
+  AGENT_WORKSPACE_PATHS.prompts,
+  ...QUALITY_RULE_KINDS,
+  "changes",
+]);
+
+/** 完整快照先在独立目录落盘，再替换工作区发布目标。 */
+export const AGENT_WORKSPACE_SNAPSHOT_STAGING = ".snapshot-staging";
+
 /** 四类质量规则直接按领域 kind 落盘。 */
 export const AGENT_WORKSPACE_QUALITY_ENTRY_PATHS = Object.freeze(
   Object.fromEntries(QUALITY_RULE_KINDS.map((kind) => [kind, `${kind}/entries.jsonl`])) as Record<

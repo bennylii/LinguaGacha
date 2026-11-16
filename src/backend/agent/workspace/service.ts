@@ -18,8 +18,7 @@ import { resolve_agent_text_format } from "../../../shared/agent-workspace-file"
 import { agent_workspace_page_fingerprint } from "../../project/agent-workspace-page-write";
 import type { PDFHost } from "../../../shared/pdf";
 import { random_id } from "../../../shared/utils/identifier";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { finished } from "node:stream/promises";
 
 import { is_json_record, read_json_integer, type JsonRecord } from "../../../domain/json";
 import {
@@ -68,6 +67,8 @@ import {
   AGENT_WORKSPACE_QUALITY_CHANGE_OPERATIONS,
   AGENT_WORKSPACE_QUALITY_CHANGE_PATHS,
   AGENT_WORKSPACE_QUALITY_ENTRY_PATHS,
+  AGENT_WORKSPACE_SNAPSHOT_PATHS,
+  AGENT_WORKSPACE_SNAPSHOT_STAGING,
 } from "./paths";
 import { AGENT_WORKSPACE_CONTRACT, AGENT_WORKSPACE_REFERENCES } from "../tools/contract";
 import {
@@ -82,6 +83,8 @@ import { write_agent_workspace_sources, type WorkspaceSourceResult } from "./sou
 /** 预览采用有界读取，完整文件通过另存为交付。 */
 export const AGENT_DOCUMENT_MAX_BYTES = 2 * 1024 * 1024;
 const AGENT_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
+/** warning 分页导出上限，避免一次把全部校对结果放进内存。 */
+const AGENT_WORKSPACE_WARNING_PAGE_SIZE = 1000;
 
 const WORKSPACE_IMAGE_TYPES: Readonly<Record<string, string>> = {
   ".png": "image/png",
@@ -121,6 +124,15 @@ type ActiveAgentWorkspace = {
   revisions: ProjectDataSectionRevisions; // 完整七 section 快照
   languageKey: string; // 只包含解释工作区数据所需的语言
 };
+
+/** 工作区只借用快照相关缓存，不读取完整条目正文。 */
+type AgentWorkspaceCacheReadPort = Pick<
+  CacheReadPort,
+  "files" | "quality" | "prompts" | "languages" | "snapshot"
+>;
+
+/** 一次 warning 查询结果，分页与最终 freshness 复核共用。 */
+type WorkspaceWarningPage = Awaited<ReturnType<ProofreadingQueryService["query_warnings"]>>;
 
 /** `sources` 成功生成时的工程身份和文件修订。 */
 type AgentWorkspaceSourceCache = {
@@ -186,7 +198,7 @@ export class AgentWorkspaceService {
       images: Pick<AgentImageService, "prepare">;
       paths: Pick<AppPathService, "get_agent_workspace_root_dir">;
       sessionState: Pick<ProjectSessionState, "require_loaded_project_path">;
-      cache: CacheReadPort;
+      cache: AgentWorkspaceCacheReadPort;
       proofreading: Pick<ProofreadingQueryService, "query_warnings">;
       database: Pick<
         ProjectDatabase,
@@ -195,6 +207,8 @@ export class AgentWorkspaceService {
         | "read_pdf_document"
         | "read_pdf_documents"
         | "read_file_counts"
+        | "read_item_write_scope"
+        | "read_items_in_asset_order"
       >;
       runtimeGate: {
         run_agent_project_write(
@@ -230,6 +244,11 @@ export class AgentWorkspaceService {
   /** work 固定挂在 Workspace 根，替换 snapshot 时无需搬运内容。 */
   private get work_path(): string {
     return path.join(this.root_path, AGENT_WORKSPACE_WORK_ROOT);
+  }
+
+  /** 新快照先写入同一卷内的暂存目录，完整后再替换发布目标。 */
+  private get snapshot_staging_path(): string {
+    return path.join(this.root_path, AGENT_WORKSPACE_SNAPSHOT_STAGING);
   }
 
   /** 文件入口共用规范路径、上传名称和预览能力。 */
@@ -473,7 +492,6 @@ export class AgentWorkspaceService {
     const revisions = pick_workspace_revisions(start_snapshot.sectionRevisions);
     const language = this.options.cache.languages.readBlock();
     const language_key = JsonTool.stringifyStrict(language);
-    const current_items = [...this.options.cache.items.readItems()];
     const snapshot_files = this.options.cache.files
       .readFileEntries()
       .sort((a, b) => a.sort_index - b.sort_index)
@@ -481,65 +499,54 @@ export class AgentWorkspaceService {
         file_path: entry.rel_path,
         file_type: entry.file_type,
       }));
-    const file_order = new Map(snapshot_files.map((file, i) => [file.file_path, i]));
-    current_items.sort(
-      (a, b) =>
-        (file_order.get(a.file_path) ?? 0) - (file_order.get(b.file_path) ?? 0) ||
-        a.row_number - b.row_number ||
-        a.item_id - b.item_id,
-    );
     const quality_block = this.options.cache.quality.readBlock();
     const quality_entries = Object.fromEntries(
       QUALITY_RULE_KINDS.map((kind) => [kind, quality_block[kind].entries]),
     ) as Record<QualityRuleKind, QualityRuleEntry[]>;
     const prompts = project_workspace_prompts(this.options.cache.prompts.readBlock());
-    const warning_result = await this.options.proofreading.query_warnings({
-      warning_types: [...PROOFREADING_WARNING_CODES],
-      keywords: [],
-      scope: "all",
-      offset: 0,
-      limit: Number.MAX_SAFE_INTEGER,
-    });
-    assert_snapshot_dependencies_fresh({
-      projectPath: project_path,
-      snapshot: start_snapshot,
-      current: this.options.cache.snapshot(),
-      warnings: warning_result,
-      languageKey: language_key,
-      currentLanguageKey: JsonTool.stringifyStrict(this.options.cache.languages.readBlock()),
-    });
-    const additional_files = read_project_additional_files(
-      await this.options.database.get_all_meta(project_path),
-    );
-
-    const pdf_documents = snapshot_files.some((file) => file.file_type === "PDF")
-      ? await this.options.database.read_pdf_documents(project_path)
-      : [];
-    const project_meta: JsonRecord = {
-      ...language,
-      glossary_enabled: quality_block.glossary.enabled,
-      counts: {
-        files: snapshot_files.length,
-        items: current_items.length,
-        pages: pdf_documents.reduce((count, { document }) => count + document.pages.length, 0),
-        items_with_warnings: warning_result.data.items.length,
-        ...Object.fromEntries(
-          QUALITY_RULE_KINDS.map((kind) => [kind, quality_entries[kind].length]),
-        ),
-      },
-      files: snapshot_files,
-      additional_files,
-    };
-    await this.clear_snapshot();
+    let publishing = false; // 替换一旦开始，失败必须清空，避免发布新旧混合快照。
     try {
+      await this.reset_snapshot_staging();
+      // warning 查询可能补读 PDF 页面；必须先于条目流结束，避免共享工程数据库队列互等。
+      const warning_result = await this.write_warning_pages_to_staging(
+        project_path,
+        start_snapshot,
+      );
+      assert_snapshot_dependencies_fresh({
+        projectPath: project_path,
+        snapshot: start_snapshot,
+        current: this.options.cache.snapshot(),
+        warnings: warning_result,
+        languageKey: language_key,
+        currentLanguageKey: JsonTool.stringifyStrict(this.options.cache.languages.readBlock()),
+      });
+      const additional_files = read_project_additional_files(
+        await this.options.database.get_all_meta(project_path),
+      );
+      const pdf_documents = snapshot_files.some((file) => file.file_type === "PDF")
+        ? await this.options.database.read_pdf_documents(project_path)
+        : [];
+      await this.native_fs.make_dir_async(this.work_path);
+      let item_count = 0;
+      const item_write = this.options.database.read_items_in_asset_order(
+        project_path,
+        async (items) => {
+          item_count = await write_item_jsonl_pair(
+            this.native_fs,
+            path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.items),
+            path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.itemExtra),
+            items,
+          );
+        },
+      );
       // 所有并行写入必须结算后再清理。否则迟到写入会在失败目录删除后复活半成品。
       const write_results = await Promise.allSettled([
         ...Object.entries(AGENT_WORKSPACE_REFERENCES).map(([relative_path, content]) =>
-          this.native_fs.write_file(path.join(this.root_path, relative_path), content),
+          this.native_fs.write_file(path.join(this.snapshot_staging_path, relative_path), content),
         ),
         write_jsonl_file(
           this.native_fs,
-          path.join(this.root_path, AGENT_WORKSPACE_PATHS.pages),
+          path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.pages),
           pdf_documents.flatMap(({ file_path, document }) =>
             document.pages.map((page) => ({
               file_path,
@@ -551,28 +558,12 @@ export class AgentWorkspaceService {
         ),
         write_json_file(
           this.native_fs,
-          path.join(this.root_path, AGENT_WORKSPACE_PATHS.projectMeta),
-          project_meta,
-        ),
-        write_json_file(
-          this.native_fs,
-          path.join(this.root_path, AGENT_WORKSPACE_PATHS.contract),
+          path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.contract),
           AGENT_WORKSPACE_CONTRACT,
         ),
-        write_jsonl_file(
-          this.native_fs,
-          path.join(this.root_path, AGENT_WORKSPACE_PATHS.items),
-          map_iterable(current_items, project_agent_workspace_item),
-        ),
-        // 来源上下文可能较大，独立成文件避免增加主条目文件的读取成本。
-        write_jsonl_file(
-          this.native_fs,
-          path.join(this.root_path, AGENT_WORKSPACE_PATHS.itemExtra),
-          map_iterable(current_items, ({ item_id, extra_field }) => ({ item_id, extra_field })),
-        ),
         write_json_file(
           this.native_fs,
-          path.join(this.root_path, AGENT_WORKSPACE_PATHS.prompts),
+          path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.prompts),
           Object.fromEntries(
             Object.entries(prompts).map(([kind, text]) => [
               kind,
@@ -580,44 +571,179 @@ export class AgentWorkspaceService {
             ]),
           ),
         ),
-        write_jsonl_file(
-          this.native_fs,
-          path.join(this.root_path, AGENT_WORKSPACE_PATHS.warnings),
-          map_iterable(warning_result.data.items, project_agent_workspace_warning),
-        ),
         ...QUALITY_RULE_KINDS.map((kind) =>
           write_jsonl_file(
             this.native_fs,
-            path.join(this.root_path, AGENT_WORKSPACE_QUALITY_ENTRY_PATHS[kind]),
+            path.join(this.snapshot_staging_path, AGENT_WORKSPACE_QUALITY_ENTRY_PATHS[kind]),
             map_iterable(quality_entries[kind], (entry, index) =>
               project_agent_workspace_quality_entry(kind, entry, index),
             ),
           ),
         ),
         ...all_change_paths().map((relative_path) =>
-          this.native_fs.write_file(path.join(this.root_path, relative_path), ""),
+          this.native_fs.write_file(path.join(this.snapshot_staging_path, relative_path), ""),
         ),
-      ]);
+        item_write,
+      ] as const);
       const write_failure = write_results.find(
         (result): result is PromiseRejectedResult => result.status === "rejected",
       );
       if (write_failure !== undefined) throw write_failure.reason;
-      await this.native_fs.make_dir_async(this.work_path);
+      const project_meta: JsonRecord = {
+        ...language,
+        glossary_enabled: quality_block.glossary.enabled,
+        counts: {
+          files: snapshot_files.length,
+          items: item_count,
+          pages: pdf_documents.reduce((count, { document }) => count + document.pages.length, 0),
+          items_with_warnings: warning_result.data.total_item_count,
+          ...Object.fromEntries(
+            QUALITY_RULE_KINDS.map((kind) => [kind, quality_entries[kind].length]),
+          ),
+        },
+        files: snapshot_files,
+        additional_files,
+      };
+      await write_json_file(
+        this.native_fs,
+        path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.projectMeta),
+        project_meta,
+      );
+      assert_snapshot_dependencies_fresh({
+        projectPath: project_path,
+        snapshot: start_snapshot,
+        current: this.options.cache.snapshot(),
+        warnings: warning_result,
+        languageKey: language_key,
+        currentLanguageKey: JsonTool.stringifyStrict(this.options.cache.languages.readBlock()),
+      });
+      publishing = true;
+      await this.publish_snapshot();
+      this.link_versions.snapshot += 1;
+      this.active = {
+        projectPath: project_path,
+        projectEpoch: start_snapshot.epoch,
+        revisions,
+        languageKey: language_key,
+      };
     } catch (error) {
-      await this.clear_snapshot();
+      if (publishing) {
+        try {
+          await this.clear_snapshot();
+        } catch (cleanup) {
+          this.log_snapshot_cleanup_failure(cleanup);
+        }
+      } else {
+        await this.remove_snapshot_staging();
+      }
       throw error;
     }
 
-    this.active = {
-      projectPath: project_path,
-      projectEpoch: start_snapshot.epoch,
-      revisions,
-      languageKey: language_key,
-    };
-    if (!this.read_freshness(this.active).snapshotFresh) {
+    await this.remove_snapshot_staging();
+    const active = this.require_active();
+    if (!this.read_freshness(active).snapshotFresh) {
       await this.clear_snapshot();
       throw workspace_validation_error("agent_workspace_snapshot_project_changed");
     }
+  }
+
+  /** 暂存快照先完整落盘，再覆盖固定发布目标。 */
+  private async publish_snapshot(): Promise<void> {
+    for (const relative_path of AGENT_WORKSPACE_SNAPSHOT_PATHS) {
+      await this.native_fs.remove_async(path.join(this.root_path, relative_path), {
+        recursive: true,
+        force: true,
+      });
+    }
+    for (const relative_path of AGENT_WORKSPACE_SNAPSHOT_PATHS) {
+      this.native_fs.rename(
+        path.join(this.snapshot_staging_path, relative_path),
+        path.join(this.root_path, relative_path),
+      );
+    }
+  }
+
+  /** 分页读取 warning 并即时写入暂存文件，页面完成前不占用条目流连接。 */
+  private async write_warning_pages_to_staging(
+    project_path: string,
+    start_snapshot: CacheSnapshot,
+  ): Promise<WorkspaceWarningPage> {
+    const writer = create_jsonl_line_writer(
+      this.native_fs,
+      path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.warnings),
+    );
+    let total: number | null = null;
+    let offset = 0;
+    let last_result: WorkspaceWarningPage | undefined;
+    try {
+      for (;;) {
+        const result = await this.options.proofreading.query_warnings({
+          warning_types: [...PROOFREADING_WARNING_CODES],
+          keywords: [],
+          scope: "all",
+          offset,
+          limit: AGENT_WORKSPACE_WARNING_PAGE_SIZE,
+        });
+        assert_warning_dependencies_fresh(result, project_path, start_snapshot);
+        if (total === null) {
+          total = result.data.total_item_count;
+          if (!Number.isSafeInteger(total) || total < 0) {
+            throw workspace_validation_error("agent_workspace_snapshot_dependencies_changed");
+          }
+        } else if (total !== result.data.total_item_count) {
+          throw workspace_validation_error("agent_workspace_snapshot_dependencies_changed");
+        }
+        const rows = result.data.items;
+        if (rows.length > AGENT_WORKSPACE_WARNING_PAGE_SIZE || offset + rows.length > total) {
+          throw workspace_validation_error("agent_workspace_snapshot_dependencies_changed");
+        }
+        for (const item of rows) {
+          await writer.write(project_agent_workspace_warning(item));
+        }
+        offset += rows.length;
+        last_result = result;
+        if (offset >= total) break;
+        if (rows.length === 0) {
+          throw workspace_validation_error("agent_workspace_snapshot_dependencies_changed");
+        }
+      }
+      await writer.close();
+    } catch (error) {
+      await writer.destroy();
+      throw error;
+    }
+    if (last_result === undefined) {
+      throw workspace_validation_error("agent_workspace_snapshot_dependencies_changed");
+    }
+    return last_result;
+  }
+
+  /** 清理上次残留并重建空暂存目录。 */
+  private async reset_snapshot_staging(): Promise<void> {
+    await this.native_fs.remove_async(this.snapshot_staging_path, {
+      recursive: true,
+      force: true,
+    });
+    await this.native_fs.make_dir_async(this.snapshot_staging_path);
+  }
+
+  /** 暂存目录清理失败只告警；残留会在下一次快照创建时移除。 */
+  private async remove_snapshot_staging(): Promise<void> {
+    try {
+      await this.native_fs.remove_async(this.snapshot_staging_path, {
+        recursive: true,
+        force: true,
+      });
+    } catch (error) {
+      this.log_snapshot_cleanup_failure(error);
+    }
+  }
+
+  private log_snapshot_cleanup_failure(error: unknown): void {
+    this.options.logManager.warning("Agent 工作区快照清理失败。", {
+      source: "agent_workspace",
+      error,
+    });
   }
 
   /** 脚本已完成的写入跨失败和停止保留，阶段更新由本次执行借用会话写入口。 */
@@ -754,8 +880,16 @@ export class AgentWorkspaceService {
       let all_rejected: AgentWorkspaceRejectedChange[];
       try {
         const quality = this.options.cache.quality.readBlock(); // 读取边界已校验规则，预演只借用当前事实。
+        const item_target_ids = parsed.batch.items.map((intent) => intent.item_id);
         const current: AgentWorkspaceCurrentFacts = {
-          items: this.options.cache.items.readItems() as unknown as JsonRecord[],
+          // 与事务侧共用写入范围，显式目标之外的重复组由协调成员补齐。
+          items:
+            item_target_ids.length === 0
+              ? []
+              : await this.options.database.read_item_write_scope(
+                  active.projectPath,
+                  item_target_ids,
+                ),
           pdfDocuments: (
             await Promise.all(
               [...new Set(parsed.batch.pages.map((intent) => intent.file_path))].map(
@@ -947,22 +1081,12 @@ export class AgentWorkspaceService {
     );
   }
 
-  /** 清除数据快照与工作变更，保留独立生命周期的 sources 和 work。 */
+  /** 清除数据快照、暂存目录与工作变更，保留独立生命周期的 sources 和 work。 */
   private async clear_snapshot(): Promise<void> {
     this.link_versions.snapshot += 1;
     this.active = null;
-    const targets = [
-      AGENT_WORKSPACE_PATHS.projectMeta,
-      AGENT_WORKSPACE_PATHS.contract,
-      AGENT_WORKSPACE_PATHS.reference,
-      "items",
-      "pages",
-      AGENT_WORKSPACE_PATHS.prompts,
-      ...QUALITY_RULE_KINDS,
-      "changes",
-    ];
     await Promise.all(
-      targets.map((relative_path) =>
+      [...AGENT_WORKSPACE_SNAPSHOT_PATHS, AGENT_WORKSPACE_SNAPSHOT_STAGING].map((relative_path) =>
         this.native_fs.remove_async(path.join(this.root_path, relative_path), {
           recursive: true,
           force: true,
@@ -1247,6 +1371,35 @@ function assert_snapshot_project(
   }
 }
 
+/** warning 结果只依赖条目、质量与校对三个 section。 */
+const WARNING_DEPENDENCY_SECTIONS = ["items", "quality", "proofreading"] as const;
+
+/** 每页 warning 都必须与快照基线一致，避免分页期间读到混合时点。 */
+function assert_warning_dependencies_fresh(
+  warnings: { projectPath: string; sectionRevisions: ProjectDataSectionRevisions },
+  project_path: string,
+  snapshot: Pick<CacheSnapshot, "sectionRevisions">,
+): void {
+  if (!warning_dependencies_fresh(warnings, project_path, snapshot)) {
+    throw workspace_validation_error("agent_workspace_snapshot_dependencies_changed");
+  }
+}
+
+function warning_dependencies_fresh(
+  warnings: { projectPath: string; sectionRevisions: ProjectDataSectionRevisions },
+  project_path: string,
+  snapshot: Pick<CacheSnapshot, "sectionRevisions">,
+): boolean {
+  return (
+    warnings.projectPath === project_path &&
+    WARNING_DEPENDENCY_SECTIONS.every(
+      (section) =>
+        read_json_integer(warnings.sectionRevisions[section], 0) ===
+        read_json_integer(snapshot.sectionRevisions[section], 0),
+    )
+  );
+}
+
 /** 异步派生数据全部完成后复核依赖，禁止落盘混合时点快照。 */
 function assert_snapshot_dependencies_fresh(args: {
   projectPath: string;
@@ -1264,13 +1417,7 @@ function assert_snapshot_dependencies_fresh(args: {
         read_json_integer(args.current.sectionRevisions[section], 0) ===
         read_json_integer(args.snapshot.sectionRevisions[section], 0),
     );
-  const warnings_fresh =
-    args.warnings.projectPath === args.projectPath &&
-    (["items", "quality", "proofreading"] as const).every(
-      (section) =>
-        read_json_integer(args.warnings.sectionRevisions[section], 0) ===
-        read_json_integer(args.snapshot.sectionRevisions[section], 0),
-    );
+  const warnings_fresh = warning_dependencies_fresh(args.warnings, args.projectPath, args.snapshot);
   if (!same_snapshot || !warnings_fresh || args.languageKey !== args.currentLanguageKey) {
     throw workspace_validation_error("agent_workspace_snapshot_dependencies_changed");
   }
@@ -1294,20 +1441,78 @@ function* map_iterable<T>(
   for (const value of values) yield project(value, index++);
 }
 
+/** JSONL 逐行写入器；每行等待落盘回调以保持有界内存和背压。 */
+type JsonlLineWriter = Readonly<{
+  write(value: JsonRecord): Promise<void>;
+  close(): Promise<void>;
+  destroy(): Promise<void>;
+}>;
+
+function create_jsonl_line_writer(native_fs: NativeFs, file_path: string): JsonlLineWriter {
+  const stream = native_fs.create_write_stream(file_path);
+  return {
+    write: (value) =>
+      new Promise<void>((resolve, reject) => {
+        stream.write(`${JsonTool.stringifyStrict(value)}\n`, (error) => {
+          if (error === null || error === undefined) resolve();
+          else reject(error);
+        });
+      }),
+    close: async () => {
+      stream.end();
+      await finished(stream);
+    },
+    destroy: async () => {
+      stream.destroy();
+      // 失败路径也要等待文件句柄释放，Windows 上才能立即删除暂存目录。
+      await finished(stream).catch(() => undefined);
+    },
+  };
+}
+
 /** JSONL 逐条严格序列化到流，空集合仍会创建固定文件。 */
 async function write_jsonl_file(
   native_fs: NativeFs,
   file_path: string,
   values: Iterable<JsonRecord>,
 ): Promise<void> {
-  await pipeline(
-    Readable.from(
-      (function* () {
-        for (const value of values) yield `${JsonTool.stringifyStrict(value)}\n`;
-      })(),
-    ),
-    native_fs.create_write_stream(file_path),
-  );
+  const writer = create_jsonl_line_writer(native_fs, file_path);
+  try {
+    for (const value of values) await writer.write(value);
+    await writer.close();
+  } catch (error) {
+    await writer.destroy();
+    throw error;
+  }
+}
+
+/** 单次条目流同时写主条目与来源上下文，避免再次保存完整条目数组。 */
+async function write_item_jsonl_pair(
+  native_fs: NativeFs,
+  entries_path: string,
+  extra_path: string,
+  items: Iterable<JsonRecord>,
+): Promise<number> {
+  const entries = create_jsonl_line_writer(native_fs, entries_path);
+  const extra = create_jsonl_line_writer(native_fs, extra_path);
+  let count = 0;
+  try {
+    for (const item of items) {
+      await entries.write(project_agent_workspace_item(item));
+      // 来源上下文可能较大，独立成文件避免增加主条目文件的读取成本。
+      await extra.write({
+        item_id: read_json_integer(item["item_id"] ?? item["id"], 0),
+        extra_field: item["extra_field"] === undefined ? "" : item["extra_field"],
+      });
+      count += 1;
+    }
+    await entries.close();
+    await extra.close();
+    return count;
+  } catch (error) {
+    await Promise.all([entries.destroy(), extra.destroy()]);
+    throw error;
+  }
 }
 
 /** 工作区业务校验统一返回下一步恢复动作。 */

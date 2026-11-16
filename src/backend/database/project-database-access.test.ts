@@ -132,6 +132,31 @@ it("批量替换 item 后保持回查顺序并支持字段补丁", async () => {
   ]);
 });
 
+it("按资产顺序流式读取条目，同级资产按 id 排序并保留未知路径首组", async () => {
+  const { database, lg_path } = await create_database_project("asset-ordered-items");
+  await database.transaction(lg_path, (writer) => {
+    // 同级资产按资产 id 决定文件序，未知路径沿用首组而不丢条目。
+    writer.add_asset(lg_path, "b.txt", Buffer.from("b"), "TXT", null, 5);
+    writer.add_asset(lg_path, "a.txt", Buffer.from("a"), "TXT", null, 5);
+    writer.add_asset(lg_path, "c.txt", Buffer.from("c"), "TXT", null, 9);
+    writer.set_items(lg_path, [
+      { id: 10, file_path: "c.txt", row: 0, src: "三" },
+      { id: 11, file_path: "a.txt", row: 1, src: "甲" },
+      { id: 12, file_path: "b.txt", row: 2, src: "乙二" },
+      { id: 13, file_path: "missing.txt", row: 0, src: "未知零" },
+      { id: 14, file_path: "b.txt", row: 1, src: "乙一" },
+      { id: 15, file_path: "b.txt", row: 1, src: "乙一后" },
+      { id: 16, file_path: "b.txt", row_number: 0, src: "乙零" },
+      { id: 17, file_path: "b.txt", src: "乙缺省" },
+      { id: 18, file_path: "unknown.txt", row: 1, src: "未知一" },
+    ]);
+  });
+
+  const items = await database.read_items_in_asset_order(lg_path, (rows) => [...rows]);
+  expect(items.map((item) => item["id"])).toEqual([13, 16, 17, 14, 15, 18, 12, 11, 10]);
+  expect(items.find((item) => item["id"] === 12)).toMatchObject({ file_type: "TXT" });
+});
+
 it("写入范围保留显式目标并补入同文协调成员", async () => {
   const { database, lg_path } = await create_database_project("write-scope");
   await database.transaction(lg_path, (writer) => {

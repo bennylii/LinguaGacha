@@ -948,6 +948,28 @@ WAL 在批次写入、发布、单条增量、候选丢弃和旧代回收后观�
 - 范围表是数据库派生事实，依赖应用内所有身份/状态写入口维护；直接执行 SQL 改写 items 的测试或外部工具不会自动同步。
 - 不撤 `ItemCache`，不迁移工作区、质量统计、批量规划或加载提交路径；`Q3` v1 `448 MiB` 与 schema v2 上限均未改写。
 
+#### Q5c 工作区快照实现（2026-11-16）
+
+**范围与落点：**
+
+- `ProjectDatabaseAccess.iterate_items_in_asset_order()` 按 `assets.sort_order, assets.id` 生成文件序，未知 `file_path` 归入文件序 `0`；同文件按 `row`（兼容 `row_number`）与持久 `id` 升序流式返回。`ProjectDatabase.read_items_in_asset_order()` 在连接作用域内消费，回调结束才关闭连接。
+- `AgentWorkspaceService.create_snapshot_locked()` 不再读取完整 `ItemCache`。warning 以 `1000` 条为页写入暂存文件，先于条目流完成，避免 warning 补读 PDF 页面与条目连接互等；条目与 `extra_field` 由同一次数据库流同时写入 `items/entries.jsonl` 和 `items/extra.jsonl`，计数取自实际流出行数。
+- 快照先写入 `.snapshot-staging`，全部写入和最终 freshness 复核通过后才替换固定发布目标。条目顺序、指纹、`project_meta` 计数、quality/prompt/pages/warnings 投影和空 change 文件保持不变；`sources`、`work`、`source_issues` 不参与替换。
+- 替换开始前的失败保留旧快照并清理暂存目录；替换中途失败清空快照，避免发布新旧混合结果。`normalize_workspace_rejections()` 在漂移时仍按原逻辑瞬态读取 `items/entries.jsonl`。
+- 预演条目事实改用 `ProjectDatabase.read_item_write_scope()`，只读取显式目标及同组协调成员；没有条目意图时跳过数据库读取。工作区缓存依赖收窄为 files/quality/prompts/languages/snapshot，`ItemCache`、构造参数与公开写入口保留到 `Q5f`。
+
+**验证：**
+
+- `npm run typecheck`、`npm run lint`、`npm run check`、本任务文件格式化检查通过。
+- `2` 文件 `89` 项定向测试通过：Agent workspace service 与 `project-database-access`。
+- 覆盖 warning 分页顺序与总计数、分页总数漂移、warning 分页先于条目流、预演重复组范围、写盘失败保留旧快照、替换中途失败清空、资产同级与未知路径排序、行号兼容和 id 稳定次序。
+
+**边界：**
+
+- 未构建或启动应用，未跑性能、真实模型或远端；未暂存、提交或推送。
+- 完整快照导出仍会扫描一次 `items.data`，warning 每页查询会重新统计总数；大样本延迟、暂存目录额外磁盘占用与并发会话影响未实测。
+- 不撤 `ItemCache`、`CacheManager.readItemWriteScope`、`ItemCache.readWriteScope` 或 `ProjectWriteStore` 缓存构造参数；`Q3` v1 `448 MiB` 与 schema v2 上限均未改写。
+
 ### Q6 — 真实产品集成、正式 A/B 与交付决定
 
 - 每个保留候选既对比上一通过阶段，也最终对比固定 `U0`。禁止逐步移动基线来掩盖累积回退。

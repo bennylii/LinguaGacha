@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { compare_app_version, parse_app_version } from "../../shared/app-version";
 import type { ProjectPreview } from "../../shared/project-preview";
+import type { JsonRecord } from "../../domain/json";
 import { read_project_file_version } from "./project-file-version";
 import { read_project_preview } from "./project-preview";
 import { DatabaseSync } from "node:sqlite";
@@ -335,6 +336,21 @@ export class ProjectDatabase {
     ...args: Parameters<ProjectDatabaseAccess["get_items_by_ids"]>
   ): Promise<ReturnType<ProjectDatabaseAccess["get_items_by_ids"]>> {
     return this.read(args[0], (reader) => reader.get_items_by_ids(...args));
+  }
+  public read_item_write_scope(
+    ...args: Parameters<ProjectDatabaseAccess["read_item_write_scope"]>
+  ): Promise<ReturnType<ProjectDatabaseAccess["read_item_write_scope"]>> {
+    return this.read(args[0], (reader) => reader.read_item_write_scope(...args));
+  }
+  /** 连接作用域内按资产顺序流式消费条目，回调结束后连接关闭。 */
+  public async read_items_in_asset_order<T>(
+    project_path: string,
+    consume: (items: IterableIterator<JsonRecord>) => T | Promise<T>,
+  ): Promise<T> {
+    return await this.read(
+      project_path,
+      async (reader) => await consume(reader.iterate_items_in_asset_order()),
+    );
   }
   public get_rules(
     ...args: Parameters<ProjectDatabaseAccess["get_rules"]>

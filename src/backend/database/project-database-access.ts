@@ -43,6 +43,28 @@ type DatabaseRow = Record<string, unknown>;
 // SQLite 的 IN 参数统一在数据库边界分块。业务批量大小不应复用这个存储安全值。
 const SQLITE_IN_CLAUSE_CHUNK_SIZE = 500;
 
+// 工作区快照按资产顺序流式读取，排序口径必须与缓存快照保持一致。
+const READ_ITEMS_IN_ASSET_ORDER_SQL = `
+  WITH ordered_items AS (
+    SELECT i.id,
+           i.data,
+           COALESCE(CAST(json_extract(i.data, '$.file_path') AS TEXT), '') AS file_path,
+           COALESCE(CAST(json_extract(i.data, '$.row') AS INTEGER),
+                    CAST(json_extract(i.data, '$.row_number') AS INTEGER),
+                    0) AS row_number
+    FROM items AS i
+  ),
+  asset_order AS (
+    SELECT path,
+           ROW_NUMBER() OVER (ORDER BY sort_order ASC, id ASC) - 1 AS file_rank
+    FROM assets
+  )
+  SELECT o.id, o.data
+  FROM ordered_items AS o
+  LEFT JOIN asset_order AS a ON a.path = o.file_path
+  ORDER BY COALESCE(a.file_rank, 0) ASC, o.row_number ASC, o.id ASC
+`;
+
 /** 让所有 IN 查询共享同一存储分块边界，避免调用方各自猜测 SQLite 参数容量。 */
 function for_each_sqlite_in_clause_chunk<T>(
   values: readonly T[],
@@ -363,6 +385,23 @@ export class ProjectDatabaseAccess {
     return this.with_project_connection(project_path, (db) =>
       this.read_item_write_scope_records(db, item_ids),
     );
+  }
+
+  /**
+   * 按资产顺序流式读取条目，必须在 `ProjectDatabase.read()` 回调内消费。
+   * 未知 `file_path` 沿用文件序 0，同行按持久 id 稳定排序。
+   */
+  public *iterate_items_in_asset_order(): IterableIterator<JsonRecord> {
+    if (!this.active) throw new AppErrors.AppError("runtime.cancelled");
+    const file_types = this.read_asset_file_types(this.db);
+    const rows = this.db.prepare(READ_ITEMS_IN_ASSET_ORDER_SQL).iterate();
+    try {
+      for (const row of rows) {
+        yield this.read_item_record(row, file_types);
+      }
+    } finally {
+      rows.return?.();
+    }
   }
 
   /** 替换整个条目集合，调用方事务负责与相关工程事实一起提交。 */

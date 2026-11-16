@@ -1,7 +1,13 @@
 import { project_agent_workspace_warning } from "./service";
 import { Check } from "typebox/value";
 import { AGENT_WORKSPACE_PROJECT_META_SCHEMA, AGENT_WORKSPACE_WARNING_SCHEMA } from "./schema";
-import type { ProofreadingWarning } from "../../../shared/proofreading/proofreading-types";
+import type {
+  ProofreadingClientItem,
+  ProofreadingWarning,
+} from "../../../shared/proofreading/proofreading-types";
+import type { ProofreadingWarningPage } from "../../../shared/proofreading/proofreading-reader";
+import type { ProofreadingCacheResult } from "../../cache/proofreading-cache";
+import type { ProofreadingQueryService } from "../../proofreading/proofreading-query-service";
 import { read_pdf_document } from "../../file/pdf/pdf-document";
 import { BackendResources } from "../../bootstrap/backend-resources";
 import JSZip from "jszip";
@@ -51,6 +57,7 @@ import {
   AGENT_WORKSPACE_QUALITY_CHANGE_OPERATIONS,
   AGENT_WORKSPACE_QUALITY_CHANGE_PATHS,
   AGENT_WORKSPACE_QUALITY_ENTRY_PATHS,
+  AGENT_WORKSPACE_SNAPSHOT_STAGING,
 } from "./paths";
 import { AGENT_WORKSPACE_CONTRACT, AGENT_WORKSPACE_REFERENCES } from "../tools/contract";
 import { AgentWorkspaceRunError } from "./runtime/runner";
@@ -555,6 +562,80 @@ describe("AgentWorkspaceService", () => {
     expect(fs.readFileSync(extra_path, "utf-8")).toBe("");
   });
 
+  it("warning 分页导出保持页序与总计数", async () => {
+    const fixture = await create_fixture(temp_dir);
+    fixture.query_warnings.mockImplementation(async (query) => ({
+      projectPath: fixture.snapshot.projectPath,
+      sectionRevisions: { ...fixture.snapshot.sectionRevisions },
+      data: {
+        total_item_count: 2,
+        items: [create_warning_item(fixture.items[query.offset]!)],
+      },
+    }));
+
+    await run_workspace(fixture);
+
+    expect(fixture.query_warnings).toHaveBeenCalledTimes(2);
+    expect(fixture.query_warnings.mock.calls.map(([query]) => query.offset)).toEqual([0, 1]);
+    expect(fixture.query_warnings.mock.calls[0]![0].limit).toBe(1000);
+    expect(read_jsonl(path.join(fixture.active_path(), AGENT_WORKSPACE_PATHS.warnings))).toEqual([
+      expect.objectContaining({ item_id: 1 }),
+      expect.objectContaining({ item_id: 2 }),
+    ]);
+    expect(
+      read_json(path.join(fixture.active_path(), AGENT_WORKSPACE_PATHS.projectMeta)),
+    ).toMatchObject({ counts: { items: 2, items_with_warnings: 2 } });
+  });
+
+  it("warning 分页总数变化时拒绝混合快照并保留旧快照", async () => {
+    const fixture = await create_fixture(temp_dir);
+    await run_workspace(fixture);
+    const previous_path = fixture.active_path();
+    fixture.snapshot.sectionRevisions.items = 2;
+    let page = 0;
+    fixture.query_warnings.mockImplementation(async () => {
+      page += 1;
+      return {
+        projectPath: fixture.snapshot.projectPath,
+        sectionRevisions: { ...fixture.snapshot.sectionRevisions },
+        data: {
+          total_item_count: page === 1 ? 2 : 3,
+          items: [create_warning_item(fixture.items[0]!)],
+        },
+      };
+    });
+
+    await expect(run_workspace(fixture)).rejects.toMatchObject({
+      public_details: { action: "workspace_run" },
+      cause: expect.objectContaining({
+        diagnostic_context: { reason: "agent_workspace_snapshot_dependencies_changed" },
+      }),
+    });
+    expect(fixture.active_path()).toBe(previous_path);
+    expect(fs.existsSync(path.join(fixture.workspace_root, AGENT_WORKSPACE_SNAPSHOT_STAGING))).toBe(
+      false,
+    );
+  });
+
+  it("warning 分页全部完成后再开始条目流", async () => {
+    const fixture = await create_fixture(temp_dir);
+    fixture.query_warnings.mockImplementation(async (query) => ({
+      projectPath: fixture.snapshot.projectPath,
+      sectionRevisions: { ...fixture.snapshot.sectionRevisions },
+      data: {
+        total_item_count: 2,
+        items: [create_warning_item(fixture.items[query.offset]!)],
+      },
+    }));
+
+    await run_workspace(fixture);
+
+    const last_warning_call = Math.max(...fixture.query_warnings.mock.invocationCallOrder);
+    expect(last_warning_call).toBeLessThan(
+      fixture.read_items_in_asset_order.mock.invocationCallOrder[0]!,
+    );
+  });
+
   it("补齐缺失变更子目录时保留提交意图、工作材料和快照", async () => {
     const fixture = await create_fixture(temp_dir);
     await run_workspace(fixture);
@@ -803,6 +884,67 @@ describe("AgentWorkspaceService", () => {
     expect(fs.readdirSync(fixture.workspace_root).sort()).toEqual([...environment_files].sort());
   });
 
+  it("已有快照时落盘失败保留旧快照并清理暂存目录", async () => {
+    const native_fs = new NativeFs();
+    const fixture = await create_fixture(temp_dir, native_fs);
+    await run_workspace(fixture);
+    const previous_path = fixture.active_path();
+    fixture.items.splice(1); // 下一次快照只有一条，便于区分旧快照是否仍在。
+    fixture.snapshot.sectionRevisions.items = 2;
+    const original_write_file = native_fs.write_file.bind(native_fs);
+    const fail = vi
+      .spyOn(native_fs, "write_file")
+      .mockImplementation(async (file_path, content) => {
+        if (file_path.endsWith(AGENT_WORKSPACE_PATHS.contract)) {
+          throw new Error("snapshot write failed");
+        }
+        await original_write_file(file_path, content);
+      });
+
+    await expect(run_workspace(fixture)).rejects.toMatchObject({
+      cause: expect.objectContaining({ message: "snapshot write failed" }),
+    });
+    expect(fixture.active_path()).toBe(previous_path);
+    expect(read_jsonl(path.join(previous_path, AGENT_WORKSPACE_PATHS.items))).toHaveLength(2);
+    expect(fs.existsSync(path.join(fixture.workspace_root, AGENT_WORKSPACE_SNAPSHOT_STAGING))).toBe(
+      false,
+    );
+
+    fail.mockRestore();
+    await run_workspace(fixture);
+    expect(
+      read_json(path.join(fixture.active_path(), AGENT_WORKSPACE_PATHS.projectMeta)),
+    ).toMatchObject({ counts: { items: 1 } });
+  });
+
+  it("替换快照中途失败会清空混合结果并允许重建", async () => {
+    const native_fs = new NativeFs();
+    const fixture = await create_fixture(temp_dir, native_fs);
+    await run_workspace(fixture);
+    fixture.snapshot.sectionRevisions.items = 2;
+    const original_rename = native_fs.rename.bind(native_fs);
+    let rename_count = 0;
+    const fail = vi
+      .spyOn(native_fs, "rename")
+      .mockImplementation((source_path, destination_path) => {
+        rename_count += 1;
+        if (rename_count === 2) throw new Error("snapshot swap failed");
+        original_rename(source_path, destination_path);
+      });
+
+    await expect(run_workspace(fixture)).rejects.toMatchObject({
+      cause: expect.objectContaining({ message: "snapshot swap failed" }),
+    });
+    expect(fixture.active_path()).toBe("");
+    expect(fs.existsSync(path.join(fixture.workspace_root, AGENT_WORKSPACE_SNAPSHOT_STAGING))).toBe(
+      false,
+    );
+
+    fail.mockRestore();
+    await run_workspace(fixture);
+    expect(fixture.active_path()).not.toBe("");
+  });
+
   it("脚本错误和 runtime 故障保留已经写入的工作文件与阶段", async () => {
     const fixture = await create_fixture(temp_dir);
     let doing: string | null = null;
@@ -1016,6 +1158,28 @@ describe("AgentWorkspaceService", () => {
     expect(fixture.active_path()).not.toBe("");
   });
 
+  it("预演按写入范围补齐重复组并保持事务提交口径", async () => {
+    const fixture = await create_fixture(temp_dir);
+    await run_workspace(fixture);
+    fixture.items[1]!.src = fixture.items[0]!.src; // 同文件同文同姓名，构成一个重复组。
+    fixture.read_meta.mockResolvedValue({
+      skip_duplicate_source_text_enable: true,
+    } as JsonRecord);
+    write_rows(fixture.active_path(), AGENT_WORKSPACE_CHANGE_PATHS.items.updates, [
+      { item_id: 1, fp: item_fp(fixture.active_path(), 1), dst: "译文" },
+    ]);
+    fixture.read_item_write_scope.mockResolvedValueOnce([
+      fixture.items[0]!,
+      fixture.items[1]!,
+    ] as unknown as JsonRecord[]);
+    const request_approval = vi.fn(async () => undefined);
+
+    await fixture.service.apply_workspace(request_approval);
+
+    expect(fixture.read_item_write_scope).toHaveBeenCalledWith(fixture.snapshot.projectPath, [1]);
+    expect(request_approval).toHaveBeenCalledWith(expect.objectContaining({ items: 2 }));
+  });
+
   it("对象内冲突返回 rejected 并保留工作区供脚本修复", async () => {
     const fixture = await create_fixture(temp_dir);
     await run_workspace(fixture);
@@ -1150,8 +1314,8 @@ describe("AgentWorkspaceService", () => {
     const fixture = await create_fixture(temp_dir);
     const query_warnings = fixture.query_warnings.getMockImplementation();
     if (query_warnings === undefined) throw new Error("缺少校对查询 fixture");
-    fixture.query_warnings.mockImplementationOnce(async () => {
-      const result = await query_warnings();
+    fixture.query_warnings.mockImplementationOnce(async (query) => {
+      const result = await query_warnings(query);
       fixture.snapshot.sectionRevisions.items = 2;
       return result;
     });
@@ -1241,7 +1405,9 @@ async function create_fixture(temp_dir: string, native_fs?: NativeFs) {
   );
   const cache: CacheReadPort = {
     items: {
-      readItems: () => items,
+      readItems: () => {
+        throw new Error("Unexpected full item read in workspace fixture.");
+      },
       readBatches: (_budget, _project) => {
         throw new Error("Unexpected batch read in workspace fixture.");
       },
@@ -1305,31 +1471,33 @@ async function create_fixture(temp_dir: string, native_fs?: NativeFs) {
     target_language: "ZH",
   };
   const read_asset_content = vi.fn(async (): Promise<Buffer> => Buffer.from("源文件正文", "utf-8"));
-  const query_warnings = vi.fn(async () => ({
-    projectPath: snapshot.projectPath,
-    sectionRevisions: { ...snapshot.sectionRevisions },
-    data: {
-      total_item_count: 1,
-      items: [
-        {
-          item_id: 1,
-          file_path: "script.txt",
-          internal_file_path: null,
-          row_number: 0,
-          src: String(warning_item["src"]),
-          dst: "",
-          name_src: null,
-          name_dst: null,
-          status: "NONE" as const,
-          row_id: "item:1",
-          compressed_src: String(warning_item["src"]),
-          compressed_dst: "",
-          warnings: [{ code: "GLOSSARY" as const, target_field: "dst" as const }],
-          glossary_applications: [],
-        },
-      ],
-    },
-  }));
+  const query_warnings = vi.fn<ProofreadingQueryService["query_warnings"]>(
+    async (): Promise<ProofreadingCacheResult<ProofreadingWarningPage>> => ({
+      projectPath: snapshot.projectPath,
+      sectionRevisions: { ...snapshot.sectionRevisions },
+      data: {
+        total_item_count: 1,
+        items: [
+          {
+            item_id: 1,
+            file_path: "script.txt",
+            internal_file_path: null,
+            row_number: 0,
+            src: String(warning_item["src"]),
+            dst: "",
+            name_src: null,
+            name_dst: null,
+            status: "NONE" as const,
+            row_id: "item:1",
+            compressed_src: String(warning_item["src"]),
+            compressed_dst: "",
+            warnings: [{ code: "GLOSSARY" as const, target_field: "dst" as const }],
+            glossary_applications: [],
+          },
+        ],
+      },
+    }),
+  );
   const open_directory = vi.fn(async (_path: string) => undefined);
   const pick_save_path = vi.fn(async (_default_name: string): Promise<string | null> => null);
   const prepare_image = vi.fn<AgentImageService["prepare"]>(async (bytes, _signal, options) => ({
@@ -1341,6 +1509,18 @@ async function create_fixture(temp_dir: string, native_fs?: NativeFs) {
     originalHeight: 1,
   }));
   const read_meta = vi.fn(async () => ({}) as JsonRecord);
+  const read_item_write_scope = vi.fn(
+    async (_project_path: string, item_ids: readonly number[]) => {
+      const wanted = new Set(item_ids);
+      return items.filter((item) => wanted.has(item.item_id)) as unknown as JsonRecord[];
+    },
+  );
+  const read_items_in_asset_order = vi.fn(
+    async <T>(
+      _project_path: string,
+      consume: (items: IterableIterator<JsonRecord>) => T | Promise<T>,
+    ): Promise<T> => await consume(items.values() as unknown as IterableIterator<JsonRecord>),
+  );
   const service = new AgentWorkspaceService({
     images: { prepare: prepare_image },
     runtimeDirectory: create_workspace_runtime_fixture(temp_dir),
@@ -1356,6 +1536,11 @@ async function create_fixture(temp_dir: string, native_fs?: NativeFs) {
       read_pdf_document: async () => null,
       read_pdf_documents: async () => [],
       read_file_counts: async () => new Map(),
+      read_item_write_scope,
+      read_items_in_asset_order: read_items_in_asset_order as unknown as <T>(
+        project_path: string,
+        consume: (items: IterableIterator<JsonRecord>) => T | Promise<T>,
+      ) => Promise<T>,
     },
     runtimeGate: { run_agent_project_write: runtime_gate },
     writeStore: { apply_agent_workspace_changes: write_store },
@@ -1381,6 +1566,8 @@ async function create_fixture(temp_dir: string, native_fs?: NativeFs) {
     items,
     read_asset_content,
     read_meta,
+    read_item_write_scope,
+    read_items_in_asset_order,
     active_path: () =>
       fs.existsSync(path.join(workspace_root, AGENT_WORKSPACE_PATHS.contract))
         ? workspace_root
@@ -1403,6 +1590,26 @@ function create_item(item_id: number): ProjectItemPublicRecord {
     file_path: "script.txt",
     status: "NONE",
     skip_internal_filter: false,
+  };
+}
+
+/** 构造 warning 分页测试使用的校对条目；正文取自公开 item。 */
+function create_warning_item(item: ProjectItemPublicRecord): ProofreadingClientItem {
+  return {
+    item_id: item.item_id,
+    file_path: item.file_path,
+    internal_file_path: null,
+    row_number: item.row_number,
+    src: item.src,
+    dst: item.dst,
+    name_src: item.name_src,
+    name_dst: item.name_dst,
+    status: item.status,
+    row_id: `item:${item.item_id}`,
+    compressed_src: item.src,
+    compressed_dst: item.dst,
+    warnings: [{ code: "GLOSSARY", target_field: "dst" }],
+    glossary_applications: [],
   };
 }
 

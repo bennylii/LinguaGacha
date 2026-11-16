@@ -99,7 +99,7 @@ export type AgentWorkspaceIntentBatch = Readonly<{
 
 export type AgentWorkspaceCurrentFacts = Readonly<{
   pdfDocuments: readonly PDFDocumentRecord[];
-  items: readonly JsonRecord[]; // 当前完整 Item 集合，供指纹校验与重复组协调
+  items: readonly JsonRecord[]; // 本批目标及同组协调成员，供指纹校验与重复组协调
   quality: Partial<Record<QualityRuleKind, readonly JsonRecord[]>>; // 本批涉及的质量规则
   prompts: Partial<Record<PromptKind, string | null>>; // 本批涉及的提示词覆盖
   duplicateFilterEnabled: boolean; // 项目持久设置中的重复过滤口径
