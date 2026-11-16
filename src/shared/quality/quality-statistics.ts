@@ -27,11 +27,18 @@ export type QualityStatisticsRuleInput = {
 export type QualityStatisticsTaskInput = {
   rules: QualityStatisticsRuleInput[]; // 主线程完成归一后交给 worker 的规则
   text_groups: QualityStatisticsTextGroup[]; // 每个条目在当前规则适用范围内的匹配单元
+  item_index_offset?: number; // 本批首条在完整 item 顺序中的位置，缺省为 0
 };
 
 export type QualityStatisticsTaskResult = {
   hits_by_entry_id: Record<string, number>; // 每条规则命中的不同 item 数
-  example_item_indexes_by_entry_id: Record<string, number[]>; // 每条规则最多两个稳定候选 item 索引
+  example_item_indexes_by_entry_id: Record<string, number[]>; // 每条规则最多两个稳定候选的全局 item 索引
+};
+
+/** 跨批合并时携带已投影例句，评分仍按完整 item 顺序计算。 */
+export type QualityStatisticsExampleCandidate = {
+  item_index: number; // 完整 item 顺序中的稳定位置
+  text: string; // worker 已投影的纯文本例句
 };
 
 type ExampleCandidate = {
@@ -43,6 +50,7 @@ type ExampleCandidate = {
 export function run_quality_statistics_task_sync(
   input: QualityStatisticsTaskInput,
 ): QualityStatisticsTaskResult {
+  const item_index_offset = input.item_index_offset ?? 0;
   const hits_by_entry_id = Object.fromEntries(input.rules.map((rule) => [rule.entry_id, 0]));
   const candidates_by_entry_id = Object.fromEntries(
     input.rules.map((rule) => [rule.entry_id, [] as ExampleCandidate[]]),
@@ -54,6 +62,7 @@ export function run_quality_statistics_task_sync(
   assign_literal_hits(
     input.rules,
     input.text_groups,
+    item_index_offset,
     hits_by_entry_id,
     candidates_by_entry_id,
     seed_by_entry_id,
@@ -61,6 +70,7 @@ export function run_quality_statistics_task_sync(
   assign_regex_hits(
     input.rules,
     input.text_groups,
+    item_index_offset,
     hits_by_entry_id,
     candidates_by_entry_id,
     seed_by_entry_id,
@@ -79,10 +89,30 @@ export function run_quality_statistics_task_sync(
   };
 }
 
+/** 合并一批已按全局序号评分的候选，固定二槽选择与完整单批扫描一致。 */
+export function merge_quality_statistics_example_candidates(
+  candidates: QualityStatisticsExampleCandidate[],
+  entry_id: string,
+  incoming: readonly QualityStatisticsExampleCandidate[],
+): void {
+  const seed = hash_example_key(entry_id);
+  for (const candidate of incoming) {
+    offer_example_slot(candidates, candidate, (value) => score_example(seed, value.item_index));
+  }
+}
+
+/** 最终例句按完整 item 顺序输出，保证跨批结果与单批一致。 */
+export function order_quality_statistics_example_candidates(
+  candidates: readonly QualityStatisticsExampleCandidate[],
+): QualityStatisticsExampleCandidate[] {
+  return candidates.toSorted((left, right) => left.item_index - right.item_index);
+}
+
 /** 字面量规则共用一次 matcher 扫描；同一 item 内多字段、多次命中只计一个 hit。 */
 function assign_literal_hits(
   rules: QualityStatisticsRuleInput[],
   text_groups: QualityStatisticsTextGroup[],
+  item_index_offset: number,
   hits_by_entry_id: Record<string, number>,
   candidates_by_entry_id: Record<string, ExampleCandidate[]>,
   seed_by_entry_id: ReadonlyMap<string, number>,
@@ -95,7 +125,8 @@ function assign_literal_hits(
       case_sensitive: rule.case_sensitive,
     })),
   );
-  for (const [item_index, text_group] of text_groups.entries()) {
+  for (const [local_index, text_group] of text_groups.entries()) {
+    const item_index = item_index_offset + local_index;
     const matched_entry_ids = new Set<string>();
     for (const part of text_group) {
       for (const text of part.matching_texts ?? [part.text]) {
@@ -117,6 +148,7 @@ function assign_literal_hits(
 function assign_regex_hits(
   rules: QualityStatisticsRuleInput[],
   text_groups: QualityStatisticsTextGroup[],
+  item_index_offset: number,
   hits_by_entry_id: Record<string, number>,
   candidates_by_entry_id: Record<string, ExampleCandidate[]>,
   seed_by_entry_id: ReadonlyMap<string, number>,
@@ -135,8 +167,9 @@ function assign_regex_hits(
       return { rule, pattern };
     });
   for (const { rule, pattern } of compiled) {
-    for (const [item_index, text_group] of text_groups.entries()) {
+    for (const [local_index, text_group] of text_groups.entries()) {
       if (!text_group.some((part) => matches_statistics_pattern(part, pattern))) continue;
+      const item_index = item_index_offset + local_index;
       hits_by_entry_id[rule.entry_id] = (hits_by_entry_id[rule.entry_id] ?? 0) + 1;
       offer_example_candidate(
         candidates_by_entry_id[rule.entry_id],
@@ -172,18 +205,31 @@ function offer_example_candidate(
   item_index: number,
 ): void {
   if (candidates === undefined) return;
-  const score = score_example(seed, item_index);
+  offer_example_slot(
+    candidates,
+    { item_index, score: score_example(seed, item_index) },
+    (candidate) => candidate.score,
+  );
+}
+
+/** 扫描候选与跨批文本候选共用同一槽位比较，避免两套选择规则漂移。 */
+function offer_example_slot<T extends { item_index: number }>(
+  candidates: T[],
+  candidate: T,
+  score_of: (candidate: T) => number,
+): void {
   if (candidates.length < 2) {
-    candidates.push({ item_index, score });
+    candidates.push(candidate);
     return;
   }
-  const worst_index = (candidates[0]?.score ?? 0) >= (candidates[1]?.score ?? 0) ? 0 : 1;
-  const worst = candidates[worst_index];
-  if (
-    worst !== undefined &&
-    (score < worst.score || (score === worst.score && item_index < worst.item_index))
-  ) {
-    candidates[worst_index] = { item_index, score };
+  const first_score = score_of(candidates[0]!);
+  const second_score = score_of(candidates[1]!);
+  const worst_index = first_score >= second_score ? 0 : 1;
+  const worst = candidates[worst_index]!;
+  const worst_score = Math.max(first_score, second_score);
+  const score = score_of(candidate);
+  if (score < worst_score || (score === worst_score && candidate.item_index < worst.item_index)) {
+    candidates[worst_index] = candidate;
   }
 }
 

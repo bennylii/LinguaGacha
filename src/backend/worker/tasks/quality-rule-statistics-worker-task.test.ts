@@ -28,8 +28,28 @@ describe("run_quality_rule_statistics_worker_task", () => {
         hp: ["【Alice】HP +10", "【Bob】Max HP"],
         "max-hp": ["【Bob】Max HP"],
       },
+      example_item_indexes_by_entry_id: {
+        hp: [0, 1],
+        "max-hp": [1],
+      },
       subset_parents_by_entry_id: { hp: ["Max HP"] },
     });
+  });
+
+  it("按批次 item 偏移输出全局 example 索引", () => {
+    const input = prepare_quality_statistics_task_input({
+      rule_key: "glossary",
+      entries: [{ entry_id: "hp", src: "HP" }],
+      items: [{ src: "HP" }, { src: "none" }],
+    });
+    const result = run_quality_rule_statistics_worker_task({
+      ...input,
+      item_index_offset: 5,
+      include_subset_parents: false,
+    });
+
+    expect(result.example_item_indexes_by_entry_id).toEqual({ hp: [5] });
+    expect(result.examples_by_entry_id).toEqual({ hp: ["HP"] });
   });
 
   it("缓存已有父项时可跳过父项计算", () => {

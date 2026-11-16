@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import { prepare_quality_statistics_task_input } from "./quality-statistics-input";
+import {
+  prepare_quality_statistics_rules,
+  prepare_quality_statistics_task_input,
+  prepare_quality_statistics_text_groups,
+} from "./quality-statistics-input";
 import { run_quality_statistics_task_sync } from "./quality-statistics";
 
-describe("prepare_quality_statistics_task_input", () => {
+describe("quality-statistics-input", () => {
   it("术语读取正文与姓名，后置替换只读取译文正文", () => {
     const item = { src: "HP +10", dst: "生命值 +10", name_src: "Alice", name_dst: "艾丽丝" };
     const source = prepare_quality_statistics_task_input({
@@ -34,6 +38,35 @@ describe("prepare_quality_statistics_task_input", () => {
     expect(result.rules).toEqual([
       { entry_id: "alice", pattern: "Alice", pattern_kind: "regex", case_sensitive: false },
     ]);
+  });
+
+  it("规则准备一次后按窗口复用，文本组与单批准备逐项一致", () => {
+    const entries = [{ entry_id: "link", src: "\\[[^\\]]+\\]" }];
+    const items = [
+      { src: "正文 [https://example.com/a]" },
+      { src: "第二段 [https://example.com/b]" },
+    ];
+    const prepared = prepare_quality_statistics_rules({
+      rule_key: "text_preserve",
+      entries,
+    });
+    const first = prepare_quality_statistics_text_groups({
+      rule_key: "text_preserve",
+      items: items.slice(0, 1),
+    });
+    const second = prepare_quality_statistics_text_groups({
+      rule_key: "text_preserve",
+      items: items.slice(1),
+    });
+    const one_shot = prepare_quality_statistics_task_input({
+      rule_key: "text_preserve",
+      entries,
+      items,
+    });
+
+    expect(one_shot).toMatchObject(prepared);
+    expect([...first, ...second]).toEqual(one_shot.text_groups);
+    expect(first[0]?.some((part) => (part.reference_mappings?.length ?? 0) > 0)).toBe(true);
   });
 
   it("worker 入参准备前执行真实正则编译校验", () => {

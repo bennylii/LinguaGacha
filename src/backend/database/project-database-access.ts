@@ -38,10 +38,19 @@ export type ProjectItemTranslationWrite = Readonly<{
   item_id: number;
   next: Readonly<ProjectItemWriteFields>;
 }>;
+/** 有界 item 窗口预算；单条超过字节预算时仍独立返回。 */
+export type ProjectItemWindowBudget = Readonly<{ max_items: number; max_bytes: number }>;
+/** 按持久 id 顺序读取的一段 item 事实及下一游标。 */
+export type ProjectItemWindow = {
+  items: JsonRecord[];
+  next_item_id: number; // 本批最后一条 id；空批保持传入游标
+};
 type DatabaseRow = Record<string, unknown>;
 
 // SQLite 的 IN 参数统一在数据库边界分块。业务批量大小不应复用这个存储安全值。
 const SQLITE_IN_CLAUSE_CHUNK_SIZE = 500;
+// 与缓存批次保守估算一致，按 UTF-16 单元计算原始 JSON 文本字节。
+const ESTIMATED_CHARACTER_BYTES = 2;
 
 // 工作区快照按资产顺序流式读取，排序口径必须与缓存快照保持一致。
 const READ_ITEMS_IN_ASSET_ORDER_SQL = `
@@ -377,6 +386,17 @@ export class ProjectDatabaseAccess {
     return this.with_project_connection(project_path, (db) => this.read_items_by_ids(db, item_ids));
   }
 
+  /** 按持久 id 游标有界读取条目；单条超预算时独占一批，游标不跳过任何条目。 */
+  public read_items_window(
+    project_path: string,
+    after_item_id: number,
+    budget: ProjectItemWindowBudget,
+  ): ProjectItemWindow {
+    return this.with_project_connection(project_path, (db) =>
+      this.read_items_window_records(db, after_item_id, budget),
+    );
+  }
+
   /**
    * 事务快照内读取显式目标及同组协调成员；显式目标无论状态都保留。
    * 哈希只作候选索引，命中后按完整重复身份确认，避免碰撞混入写入范围。
@@ -616,6 +636,47 @@ export class ProjectDatabaseAccess {
       .prepare("SELECT id, data FROM items ORDER BY id")
       .all()
       .map((row) => this.read_item_record(row, file_types));
+  }
+
+  /**
+   * 按主键游标流式读取一段条目；预算只截断批次，不跳过后续条目。
+   */
+  private read_items_window_records(
+    db: DatabaseSync,
+    after_item_id: number,
+    budget: ProjectItemWindowBudget,
+  ): ProjectItemWindow {
+    if (
+      !Number.isSafeInteger(after_item_id) ||
+      after_item_id < 0 ||
+      !Number.isSafeInteger(budget.max_items) ||
+      budget.max_items < 1 ||
+      !Number.isSafeInteger(budget.max_bytes) ||
+      budget.max_bytes < 1
+    ) {
+      throw new AppErrors.AppError("request.validation_failed", {
+        diagnostic_context: { reason: "invalid_item_window", after_item_id, budget },
+      });
+    }
+    const file_types = this.read_asset_file_types(db);
+    const rows = db
+      .prepare("SELECT id, data FROM items WHERE id > ? ORDER BY id LIMIT ?")
+      .iterate(after_item_id, budget.max_items);
+    const items: JsonRecord[] = [];
+    let bytes = 0;
+    let next_item_id = after_item_id;
+    try {
+      for (const row of rows) {
+        const item_bytes = row_text(row, "data").length * ESTIMATED_CHARACTER_BYTES;
+        if (items.length > 0 && bytes + item_bytes > budget.max_bytes) break;
+        items.push(this.read_item_record(row, file_types));
+        bytes += item_bytes;
+        next_item_id = row_number(row, "id");
+      }
+    } finally {
+      rows.return?.();
+    }
+    return { items, next_item_id };
   }
 
   /**

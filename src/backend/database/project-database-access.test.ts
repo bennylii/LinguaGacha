@@ -97,6 +97,48 @@ it("按排序快照维护 asset，并可更新和读取内容", async () => {
   ).toBe(true);
 });
 
+it("按 id 游标有界读取 item 窗口并保留超长单条", async () => {
+  const { database, lg_path } = await create_database_project("item-window");
+  await database.transaction(lg_path, (writer) =>
+    writer.add_asset(lg_path, "window.txt", Buffer.from("text"), "TXT", null),
+  );
+  const first = { src: "a", file_path: "window.txt", row: 0 };
+  const second = { src: "b".repeat(500), file_path: "window.txt", row: 1 };
+  const third = { src: "c", file_path: "window.txt", row: 2 };
+  const ids = await database.transaction(lg_path, (writer) =>
+    writer.set_items(lg_path, [first, second, third]),
+  );
+  const first_bytes = JSON.stringify(first).length * 2;
+  const second_bytes = JSON.stringify(second).length * 2;
+
+  const byte_bounded = await database.read_items_window(lg_path, 0, {
+    max_items: 10,
+    max_bytes: first_bytes + second_bytes - 1,
+  });
+  expect(byte_bounded.items.map((item) => item["id"])).toEqual([ids[0]]);
+  expect(byte_bounded.next_item_id).toBe(ids[0]);
+
+  const count_bounded = await database.read_items_window(lg_path, 0, {
+    max_items: 2,
+    max_bytes: 1024 * 1024,
+  });
+  expect(count_bounded.items.map((item) => item["id"])).toEqual(ids.slice(0, 2));
+  expect(count_bounded.next_item_id).toBe(ids[1]);
+
+  const oversized_second = await database.read_items_window(lg_path, ids[0]!, {
+    max_items: 10,
+    max_bytes: 1,
+  });
+  expect(oversized_second.items.map((item) => item["id"])).toEqual([ids[1]]);
+  expect(oversized_second.next_item_id).toBe(ids[1]);
+
+  const empty = await database.read_items_window(lg_path, ids[2]!, {
+    max_items: 10,
+    max_bytes: 1024 * 1024,
+  });
+  expect(empty).toEqual({ items: [], next_item_id: ids[2] });
+});
+
 it("批量替换 item 后保持回查顺序并支持字段补丁", async () => {
   const { database, lg_path } = await create_database_project("items");
   await database.transaction(lg_path, (writer) => {

@@ -1,7 +1,7 @@
 import type { PDFSummary } from "../../shared/pdf";
 import { AppError } from "../../shared/error";
 import { normalize_item_name_field } from "../../domain/item";
-import type { ProjectDatabase } from "../database/database-operations";
+import type { ProjectDatabase, ProjectItemWindow } from "../database/database-operations";
 import type { LogManager } from "../log/log-manager";
 import {
   ProjectDataReader,
@@ -18,7 +18,7 @@ import {
 } from "../../domain/project-settings";
 import type { ProofreadingTextSource } from "../../shared/proofreading/proofreading-types";
 import type { ProjectDataSectionRevisions } from "../../shared/project-event";
-import type { CacheFreshness, CacheReadPort, CacheSnapshot } from "./cache-types";
+import type { CacheFreshness, CacheReadPort, CacheSnapshot, ItemBatchBudget } from "./cache-types";
 import { FileCache } from "./file-cache";
 import { ItemCache } from "./item-cache";
 import { ProofreadingCache } from "./proofreading-cache";
@@ -241,6 +241,17 @@ export class CacheManager implements CacheReadPort {
   public readSectionRevisions(): ProjectDataSectionRevisions {
     this.recover_if_needed();
     return { ...this.section_revisions };
+  }
+
+  /**
+   * 按持久 id 游标读取有界 item 窗口；修订一致性由调用方守卫。
+   */
+  public readItemWindow(
+    after_item_id: number,
+    budget: ItemBatchBudget,
+  ): Promise<ProjectItemWindow> {
+    if (this.project_path === "") throw new AppError("project.not_loaded");
+    return this.database.read_items_window(this.project_path, after_item_id, budget);
   }
 
   /**

@@ -20,6 +20,8 @@ export type {
   ProjectDatabaseWrite,
   ProjectAssetRecord,
   ProjectItemTranslationWrite,
+  ProjectItemWindow,
+  ProjectItemWindowBudget,
 } from "./project-database-access";
 const SQLITE_AUTO_VACUUM_FULL = 1; // SQLite 的 FULL 物理回收模式。
 const SQLITE_BUSY_TIMEOUT_MS = 5000; // 版本查询与 WAL 配置均受等待上限约束。
@@ -336,6 +338,11 @@ export class ProjectDatabase {
     ...args: Parameters<ProjectDatabaseAccess["get_items_by_ids"]>
   ): Promise<ReturnType<ProjectDatabaseAccess["get_items_by_ids"]>> {
     return this.read(args[0], (reader) => reader.get_items_by_ids(...args));
+  }
+  public read_items_window(
+    ...args: Parameters<ProjectDatabaseAccess["read_items_window"]>
+  ): Promise<ReturnType<ProjectDatabaseAccess["read_items_window"]>> {
+    return this.read(args[0], (reader) => reader.read_items_window(...args));
   }
   public read_item_write_scope(
     ...args: Parameters<ProjectDatabaseAccess["read_item_write_scope"]>

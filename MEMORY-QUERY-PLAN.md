@@ -970,6 +970,29 @@ WAL 在批次写入、发布、单条增量、候选丢弃和旧代回收后观�
 - 完整快照导出仍会扫描一次 `items.data`，warning 每页查询会重新统计总数；大样本延迟、暂存目录额外磁盘占用与并发会话影响未实测。
 - 不撤 `ItemCache`、`CacheManager.readItemWriteScope`、`ItemCache.readWriteScope` 或 `ProjectWriteStore` 缓存构造参数；`Q3` v1 `448 MiB` 与 schema v2 上限均未改写。
 
+#### Q5d 质量统计分批实现（2026-11-16）
+
+**范围与落点：**
+
+- `ProjectDatabaseAccess.read_items_window()` 按 `WHERE id > ? ORDER BY id LIMIT ?` 读取有界窗口；`max_items` 与保守 `data` 字符字节预算共同截断，单条超预算仍独占一批，`next_item_id` 不跳过条目。`ProjectDatabase` 同名入口在连接作用域内关闭，`CacheManager.readItemWindow()` 只向统计缓存暴露游标窗口。
+- `quality-statistics-input` 拆为 `prepare_quality_statistics_rules()` 与 `prepare_quality_statistics_text_groups()`；规则归一和真实正则校验每次任务执行一次，文本组按窗口准备，行/字段拆分、`matching_texts` 与 `reference_mappings` 保持原样。
+- `run_quality_statistics_task_sync()` 新增 `item_index_offset`，example 评分与索引使用全量 item 位置；worker 增加 `example_item_indexes_by_entry_id`，与原 `examples_by_entry_id` 一一对应，并只格式化当前窗口。
+- `QualityRuleStatisticsCache` 不再读取 `ItemCache` 或构造完整 worker 输入；每个窗口单独调用无状态 worker，hits 相加，example 候选按共享固定二槽规则合并后按全量 item 顺序输出。父项缺失时随首批计算，零条目工程执行一次纯规则任务，已有父项跨 item 变更复用。
+- 每次尝试在窗口读取前后和 worker 结果吸收后核对 `projectPath`、`items`、`quality` 修订；漂移丢弃整次尝试并从新修订重算，最多 `3` 次，超限返回 `runtime.cancelled` 与 `quality_statistics_source_changed` 诊断。缓存命中仍不读取规则或条目；`applyChange()` 的全清与单域失效语义不变。
+
+**验证：**
+
+- `npm run typecheck`、`npm run lint`、`npm run check`、本任务文件格式化检查通过。
+- `5` 文件 `51` 项定向测试通过：`quality-rule-statistics-cache`、`project-database-access`、`quality-statistics`、`quality-statistics-input`、`quality-rule-statistics-worker-task`；另有 `5` 文件 `26` 项相邻回归通过：`cache-manager`、`quality-statistics-service`、compute worker client/entry/integration。
+- 覆盖 DB 窗口的条目数与字节预算、游标连续和超长单条，多窗口与单批在 hits、examples、父项上的等价，偏移评分与候选合并顺序，`text_preserve` 引用映射，零条目父项，items/quality 漂移重算，worker 结果漂移，三次上限取消，以及缓存命中零读取。
+
+**边界：**
+
+- 未构建或启动应用，未跑性能、真实模型或远端；提交按本轮授权执行，未推送。
+- 每批仍按无状态 worker 任务重新编译规则；若大规则集成为瓶颈，再评估 `begin/batch/end` 作业协议，本轮不引入。
+- `read_items_window()` 每窗口沿用条目回读补齐 `file_type`，大资产表的重复扫描未实测。
+- 不撤 `ItemCache`、`CacheManager.readItemWriteScope`、`ItemCache.readWriteScope` 或 `ProjectWriteStore` 缓存构造参数；不改 `.lg` schema，`Q3` v1 `448 MiB` 与 schema v2 上限均未改写。
+
 ### Q6 — 真实产品集成、正式 A/B 与交付决定
 
 - 每个保留候选既对比上一通过阶段，也最终对比固定 `U0`。禁止逐步移动基线来掩盖累积回退。

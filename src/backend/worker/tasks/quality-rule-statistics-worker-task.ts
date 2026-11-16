@@ -5,6 +5,7 @@ import type { QualityStatisticsTextGroup } from "../../../shared/quality/quality
 import { restore_text_resource_references } from "../../../shared/text/text-resource-reference";
 
 export type QualityRuleStatisticsWorkerTaskInput = QualityStatisticsPreparedTaskInput & {
+  item_index_offset?: number; // 本批首条在完整 item 顺序中的位置，缺省为 0
   include_subset_parents: boolean; // 规则未变化时复用父项缓存，避免 item 变更重复计算
 };
 
@@ -12,6 +13,7 @@ export type QualityRuleStatisticsWorkerTaskResult = {
   entry_ids: string[]; // 与输入规则顺序一致的完整结果身份
   hits_by_entry_id: Record<string, number>; // 每条规则命中的不同 item 数
   examples_by_entry_id: Record<string, string[]>; // 每条规则最多两个稳定纯文本例句
+  example_item_indexes_by_entry_id: Record<string, number[]>; // 与 examples 一一对应的全局 item 索引
   subset_parents_by_entry_id?: Record<string, string[]>; // 只有请求时返回字面包含父项
 };
 
@@ -19,22 +21,32 @@ export type QualityRuleStatisticsWorkerTaskResult = {
 export function run_quality_rule_statistics_worker_task(
   input: QualityRuleStatisticsWorkerTaskInput,
 ): QualityRuleStatisticsWorkerTaskResult {
+  const item_index_offset = input.item_index_offset ?? 0;
   const statistics = run_quality_statistics_task_sync({
     rules: input.rules,
     text_groups: input.text_groups,
+    item_index_offset,
   });
+  const examples_by_entry_id: Record<string, string[]> = {};
+  const example_item_indexes_by_entry_id: Record<string, number[]> = {};
+  for (const entry_id of input.entry_ids) {
+    const item_indexes = statistics.example_item_indexes_by_entry_id[entry_id] ?? [];
+    const example_item_indexes: number[] = [];
+    const examples: string[] = [];
+    for (const item_index of item_indexes) {
+      const text_group = input.text_groups[item_index - item_index_offset];
+      if (text_group === undefined) continue;
+      example_item_indexes.push(item_index);
+      examples.push(format_example(text_group, input.text_source));
+    }
+    example_item_indexes_by_entry_id[entry_id] = example_item_indexes;
+    examples_by_entry_id[entry_id] = examples;
+  }
   return {
     entry_ids: input.entry_ids,
     hits_by_entry_id: statistics.hits_by_entry_id,
-    examples_by_entry_id: Object.fromEntries(
-      input.entry_ids.map((entry_id) => [
-        entry_id,
-        (statistics.example_item_indexes_by_entry_id[entry_id] ?? []).flatMap((item_index) => {
-          const text_group = input.text_groups[item_index];
-          return text_group === undefined ? [] : [format_example(text_group, input.text_source)];
-        }),
-      ]),
-    ),
+    examples_by_entry_id,
+    example_item_indexes_by_entry_id,
     ...(input.include_subset_parents
       ? {
           subset_parents_by_entry_id: find_quality_rule_subset_parents(

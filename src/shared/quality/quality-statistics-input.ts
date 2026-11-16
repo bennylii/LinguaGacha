@@ -8,24 +8,34 @@ import {
 import type { QualityStatisticsRuleInput, QualityStatisticsTextGroup } from "./quality-statistics";
 import { normalize_quality_rule_entries } from "./quality-rule-entry";
 
-export type QualityStatisticsPreparedTaskInput = {
+export type QualityStatisticsPreparedRules = {
   rule_key: QualityRuleKind;
   rules: QualityStatisticsRuleInput[]; // worker 执行规则
-  text_groups: QualityStatisticsTextGroup[]; // worker 扫描的 item 字段组
   entry_ids: string[]; // 按规则顺序约束结果身份
   text_source: "src" | "dst"; // examples 投影使用的实际文本侧
 };
 
-type QualityStatisticsPrepareTaskInputArgs = {
-  rule_key: QualityRuleKind; // 决定规则结构和扫描文本侧
-  entries: unknown; // 来自 cache 的未信任规则批次
-  items: Array<Record<string, unknown>>; // cache item 快照，不向 worker 传可变引用
+export type QualityStatisticsPreparedTaskInput = QualityStatisticsPreparedRules & {
+  text_groups: QualityStatisticsTextGroup[]; // worker 扫描的 item 字段组
 };
 
-/** 在主线程完成规则类型、文本来源和缓存身份解析，worker 只做纯计算。 */
-export function prepare_quality_statistics_task_input(
-  args: QualityStatisticsPrepareTaskInputArgs,
-): QualityStatisticsPreparedTaskInput {
+type QualityStatisticsPrepareRulesArgs = {
+  rule_key: QualityRuleKind; // 决定规则结构和扫描文本侧
+  entries: unknown; // 来自 cache 的未信任规则批次
+};
+
+type QualityStatisticsPrepareTextGroupsArgs = {
+  rule_key: QualityRuleKind; // 决定读取的文本侧
+  items: Array<Record<string, unknown>>; // 当前窗口 item 快照，不向 worker 传可变引用
+};
+
+type QualityStatisticsPrepareTaskInputArgs = QualityStatisticsPrepareRulesArgs &
+  QualityStatisticsPrepareTextGroupsArgs;
+
+/** 规则归一与真实编译校验只在一次统计任务内执行一次。 */
+export function prepare_quality_statistics_rules(
+  args: QualityStatisticsPrepareRulesArgs,
+): QualityStatisticsPreparedRules {
   const rule = QualityRule.from_json(args.rule_key);
   const entries = normalize_quality_rule_entries(rule, args.entries);
   const rules = entries.map((entry): QualityStatisticsRuleInput => {
@@ -46,8 +56,20 @@ export function prepare_quality_statistics_task_input(
           : "case_sensitive" in entry && entry.case_sensitive,
     };
   });
-  const text_source = args.rule_key === "post_replacement" ? "dst" : "src";
-  const text_groups = args.items.map((item): QualityStatisticsTextGroup => {
+  return {
+    rule_key: args.rule_key,
+    rules,
+    entry_ids: rules.map((statistics_rule) => statistics_rule.entry_id),
+    text_source: read_quality_statistics_text_source(args.rule_key),
+  };
+}
+
+/** 每个窗口只把当前 item 拆成字段组，引用映射和替换扫描片段保持原语义。 */
+export function prepare_quality_statistics_text_groups(
+  args: QualityStatisticsPrepareTextGroupsArgs,
+): QualityStatisticsTextGroup[] {
+  const text_source = read_quality_statistics_text_source(args.rule_key);
+  return args.items.map((item): QualityStatisticsTextGroup => {
     if (args.rule_key === "glossary") return read_item_source_text_parts(item);
     if (args.rule_key === "text_preserve") {
       return read_item_source_text_parts(item).flatMap((part) => {
@@ -77,11 +99,19 @@ export function prepare_quality_statistics_task_input(
         })),
       );
   });
+}
+
+/** 单批调用方一次完成规则与文本准备；分批统计复用上面两个阶段。 */
+export function prepare_quality_statistics_task_input(
+  args: QualityStatisticsPrepareTaskInputArgs,
+): QualityStatisticsPreparedTaskInput {
   return {
-    rule_key: args.rule_key,
-    rules,
-    text_groups,
-    entry_ids: rules.map((statistics_rule) => statistics_rule.entry_id),
-    text_source,
+    ...prepare_quality_statistics_rules(args),
+    text_groups: prepare_quality_statistics_text_groups(args),
   };
+}
+
+/** 后置替换只读取译文字段，其余规则读取原文字段。 */
+function read_quality_statistics_text_source(rule_key: QualityRuleKind): "src" | "dst" {
+  return rule_key === "post_replacement" ? "dst" : "src";
 }
