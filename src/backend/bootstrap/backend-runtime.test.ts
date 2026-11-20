@@ -103,11 +103,13 @@ describe("run_backend_runtime", () => {
     runtime_mocks.start.mockResolvedValue({
       apiBaseUrl: "http://127.0.0.1:4567",
       readAppLanguage: () => "EN",
+      networkProxy: { mode: "proxy", address: "127.0.0.1:6789" },
       backendServices: {
         app: {
           metadata: { read_version: () => "1.2.3" },
           paths: {
             get_berserker_update_root_dir: () => "E:/userdata/berserker",
+            get_log_dir: () => "E:/userdata/log",
           },
         },
         logManager: runtime_mocks.log_manager,
@@ -131,20 +133,25 @@ describe("run_backend_runtime", () => {
         apiBaseUrl: "http://127.0.0.1:4567",
         berserkerUpdateRootDir: "E:/userdata/berserker",
         appVersion: "1.2.3",
+        logDir: "E:/userdata/log",
+        networkProxy: { mode: "proxy", address: "127.0.0.1:6789" },
       },
     });
     const bootstrap_options = runtime_mocks.constructor_options[0] as {
       appRoot: string;
       builtinRoot: string;
-      systemProxyResolver: { resolveProxy: (url: string) => Promise<string> };
+      proxyResolver: { resolveProxy: (url: string) => Promise<string> };
       openDirectory: (path: string) => Promise<void>;
       pickSavePath: (name: string) => Promise<string | null>;
+      openProjectWindow: (project_path: string) => Promise<void>;
+      openNewProjectWindow: () => Promise<void>;
     };
     expect(bootstrap_options).toMatchObject({
       appRoot: "E:/app",
       builtinRoot: "E:/app.asar/builtin",
+      shutdownTrace: expect.any(Function),
     });
-    const proxy = bootstrap_options.systemProxyResolver.resolveProxy("https://example.com");
+    const proxy = bootstrap_options.proxyResolver.resolveProxy("https://example.com");
     const proxy_request = get_host_request(port, "resolve_proxy");
     port.emit({
       type: "host_response",
@@ -173,6 +180,29 @@ describe("run_backend_runtime", () => {
       });
       await expect(saved).resolves.toBe(destination);
     }
+
+    const opened_project = bootstrap_options.openProjectWindow("E:/demo.lg");
+    const open_project_request = get_host_request(port, "open_project_window");
+    expect(open_project_request.operation).toEqual({
+      kind: "open_project_window",
+      project_path: "E:/demo.lg",
+    });
+    port.emit({
+      type: "host_response",
+      requestId: open_project_request.requestId,
+      result: { ok: true, data: null },
+    });
+    await expect(opened_project).resolves.toBeUndefined();
+
+    const opened_project_home = bootstrap_options.openNewProjectWindow();
+    const open_project_home_request = get_host_request(port, "open_new_project_window");
+    expect(open_project_home_request.operation).toEqual({ kind: "open_new_project_window" });
+    port.emit({
+      type: "host_response",
+      requestId: open_project_home_request.requestId,
+      result: { ok: true, data: null },
+    });
+    await expect(opened_project_home).resolves.toBeUndefined();
 
     port.emit({ type: "read_app_language", requestId: "language-1" });
     port.emit({
@@ -207,11 +237,11 @@ describe("run_backend_runtime", () => {
       port,
     });
     const bootstrap_options = runtime_mocks.constructor_options[0] as {
-      systemProxyResolver: { resolveProxy: (url: string, signal: AbortSignal) => Promise<string> };
+      proxyResolver: { resolveProxy: (url: string, signal: AbortSignal) => Promise<string> };
     };
     const controller = new AbortController();
     const reason = new Error("用户停止 Agent");
-    const proxy = bootstrap_options.systemProxyResolver.resolveProxy(
+    const proxy = bootstrap_options.proxyResolver.resolveProxy(
       "https://example.com",
       controller.signal,
     );

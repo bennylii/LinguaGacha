@@ -8,6 +8,8 @@ import type {
 import { BackendRuntimeClient } from "./backend-runtime-client";
 import type { PDFHost } from "../../shared/pdf";
 import type { AgentImageHost } from "../../shared/agent-image";
+import { WORKER_STOP_TIMEOUT_MS } from "../../shared/shutdown-timing";
+import { TimeoutError } from "../../shared/utils/timeout";
 
 const worker_threads_mock = await vi.hoisted(async () => {
   const { EventEmitter } = await import("node:events");
@@ -51,6 +53,8 @@ const READY: BackendRuntimeReady = {
   apiBaseUrl: "http://127.0.0.1:4567",
   berserkerUpdateRootDir: "E:/userdata/berserker",
   appVersion: "1.2.3",
+  logDir: "E:/app/log",
+  networkProxy: { mode: "system", address: "127.0.0.1:6789" },
 };
 describe("BackendRuntimeClient", () => {
   it("图片处理沿宿主通道返回字节，取消传到当前窗口操作", async () => {
@@ -252,6 +256,28 @@ describe("BackendRuntimeClient", () => {
     });
   });
 
+  it("新建工程窗口宿主操作不需要工程路径，成功回包", async () => {
+    const { client, open_new_project_window } = create_client();
+    const start = client.start();
+    const worker = get_worker();
+    worker.emit("message", { type: "ready", data: READY } satisfies BackendRuntimeWorkerMessage);
+    await start;
+
+    worker.emit("message", {
+      type: "host_request",
+      requestId: "new-project-1",
+      operation: { kind: "open_new_project_window" },
+    } satisfies BackendRuntimeWorkerMessage);
+
+    await vi.waitFor(() => expect(worker.posted_messages).toHaveLength(1));
+    expect(open_new_project_window).toHaveBeenCalledOnce();
+    expect(worker.posted_messages).toContainEqual({
+      type: "host_response",
+      requestId: "new-project-1",
+      result: { ok: true, data: undefined },
+    });
+  });
+
   it("ready 后意外退出会拒绝 pending 请求并上报一次", async () => {
     const { client, on_unexpected_exit } = create_client();
     const start = client.start();
@@ -312,6 +338,27 @@ describe("BackendRuntimeClient", () => {
     await expect(stop).rejects.toThrow("Backend runtime worker exited: 0.");
     expect(on_unexpected_exit).not.toHaveBeenCalled();
   });
+
+  it("worker 不回停止应答时在时限内结束等待并终止线程", async () => {
+    const { client, on_unexpected_exit } = create_client();
+    const start = client.start();
+    const worker = get_worker();
+    worker.emit("message", { type: "ready", data: READY } satisfies BackendRuntimeWorkerMessage);
+    await start;
+    vi.useFakeTimers();
+    try {
+      const stop = client.stop();
+      const rejection = expect(stop).rejects.toBeInstanceOf(TimeoutError);
+      // worker 收到 stop 后一直不回应答，客户端必须在时限后自行收尾。
+      await vi.advanceTimersByTimeAsync(WORKER_STOP_TIMEOUT_MS);
+      await rejection;
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(worker.terminate_count).toBe(1);
+    expect(on_unexpected_exit).not.toHaveBeenCalled();
+  });
 });
 
 /** 默认宿主保留成功与失败两种结果，测试仅替换线程。 */
@@ -326,6 +373,9 @@ function create_client(
     throw new Error("无法打开目录");
   });
   const pick_save_path = vi.fn(async (_name: string): Promise<string | null> => null);
+  const focus_window = vi.fn(async () => {});
+  const open_project_window = vi.fn(async (_project_path: string) => {});
+  const open_new_project_window = vi.fn(async () => {});
   const on_unexpected_exit = vi.fn();
   return {
     client: new BackendRuntimeClient({
@@ -336,6 +386,9 @@ function create_client(
       resolveProxy: resolve_proxy,
       openDirectory: open_directory,
       pickSavePath: pick_save_path,
+      focusWindow: focus_window,
+      openProjectWindow: open_project_window,
+      openNewProjectWindow: open_new_project_window,
       ...(pdfHost === undefined ? {} : { pdfHost }),
       imageHost,
       onUnexpectedExit: on_unexpected_exit,
@@ -343,6 +396,9 @@ function create_client(
     resolve_proxy,
     open_directory,
     pick_save_path,
+    focus_window,
+    open_project_window,
+    open_new_project_window,
     on_unexpected_exit,
   };
 }

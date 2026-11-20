@@ -20,6 +20,7 @@ const BERSERKER_DIR_NAME = "berserker";
 const SKILLS_DIR_NAME = "skills";
 const AGENT_WORKSPACE_DIR_NAME = "workspace";
 const LOG_DIR_NAME = "log";
+const QUERY_CACHE_DIR_NAME = "query-cache";
 const TEMPLATE_DIR_NAME = "template";
 const PRESET_DIR_NAME = "preset";
 const VERSION_FILE_NAME = "version.txt";
@@ -107,7 +108,7 @@ export class AppPathService {
     return this.data_root;
   }
 
-  /** 返回版本内置资产根。发布态位于 app.asar，开发态位于仓库 builtin。 */
+  /** 返回版本内置资产根。发布态位于 resources/builtin，开发态位于仓库 builtin。 */
   public get_builtin_root(): string {
     return this.builtin_root;
   }
@@ -163,6 +164,13 @@ export class AppPathService {
   }
 
   /**
+   * 返回校对查询会话父目录；会话在各自独占子目录内持有 SQLite 与 TEMP。
+   */
+  public get_query_cache_root_dir(): string {
+    return path.join(this.get_data_root(), QUERY_CACHE_DIR_NAME);
+  }
+
+  /**
    * 返回应用配置路径，维持 config.json 唯一事实源
    */
   public get_config_path(): string {
@@ -195,6 +203,13 @@ export class AppPathService {
    */
   public get_agent_chat_seed_path(): string {
     return this.get_builtin_path("chat_seed.json");
+  }
+
+  /**
+   * 返回内置的 Agent 完成度判定指令路径，判定线程与主会话共用资源目录。
+   */
+  public get_agent_completion_judge_prompt_path(): string {
+    return this.get_builtin_path("completion_judge.md");
   }
 
   /**

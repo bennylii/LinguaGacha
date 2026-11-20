@@ -1,6 +1,10 @@
 import type { ProjectItemPublicRecord } from "../../domain/item";
 import { build_project_item_duplicate_key } from "../../shared/project/project-item-duplicates";
 import type { ProjectCommittedItems } from "../project/project-committed-change";
+import type { ItemBatchBudget, ItemBatchProjection } from "./cache-types";
+import { AppError } from "../../shared/error";
+
+const ESTIMATED_CHARACTER_BYTES = 2;
 
 /**
  * ItemCache 维护按数据库顺序插入的 item 主索引。
@@ -8,6 +12,7 @@ import type { ProjectCommittedItems } from "../project/project-committed-change"
 export class ItemCache {
   private items_by_id = new Map<number, ProjectItemPublicRecord>(); // 保留数据库主键顺序，读取时隔离顶层记录。
   private duplicate_groups: Map<string, number[]> | null = null; // 只保留真实重复组，结构变化后按需重建。
+  private revision = 0; // 跨 await 的批次游标不能继续遍历已被提交修改的 Map。
 
   /**
    * before_read 由 CacheManager 注入，用来在读取前恢复缓存。
@@ -23,6 +28,7 @@ export class ItemCache {
       next_items_by_id.set(item.item_id, { ...item });
     }
     this.items_by_id = next_items_by_id;
+    this.revision += 1;
     this.duplicate_groups = null;
   }
 
@@ -31,6 +37,7 @@ export class ItemCache {
    */
   public clear(): void {
     this.items_by_id.clear();
+    this.revision += 1;
     this.duplicate_groups = null;
   }
 
@@ -90,6 +97,59 @@ export class ItemCache {
     return Array.from(this.items_by_id.values(), (item) => ({ ...item }));
   }
 
+  /** 从事实索引逐批投影，不建立全量数组或 ID 清单；预算按完整记录估算，投影结果隔离后交给消费方。 */
+  public readBatches<T>(
+    budget: ItemBatchBudget,
+    project: ItemBatchProjection<T>,
+  ): IterableIterator<T[]> {
+    if (
+      !Number.isSafeInteger(budget.max_items) ||
+      budget.max_items < 1 ||
+      !Number.isSafeInteger(budget.max_bytes) ||
+      budget.max_bytes < 1
+    ) {
+      throw new AppError("request.validation_failed");
+    }
+    this.before_read();
+    const revision = this.revision;
+    const records = this.items_by_id.values();
+    const assert_current = (): void => {
+      this.before_read();
+      if (this.revision !== revision)
+        throw new AppError("runtime.cancelled", {
+          diagnostic_context: { reason: "stale_item_batch_cursor" },
+        });
+    };
+    return (function* () {
+      let batch: T[] = [];
+      let bytes = 0;
+      try {
+        assert_current();
+        for (const item of records) {
+          // 保守预算包含格式私有字段；只暂存当前单条序列化结果，不留全量 JSON。
+          const item_bytes = JSON.stringify(item).length * ESTIMATED_CHARACTER_BYTES;
+          if (
+            batch.length > 0 &&
+            (batch.length >= budget.max_items || bytes + item_bytes > budget.max_bytes)
+          ) {
+            yield batch;
+            batch = [];
+            bytes = 0;
+            assert_current();
+          }
+          // 投影先于深克隆，完整记录只在当前同步调用中借读，不把未使用字段带入复制。
+          batch.push(structuredClone(project(item)));
+          bytes += item_bytes;
+        }
+        assert_current();
+        if (batch.length > 0) yield batch;
+        assert_current();
+      } finally {
+        records.return?.();
+      }
+    })();
+  }
+
   /**
    * 按 item_id 读取单条记录，未命中返回 null。
    */
@@ -110,6 +170,7 @@ export class ItemCache {
    * 写入单条 item；Map 更新既有键时保持顺序，新键追加到末尾。
    */
   private upsert_item(item: ProjectItemPublicRecord): void {
+    this.revision += 1;
     const previous = this.items_by_id.get(item.item_id);
     if (
       previous === undefined ||

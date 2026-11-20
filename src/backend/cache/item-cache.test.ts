@@ -5,6 +5,100 @@ import type { ProjectItemPublicRecord } from "../../domain/item";
 import { ItemCache } from "./item-cache";
 
 describe("ItemCache", () => {
+  it("批次遵守数量和字节预算，超长单条不截断，嵌套数据不回流缓存", () => {
+    const cache = new ItemCache();
+    const items = [
+      create_item(1, { name_src: ["甲"], extra_field: { nested: ["原值"] } }),
+      create_item(2),
+      create_item(3, { src: "长".repeat(2000) }),
+      create_item(4),
+    ];
+    cache.replace(items);
+    const batches = [...cache.readBatches({ max_items: 2, max_bytes: 2048 }, (item) => item)];
+    expect(batches.map((batch) => batch.map((item) => item.item_id))).toEqual([[1, 2], [3], [4]]);
+    expect(batches[1]![0]!.src).toBe(items[2]!.src);
+    (batches[0]![0]!.name_src as string[]).push("修改");
+    (batches[0]![0]!.extra_field as { nested: string[] }).nested[0] = "修改";
+    expect(cache.readItem(1)).toMatchObject({
+      name_src: ["甲"],
+      extra_field: { nested: ["原值"] },
+    });
+  });
+
+  it("投影在深克隆前执行，被丢弃的不可克隆字段不阻塞批次", () => {
+    const cache = new ItemCache();
+    const extra_field = {
+      callback: () => "not cloneable",
+    } as unknown as ProjectItemPublicRecord["extra_field"];
+    cache.replace([create_item(1, { src: "HP", extra_field })]);
+    const budget = { max_items: 1, max_bytes: 4096 };
+    expect(() => [...cache.readBatches(budget, (item) => item)]).toThrow();
+    expect([
+      ...cache.readBatches(budget, (item) => ({ item_id: item.item_id, src: item.src })),
+    ]).toEqual([[{ item_id: 1, src: "HP" }]]);
+    expect(cache.readItem(1)?.extra_field).toBe(extra_field);
+  });
+
+  it("投影失败会关闭游标且不产出当前批次", () => {
+    const cache = new ItemCache();
+    cache.replace([create_item(1), create_item(2)]);
+    const cursor = cache.readBatches({ max_items: 2, max_bytes: 4096 }, (item) => {
+      if (item.item_id === 2) throw new Error("projection failed");
+      return { item_id: item.item_id };
+    });
+    expect(() => cursor.next()).toThrow("projection failed");
+    expect(cursor.next()).toEqual({ done: true, value: undefined });
+  });
+
+  it("投影缩小输出后仍按完整记录估算批次预算", () => {
+    const cache = new ItemCache();
+    cache.replace([create_item(1), create_item(2, { src: "长".repeat(2000) }), create_item(3)]);
+    const batches = [
+      ...cache.readBatches({ max_items: 2, max_bytes: 2048 }, (item) => ({
+        item_id: item.item_id,
+      })),
+    ];
+    expect(batches).toEqual([[{ item_id: 1 }], [{ item_id: 2 }], [{ item_id: 3 }]]);
+  });
+
+  it("投影结果在交给消费方前深克隆，嵌套姓名不回流缓存", () => {
+    const cache = new ItemCache();
+    cache.replace([create_item(1, { name_src: ["甲", "乙"] })]);
+    const batches = [
+      ...cache.readBatches({ max_items: 1, max_bytes: 4096 }, (item) => ({
+        item_id: item.item_id,
+        name_src: item.name_src,
+      })),
+    ];
+    const name_src = batches[0]![0]!.name_src;
+    if (!Array.isArray(name_src)) throw new Error("expected name array");
+    name_src.push("修改");
+    expect(cache.readItem(1)?.name_src).toEqual(["甲", "乙"]);
+  });
+
+  it.each(["delta", "replace", "clear"] as const)(
+    "批次读取中 %s 会撤销游标，而非混读新旧数据",
+    (operation) => {
+      const cache = new ItemCache();
+      cache.replace([create_item(1), create_item(2)]);
+      const cursor = cache.readBatches({ max_items: 1, max_bytes: 4096 }, (item) => item);
+      expect(cursor.next().value).toMatchObject([{ item_id: 1 }]);
+      if (operation === "delta")
+        cache.applyChange({ mode: "delta", records: [create_item(2, { dst: "新译文" })] });
+      else if (operation === "replace") cache.replace([create_item(3)]);
+      else cache.clear();
+      expect(() => cursor.next()).toThrow(expect.objectContaining({ code: "runtime.cancelled" }));
+    },
+  );
+
+  it("空缓存不产生批次，游标开始前的替换也会失效", () => {
+    const cache = new ItemCache();
+    expect([...cache.readBatches({ max_items: 1, max_bytes: 1 }, (item) => item)]).toEqual([]);
+    const cursor = cache.readBatches({ max_items: 1, max_bytes: 1 }, (item) => item);
+    cache.replace([create_item(1)]);
+    expect(() => cursor.next()).toThrow();
+  });
+
   it("局部范围与全量重复协调等价，跳过成员只在显式目标中读取", () => {
     const cache = new ItemCache();
     const items = [

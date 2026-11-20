@@ -3,18 +3,75 @@ import { build_proofreading_page_row_id } from "./proofreading-types";
 import { describe, expect, it } from "vitest";
 
 import {
-  createProofreadingReader,
+  createProofreadingReader as create_reader,
   evaluateProofreadingSlice,
+  type ProofreadingEvaluatedSlice,
   type ProofreadingListViewQuery,
+  type ProofreadingSyncHeader,
   type ProofreadingSyncInput,
+  type ProofreadingSyncState,
 } from "./proofreading-reader";
 import type { QualitySnapshot } from "../quality/quality-rule-state";
-import type { ItemNameField } from "../../domain/item";
+import { normalize_item_name_field, type ItemNameField } from "../../domain/item";
 import type { ConfiguredSourceLanguageCode, TargetLanguageCode } from "../../domain/language";
-import { PROOFREADING_WARNING_CODES } from "./proofreading-types";
+import {
+  PROOFREADING_WARNING_CODES,
+  type ProofreadingItemRecord,
+  type ProofreadingItemText,
+  type ProofreadingTextIdentity,
+} from "./proofreading-types";
 import type { TextProcessingConfig } from "../text/text-processing";
 
-/** 提供本轮评估使用的语言与注音清理配置。 */
+type TestReader = ReturnType<typeof create_reader>;
+
+/** 测试自有源只保存正文，reader 的重建和增量只更新这份源。 */
+function to_item_text(item: ProofreadingItemRecord): ProofreadingItemText {
+  return {
+    src: item.src,
+    dst: item.dst,
+    name_src: normalize_item_name_field(item.name_src),
+    name_dst: normalize_item_name_field(item.name_dst),
+  };
+}
+
+/** 让既有用例继续从 reader 入口观察行为，同时显式提供按需正文源。 */
+function createProofreadingReader(): TestReader {
+  const text_by_id = new Map<number, ProofreadingItemText>();
+  const base = create_reader({
+    text_source: {
+      readItemText: (item_id) => text_by_id.get(item_id) ?? null,
+    },
+  });
+  return {
+    ...base,
+    begin_evaluated_full(input: ProofreadingSyncHeader) {
+      const staged = new Map<number, ProofreadingItemText>();
+      const builder = base.begin_evaluated_full(input);
+      return {
+        append(items: readonly ProofreadingItemRecord[], slice: ProofreadingEvaluatedSlice): void {
+          for (const item of items) staged.set(item.item_id, to_item_text(item));
+          builder.append(items, slice);
+        },
+        commit(): ProofreadingSyncState {
+          const state = builder.commit();
+          text_by_id.clear();
+          for (const [item_id, text] of staged) text_by_id.set(item_id, text);
+          return state;
+        },
+        dispose(): void {
+          builder.dispose();
+        },
+      };
+    },
+    apply_item_delta(input: Parameters<TestReader["apply_item_delta"]>[0]): ProofreadingSyncState {
+      const state = base.apply_item_delta(input);
+      for (const item of input.upsertItems) text_by_id.set(item.item_id, to_item_text(item));
+      return state;
+    },
+  };
+}
+
+/** 提供本轮评估使用的源语言与目标语言。 */
 function create_processing_config(
   source_language: ConfiguredSourceLanguageCode = "JA",
   target_language: TargetLanguageCode = "ZH",
@@ -22,7 +79,6 @@ function create_processing_config(
   return {
     source_language,
     target_language,
-    clean_ruby: false,
   };
 }
 
@@ -72,10 +128,13 @@ function sync_full(
   service: ReturnType<typeof createProofreadingReader>,
   input: ProofreadingSyncInput,
 ) {
-  service.sync_evaluated_full({
-    ...input,
-    ...evaluateProofreadingSlice(input),
-  });
+  const builder = service.begin_evaluated_full(input);
+  try {
+    builder.append(input.upsertItems, evaluateProofreadingSlice(input));
+    builder.commit();
+  } finally {
+    builder.dispose();
+  }
   return service.sync_files(
     [...new Set(input.upsertItems.map((item) => item.file_path))].map((rel_path) => ({
       rel_path,
@@ -86,6 +145,129 @@ function sync_full(
 }
 
 describe("proofreading-reader", () => {
+  it("逐批构建与完整同步的列表、警告、搜索及增量结果等价，发布前仍可查询旧态", () => {
+    const input: ProofreadingSyncInput = {
+      projectId: "batch.lg",
+      revisions: { files: 1, items: 1, quality: 1, proofreading: 0 },
+      total_item_count: 3,
+      quality: create_quality(),
+      processingConfig: create_processing_config(),
+      upsertItems: [
+        create_item({
+          item_id: 3,
+          src: "HP",
+          dst: "カナ",
+          status: "PROCESSED",
+          name_src: ["甲"],
+          name_dst: ["乙"],
+          file_path: "b.txt",
+        }),
+        create_item({ item_id: 1, src: "HP", dst: "生命值", status: "PROCESSED" }),
+        create_item({ item_id: 2, src: "長".repeat(2000), dst: "", status: "NONE" }),
+      ],
+    };
+    const full = createProofreadingReader();
+    const batched = createProofreadingReader();
+    const expected = sync_full(full, input);
+    sync_full(batched, {
+      ...input,
+      total_item_count: 1,
+      upsertItems: [create_item({ item_id: 9, dst: "旧态" })],
+    });
+    const builder = batched.begin_evaluated_full(input);
+    for (const item of input.upsertItems) {
+      const slice = { ...input, upsertItems: [item] };
+      builder.append(slice.upsertItems, evaluateProofreadingSlice(slice));
+      expect(batched.read_items_by_row_ids({ row_ids: ["9"] })).toMatchObject([{ dst: "旧态" }]);
+      expect(batched.read_items_by_row_ids({ row_ids: ["3"] })).toEqual([]);
+    }
+    builder.commit();
+    batched.sync_files(
+      [
+        { rel_path: "b.txt", file_type: "TXT" },
+        { rel_path: "script.txt", file_type: "TXT" },
+      ],
+      1,
+    );
+    const warning_query = {
+      warning_types: [...PROOFREADING_WARNING_CODES],
+      keywords: [],
+      scope: "all" as const,
+      offset: 0,
+      limit: 100,
+    };
+    for (const keyword of ["", "HP", "長"]) {
+      const query = {
+        filters: expected.defaultFilters,
+        keyword,
+        scope: "all" as const,
+        is_regex: false,
+        sort_state: null,
+      };
+      const { view_id: _full_id, ...full_view } = full.read_list_view(query);
+      const { view_id: _batch_id, ...batch_view } = batched.read_list_view(query);
+      expect(batch_view).toEqual(full_view);
+    }
+    expect(batched.read_warning_page(warning_query)).toEqual(full.read_warning_page(warning_query));
+    expect(batched.read_warning_summary()).toEqual(full.read_warning_summary());
+    expect(batched.read_context_items({ row_id: "1" })).toEqual(
+      full.read_context_items({ row_id: "1" }),
+    );
+    const delta = {
+      projectId: input.projectId,
+      revisions: { ...input.revisions, items: 2 },
+      upsertItems: [
+        create_item({
+          item_id: 3,
+          src: "HP",
+          dst: "生命值",
+          status: "PROCESSED",
+          file_path: "b.txt",
+        }),
+      ],
+    };
+    expect(batched.apply_item_delta(delta)).toEqual(full.apply_item_delta(delta));
+    expect(batched.read_warning_page(warning_query)).toEqual(full.read_warning_page(warning_query));
+    expect(() => builder.commit()).toThrow();
+  });
+
+  it("缺失、重复、越界和错误身份的批次不能替换有效状态", () => {
+    const reader = createProofreadingReader();
+    const input: ProofreadingSyncInput = {
+      projectId: "safe.lg",
+      revisions: { files: 1, items: 1, quality: 1, proofreading: 0 },
+      total_item_count: 1,
+      quality: create_quality(),
+      processingConfig: create_processing_config(),
+      upsertItems: [create_item({ item_id: 1, dst: "旧译文" })],
+    };
+    sync_full(reader, input);
+    const evaluated = evaluateProofreadingSlice(input);
+    for (const scenario of ["missing", "duplicate", "wrong_id", "extra"] as const) {
+      const builder = reader.begin_evaluated_full(input);
+      expect(() => {
+        if (scenario === "missing") builder.commit();
+        else if (scenario === "wrong_id")
+          builder.append(input.upsertItems, {
+            evaluations: [{ ...evaluated.evaluations[0]!, item_id: 99 }],
+          });
+        else {
+          builder.append(input.upsertItems, evaluated);
+          builder.append(
+            scenario === "extra" ? [{ ...input.upsertItems[0]!, item_id: 2 }] : input.upsertItems,
+            evaluated,
+          );
+        }
+      }).toThrow();
+      builder.dispose();
+      expect(reader.read_items_by_row_ids({ row_ids: ["1"] })).toMatchObject([{ dst: "旧译文" }]);
+      expect(() => builder.commit()).toThrow();
+    }
+    const empty = reader.begin_evaluated_full({ ...input, total_item_count: 0 });
+    empty.commit();
+    expect(reader.read_items_by_row_ids({ row_ids: ["1"] })).toEqual([]);
+  });
+
   it("增量维护计数和默认顺序，文件归属变化使旧视图失效", () => {
     const reader = createProofreadingReader();
     const input: ProofreadingSyncInput = {
@@ -1339,4 +1521,174 @@ it("内部文件增删与迁移更新候选并撤销旧视图，正文更新保�
     "Text/04.xhtml",
   ]);
   expect(reader.read_list_view(query).row_count).toBe(2);
+});
+
+it("完整同步不读取正文，窗口、行查询和文本搜索只读取参与结果的行", () => {
+  const texts = new Map<number, ProofreadingItemText>([
+    [1, { src: "HP", dst: "生命值", name_src: ["甲"], name_dst: ["A"] }],
+    [2, { src: "MP", dst: "魔法", name_src: null, name_dst: null }],
+    [3, { src: "EXP", dst: "经验", name_src: null, name_dst: null }],
+  ]);
+  const reads: { item_id: number; identity: ProofreadingTextIdentity }[] = [];
+  const reader = create_reader({
+    text_source: {
+      readItemText: (item_id, identity) => {
+        reads.push({ item_id, identity });
+        return texts.get(item_id) ?? null;
+      },
+    },
+  });
+  const synced = sync_full(reader, {
+    projectId: "lazy.lg",
+    revisions: { files: 1, items: 1, quality: 1, proofreading: 0 },
+    total_item_count: 3,
+    quality: create_quality(),
+    processingConfig: create_processing_config(),
+    upsertItems: [
+      create_item({ item_id: 1, src: "HP", dst: "生命值", status: "PROCESSED" }),
+      create_item({ item_id: 2, src: "MP", dst: "魔法", status: "PROCESSED" }),
+      create_item({ item_id: 3, src: "EXP", dst: "经验", status: "PROCESSED" }),
+    ],
+  });
+  expect(reads).toEqual([]);
+
+  const query: ProofreadingListViewQuery = {
+    filters: synced.defaultFilters,
+    keyword: "",
+    scope: "all",
+    is_regex: false,
+    sort_state: null,
+    window_start: 0,
+    window_count: 1,
+  };
+  const view = reader.read_list_view(query);
+  expect(view.window_rows.map((row) => row.row_id)).toEqual(["1"]);
+  expect(reads.map((read) => read.item_id)).toEqual([1]);
+  expect(reads[0]!.identity).toEqual({ projectId: "lazy.lg", revisions: synced.revisions });
+
+  reads.length = 0;
+  expect(reader.read_items_by_row_ids({ row_ids: ["3"] })).toMatchObject([
+    { item_id: 3, dst: "经验" },
+  ]);
+  expect(reads.map((read) => read.item_id)).toEqual([3]);
+
+  reads.length = 0;
+  expect(
+    reader
+      .read_list_view({ ...query, keyword: "MP", window_count: 10 })
+      .window_rows.map((row) => row.row_id),
+  ).toEqual(["2"]);
+  expect(new Set(reads.map((read) => read.item_id))).toEqual(new Set([1, 2, 3]));
+
+  texts.delete(3);
+  expect(() => reader.read_items_by_row_ids({ row_ids: ["3"] })).toThrow(
+    expect.objectContaining({
+      code: "runtime.internal_invariant",
+      diagnostic_context: { reason: "proofreading_item_text_missing", item_id: 3 },
+    }),
+  );
+});
+
+it("正文源缺失时抛出内部不变量，不用空文本替代", () => {
+  const texts = new Map<number, ProofreadingItemText>([
+    [1, { src: "HP", dst: "生命值", name_src: null, name_dst: null }],
+  ]);
+  const reader = create_reader({
+    text_source: {
+      readItemText: (item_id) => texts.get(item_id) ?? null,
+    },
+  });
+  sync_full(reader, {
+    projectId: "missing.lg",
+    revisions: { files: 1, items: 1, quality: 1, proofreading: 0 },
+    total_item_count: 1,
+    quality: create_quality(),
+    processingConfig: create_processing_config(),
+    upsertItems: [create_item({ item_id: 1, src: "HP", dst: "生命值", status: "PROCESSED" })],
+  });
+  texts.delete(1);
+
+  expect(() => reader.read_items_by_row_ids({ row_ids: ["1"] })).toThrow(
+    expect.objectContaining({
+      code: "runtime.internal_invariant",
+      diagnostic_context: { reason: "proofreading_item_text_missing", item_id: 1 },
+    }),
+  );
+});
+
+it("增量替换旧评估计数时不读取已被覆盖的旧正文", () => {
+  const texts = new Map<number, ProofreadingItemText>([
+    [1, { src: "HP", dst: "HP", name_src: null, name_dst: null }],
+  ]);
+  const reads: number[] = [];
+  const reader = create_reader({
+    text_source: {
+      readItemText: (item_id) => {
+        reads.push(item_id);
+        return texts.get(item_id) ?? null;
+      },
+    },
+  });
+  sync_full(reader, {
+    projectId: "delta-count.lg",
+    revisions: { files: 1, items: 1, quality: 1, proofreading: 0 },
+    total_item_count: 1,
+    quality: create_quality(),
+    processingConfig: create_processing_config(),
+    upsertItems: [create_item({ item_id: 1, src: "HP", dst: "HP", status: "PROCESSED" })],
+  });
+  expect(reader.read_warning_summary().total_count).toBeGreaterThan(0);
+  texts.delete(1);
+
+  reader.apply_item_delta({
+    projectId: "delta-count.lg",
+    revisions: { files: 1, items: 2, quality: 1, proofreading: 0 },
+    upsertItems: [create_item({ item_id: 1, src: "HP", dst: "生命值", status: "PROCESSED" })],
+  });
+
+  expect(reads).toEqual([]);
+  expect(reader.read_warning_summary()).toEqual({ total_count: 0, entries: [] });
+  texts.set(1, { src: "HP", dst: "生命值", name_src: null, name_dst: null });
+  expect(reader.read_items_by_row_ids({ row_ids: ["1"] })).toMatchObject([
+    { item_id: 1, dst: "生命值" },
+  ]);
+});
+
+it("响应正文、姓名与评估证据隔离消费者修改", () => {
+  const reader = createProofreadingReader();
+  const synced = sync_full(reader, {
+    projectId: "isolation.lg",
+    revisions: { files: 1, items: 1, quality: 1, proofreading: 0 },
+    total_item_count: 1,
+    quality: create_quality(),
+    processingConfig: create_processing_config(),
+    upsertItems: [
+      create_item({
+        item_id: 1,
+        src: "HP",
+        dst: "HP",
+        status: "PROCESSED",
+        name_src: ["角色", "旁白"],
+        name_dst: ["Role", "Narration"],
+      }),
+    ],
+  });
+  const view = reader.read_list_view({
+    filters: synced.defaultFilters,
+    keyword: "",
+    scope: "all",
+    is_regex: false,
+    sort_state: null,
+  });
+  const first = view.window_rows[0];
+  expect(first?.kind).toBe("item");
+  if (first?.kind !== "item") throw new Error("expected item row");
+  const expected_applications = structuredClone(first.item.glossary_applications);
+  expect(expected_applications.length).toBeGreaterThan(0);
+
+  (first.item.name_src as string[])[0] = "查看修改";
+  first.item.glossary_applications[0]!.fields[0]!.applied = false;
+  const again = reader.read_items_by_row_ids({ row_ids: ["1"] });
+  expect(again[0]?.name_src).toEqual(["角色", "旁白"]);
+  expect(again[0]?.glossary_applications).toEqual(expected_applications);
 });

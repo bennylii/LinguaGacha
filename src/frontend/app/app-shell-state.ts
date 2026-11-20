@@ -1,6 +1,7 @@
 import type { GithubReleaseUpdate } from "@frontend/app/desktop/desktop-api";
 import { DEFAULT_ROUTE_ID } from "@frontend/app/navigation/schema";
 import type { RouteId } from "@frontend/app/navigation/types";
+import type { RuntimeActivityOwner } from "@shared/runtime-activity";
 
 export type UpdateDialogState =
   | { phase: "idle" }
@@ -12,7 +13,7 @@ export type UpdateDialogState =
 
 type ProjectSessionStatus = "idle" | "warming" | "ready";
 type AppTranslator = (
-  key: "app.action.confirm" | "app.update.launching" | "app.update.restart_confirm",
+  key: "app.update.action" | "app.update.launching" | "app.update.restart_confirm",
 ) => string;
 
 // 无项目时允许点击并记录目标，加载完成后恢复访问。
@@ -30,6 +31,7 @@ const PROJECT_LOADED_ONLY_ROUTE_IDS: ReadonlySet<RouteId> = new Set([
   "post-translation-replacement",
   "custom-prompt",
   "laboratory",
+  "remote",
 ]);
 
 /** 识别需要项目会话才能进入的路由。 */
@@ -63,7 +65,7 @@ export function format_update_progress_label(progress_percent: number): string {
 }
 
 /** 由更新阶段选择主操作文案。 */
-export function resolve_update_confirm_label(state: UpdateDialogState, t: AppTranslator): string {
+export function resolve_update_action_label(state: UpdateDialogState, t: AppTranslator): string {
   if (state.phase === "ready_to_restart") {
     return t("app.update.restart_confirm");
   }
@@ -74,7 +76,7 @@ export function resolve_update_confirm_label(state: UpdateDialogState, t: AppTra
     return t("app.update.launching");
   }
 
-  return t("app.action.confirm");
+  return t("app.update.action");
 }
 
 /** 将替换功能分组解析为默认可访问页面。 */
@@ -83,6 +85,17 @@ export function resolve_selectable_route(route_id: RouteId): RouteId {
     return "pre-translation-replacement";
   }
   return route_id;
+}
+
+/**
+ * 新建工程入口：空窗口直接进入工程主页；已加载工程或运行占用非空闲时改开独立窗口。
+ * 当前窗口的工程与运行租约在后者中保持不动，新建写入由新窗口的独立后端承担。
+ */
+export function resolve_create_project_action(args: {
+  project_loaded: boolean;
+  runtime_owner: RuntimeActivityOwner | null;
+}): "navigate" | "new_window" {
+  return !args.project_loaded && args.runtime_owner === null ? "navigate" : "new_window";
 }
 
 /** 按项目加载与准备状态计算可用入口。 */

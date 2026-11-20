@@ -1,0 +1,1068 @@
+# 大工程内存与 SQLite 查询迁移计划
+
+> 更新：2026-11-14。状态：`Q0a` 冻结、小/中/大样本摸底及 `Q1` 单点实现、一对 T1 机制检查已完成；`Q1` 已按决定 C 收口为未证实收益的研究起点，`Q2a` 设计已接受，`Q2b` 最小责任分离已实现、排序单列瞬态已修正并通过定向验证；`Q2c` 评估后暂缓；`Q3` 只读设计门已交付并收口（`D3` 裁决 A、`D1`/`D2`/`D4`/`D5`/`D6` 与预算已冻结），并另行授权完成 `Q3` 小样本机制实现（测试自有 SQLite 文件、不接生产 reader）：机制模块 + `23` 项小样本测试 + `7` 文件 `98` 项定向回归，`typecheck`/`lint`/`check`/格式化检查通过；审查发现的事务收尾、文件所有权、会话/代身份、代预算、WAL 观察与关闭重试缺口已修复；`D6` 已用 Q0d `917,793` 行导出完成两代真实磁盘校准，回填 `448 MiB` 绝对上限并新增超限关闭/删库/`file.io_failed` 回归，`Q3` 机制阶段收口；`Q4` 只读设计门及审阅后的契约补充已交付（2026-11-13），架构/生命周期原则以候选记录、未整体冻结七项；`Q4a` 小样本机制实现已完成（共享语义核心 + 测试自有 SQLite 的 schema v2 查询适配器）；schema v2 首轮用文本结构在两代磁盘上校准（`994,344,960` 字节主库、`309,902,312` 字节 WAL），暴露出提交期整代重写的写入浪费；随后裁决 `Q4-D2a`—`Q4-D2c`（WAL 沿用 `64 MiB` 预留且提交不整代重写、文本列改整数代理键、结果不内联只改整数键）；2026-11-14 按裁决完成整数键重构（适配器测试 `6` → `8` 项、`4` 文件 `41` 项定向回归，`typecheck`/`lint`/`check`/格式化检查通过），重新校准两代主库 `335,638,528` 字节、WAL 高水位 `8,343,032` 字节，固定状态样本提交各只改 `1` 行，冻结公式候选为 `448 MiB`、实测 WAL 口径为 `384 MiB`；随后只读审查发现扩展状态部分重编号、失败事务内存键未回滚、比较器相等路径秩拆分与全扩展状态提交整代重写四类缺陷，已按修复计划改为状态身份键/排序秩分离、事务快照回滚、路径秩按比较器相等分组及码表级排序秩更新，适配器测试 `8` → `12` 项、`4` 文件 `45` 项定向回归通过，复测两代主库高水位 `335,642,624` 字节、WAL `8,343,032` 字节且提交不更新正文行，最终上限仍未冻结；2026-11-14 又按单独授权完成 `Q4b` 测试自有 SQLite 视图成员实现（`query_view`/`query_view_member`/`query_view_state`、窗口/行范围/行索引/锚点、分批候选、短事务发布、内容/页面增量、页面删除重编号、结构失效与分批回收），适配器测试 `12` → `15` 项、`4` 文件 `48` 项定向回归通过；按同一冻结公式完成两代 `917,793` 行、每代一个完整视图的磁盘校准，主库高水位 `422,555,648` 字节、WAL `8,240,032` 字节、SHM `32,768` 字节，冻结公式候选升至 `512 MiB`、实测 WAL 口径仍为 `448 MiB`，schema v2 上限未冻结、`Q3` v1 `448 MiB` 仍为当前冻结值；2026-11-14 再按单独授权完成 `Q4c` 测试自有 SQLite 的文字搜索与 `src`/`dst` 正文排序：复用共享 matcher 与 `Intl.Collator`、有界扫描、按视图隔离的 TEMP 运行表、多轮归并及取消/内容版本/正文缺源守卫，适配器测试 `15` → `23` 项、`4` 文件 `56` 项定向回归，`typecheck`/`lint`/`check`/格式化检查通过；随后按单独授权用 `PRAGMA temp_store_directory` 实测 TEMP 文件，并完成 Q0d `917,793` 行大样本校准：全量 `src` 升序、`dst` 降序、原文搜索与搜索+排序均与独立预期一致，TEMP 峰值 `267,981,932` 字节（`255.57 MiB`）；随后又授权完成单次组合校准，同时保留两代行、两个完整视图与全量 `src` 排序 TEMP，合计峰值 `690,705,872` 字节（`658.71 MiB`），冻结公式含 TEMP 为 `757,802,344` 字节（`722.70 MiB`）→ `768 MiB`、实测 WAL 口径 → `704 MiB`，均未冻结；组合校准同时把 FIFO 归并的最低工作区行数修正为 `1,704,514`（原均衡层级估算 `1,048,865` 偏低）。`Q4d` 生产接线已实现并通过定向验证，`Q5`—`Q6` 尚未开始。2026-11-14 用户裁决 schema v2 绝对磁盘上限为 `768 MiB`（`805,306,368` 字节，冻结公式含 TEMP 的取整值），并授权完成 `Q4d` 生产接线（实现见「Q4d 生产接线实现」）；正式验收协议尚未冻结。
+>
+> 已完成的机制阶段为另行授权的 `Q3` 小样本实现与 `D6` 校准：新增 `src/backend/database/proofreading-query-cache.ts` 机制模块与其测试，使用测试自有临时 SQLite 文件验证存放/身份/发布/增量/清理/取消协议，并修复审查发现的清理、事务、身份、代预算、WAL 与关闭重试缺口；随后用 Q0d 冷 T2 导出完成两代 `917,793` 行真实磁盘写入校准，回填绝对上限并补超限行为。`npm run check` 分层规则禁止 `src/backend/cache/` 直接 `import "node:sqlite"`，故 SQLite 连接生命周期落在 `database/` 白名单边界，磁盘 IO 经 `NativeFs`。不接生产 reader、不改 `ItemCache`/现有缓存链路、不构建/不启动应用/不跑性能/真实模型/远端/安装替换、不暂存、提交或推送。校准证据见 `C:\Users\bennyli\AppData\Local\Temp\opencode\lg-memory-query-q3-d6-calibration-20261113-01`。
+>
+> `Q4a` 实现轮完成用户单独授权的共享语义核心与测试自有 SQLite 的 schema v2 查询适配器，reader 与适配器共用筛选、自然序、计数和面板语义；适配器仅被测试引用，不接生产、不删除 `item_by_id`。该轮不跑大样本校准/构建/应用/性能。随后单独授权的两轮磁盘校准见「Q4a schema v2 文本结构磁盘校准」与「Q4a 整数键实现与重新校准」：第一轮文本结构暴露出提交期整代重写，第二轮整数键结构消除了正文行整代重写；修复轮进一步把扩展状态排序限制在 `query_status` 码表，并复测两代磁盘高水位。随后单独授权的 `Q4b` 轮完成测试自有 SQLite 的视图成员生命周期、窗口/行范围/行索引/锚点、增量保留与失效回收，并把 `view_member` 纳入同一公式重新校准两代磁盘，见「Q4b 视图成员实现与磁盘校准」。其后单独授权的 `Q4c` 轮完成文字搜索与 `src`/`dst` 正文排序的候选缩小、有界扫描、TEMP 运行表和多轮归并，见「Q4c 文本搜索与正文排序实现」；随后的 `Q4c` 校准轮用专用 `PRAGMA temp_store_directory` 实测 TEMP 文件，并在 Q0d `917,793` 行上验证全量正文排序、搜索与组合查询，见「Q4c 大样本 TEMP 校准」；最后的组合校准轮在同一次测试自有 SQLite 运行中同时保留两代行、两个完整视图与全量 `src` 排序 TEMP，闭合了 Q4b 主库与 Q4c TEMP 只能事后复合的缺口，并把归并工作区下限修正为 FIFO 队列口径，见「Q4c 两代 + 两视图 + 全量正文排序组合校准」。
+
+## 1. 目标、边界与历史证据
+
+目标是降低大工程的长期内存占用，同时保持当前查询、编辑、校对、导出和任务行为。优先消除重复持有，再把适合的查询移交 SQLite；不是为了降低 JS 堆而把等量占用转到原生内存、另一个进程或每次操作的全量重算。
+
+- 保留 SQLite 和 `.lg` 作为工程事实的唯一权威来源。磁盘上的可重建查询投影不是第二个事实写入口。
+- 目标形态是“唯一正文读取入口 + 独立评估结果 + 磁盘查询索引 + 有预算的热数据”。唯一权威来源不禁止可重建磁盘投影，但禁止长期维护两套完整 JS 正文镜像。
+- 不预先承诺减少多少 MiB。原型容量、JS 堆、进程私有提交、工作集分别报告，不能互相替代。
+- 首轮不换数据库、不换语言、不引入压缩、SAB、FTS 或新的全文匹配引擎。它们不是本方案的必要条件。
+- 首轮不修改内置产品技能及其脚本，不恢复旧 P2，不默认启动旧 P4/P5。工作区脚本自己的全量加载作为独立影响记录，不借本计划自动扩大维护范围。
+- 不改变公开 API/SSE 字段、工作区 JSONL 形状、选择范围、排序规则及写入授权。内部同步端口改异步时，应更新直接调用者，而不是建立永久的双实现兼容层。
+
+历史关系：现有 [PLAN.md](PLAN.md) 和其中引用的 P1/P2 归档保持原样。本文件使用 `Q0`—`Q6` 编号，不改写旧验收结果或旧门槛。P1 留在新基线中；旧列式实验未证明产品收益，不等于本方案已被证伪。约 `+135 MiB` 的历史私有提交增量仍未在产品 isolate 内定量归因，不将“V8 保留页”写成已确认原因，也不将消除它作为本方案的既定收益。
+
+固定基线 `U0` 是 `Q0a` 冻结的整个脏工作区，而非纯 `HEAD`，也不是以后不断变化的当前工作区。冻结时 `HEAD` 为 `6210aee0ff07f35a35e43ccd27ad82bbf94c4d0c`，分支为 `feat/agent-proofreading-auto-resume`；已有其他任务改动和未跟踪的 `compute-worker-integration.test.ts` 均须保留。当前工作区已有 `Q1` 与 `Q2b` 候选，不能重新命名为已通过的 `U0`。未来执行前重新清点，明确相对 `U0` 的任务差异与无关差异，配对两侧包含相同的无关改动。
+
+**授权门：** 先前分别授权的冻结、摸底、单点实现、隔离构建、驱动修正、完整重跑及汇总/清理已经执行；其后另获授权执行 `Q2b` 实现、排序单列瞬态修正、定向验证、`Q3` 只读设计门交付、`D3` 阶段边界裁决、`D1`/`D2`/`D4`/`D5`/`D6` 与预算冻结、`Q3` 小样本机制实现（测试自有 SQLite 文件、不接生产 reader）及 `D6` 校准。2026-11-13 的 `Q4` 只读设计门及审阅后的契约补充仅授权盘点、设计与计划修改，不改产品代码、不创建 SQLite、不运行测试/应用/性能，也不等于 `Q4` 原则冻结或 `Q4a` 实施授权。其后用户单独授权 `Q4a` 小样本实现（测试自有 SQLite、不接生产），该授权不覆盖 `Q4b`—`Q4d`、`Q4` 原则冻结或 schema/预算冻结；随后又单独授权并完成 `Q4a` schema v2 两代磁盘校准（Q0d `917,793` 行，测试自有 SQLite），该校准不覆盖 `Q4b`、生产接线或最终上限冻结；2026-11-13 又基于该读数裁决 `Q4-D2a`—`Q4-D2c` 的三项结构方向，该轮裁决只写入本计划、不含代码实施或重新校准；2026-11-14 用户单独授权并完成「schema v2 整数键重构与重新校准」（测试自有 SQLite、只改 `proofreading-query-adapter` 与其测试、随后重新校准），该授权仍不覆盖 `Q4b`—`Q4d`、生产接线、最终上限冻结或其他阶段；同日用户批准并执行该轮只读审查发现的四类缺陷修复（仍限测试自有 SQLite、适配器与其测试、复测两代磁盘），该授权同样不覆盖 `Q4b`—`Q4d`、生产接线或上限冻结；同日用户另行授权并完成 `Q4b` 测试自有 SQLite 的视图成员、窗口、行范围、行索引、锚点与生命周期验证，以及按同一冻结公式的磁盘校准（不接生产 reader、不改 `ItemCache`、不构建/启动应用、不跑性能/真实模型/远端），该授权不覆盖 `Q4c`—`Q4d`、生产接线或 schema v2 上限冻结。随后用户又单独授权并完成 `Q4c` 测试自有 SQLite 的文字搜索与正文排序（共享 matcher/`Intl.Collator`、分块 TEMP 运行表、多轮归并、取消/内容版本/正文缺源守卫与工作区上限；不接生产 reader、不改 `ItemCache`、不构建/启动应用、不跑性能/真实模型/远端），该授权同样不覆盖 `Q4d`、生产接线或 schema v2 上限冻结；其后用户继续单独授权并完成 `Q4c` 的 TEMP 文件峰值与 Q0d `917,793` 行大样本校准（专用 `PRAGMA temp_store_directory`、显式提高机制工作区行上限、只读 Q0d 导出并写测试自有 SQLite；仍不接生产 reader、不构建/启动应用、不跑性能/真实模型/远端），该校准不覆盖 `Q4d`、生产接线或 schema v2 上限冻结。其后用户又单独授权并完成 `Q4c` 两代行 + 两完整视图 + 全量 `src` 排序 TEMP 的组合校准（同一次测试自有 SQLite 运行、专用 TEMP 目录、`10ms` 组合采样；仍不接生产 reader、不改 `ItemCache`、不构建/启动应用、不跑性能/真实模型/远端），该组合校准同样不覆盖 `Q4d`、生产接线或 schema v2 上限冻结。2026-11-14 用户裁决 schema v2 绝对磁盘上限为 `768 MiB`，并单独授权 `Q4d` 生产接线（`ProofreadingCache`/`CacheManager`、`AppPathService` 会话根、崩溃残留回收、`state = unavailable`、错误映射与资源清理，并在行为门通过后移除 `item_by_id`/`natural_row_ids`/生产视图数组）；该授权不覆盖 `Q5`—`Q6`、`Q3` v1 数值改写、构建/应用/性能/真实模型/远端或提交推送。后续按决策分类确认原则与候选验证范围，不要求先冻结未经验证的 schema/索引或预算；生产接线、应用运行、性能采集、`Q2c` 和候选保留决定均不自动获授权。每阶段交付审阅后再决定是否继续；提交、推送、真实模型、安装替换始终单独确认。
+
+### 1.1 当前证据索引与结论边界
+
+下表目录均位于 `C:\Users\bennyli\AppData\Local\Temp\opencode`。目录名、运行身份和原始文件共同定位证据，不把归档内当时的“下一步”或“等待审阅”视为本次状态。
+
+|证据目录|已完成内容与权威入口|限制|
+|---|---|---|
+|`lg-memory-query-q0a-20261109-01`|`U0` 快照、消费者清单、契约矩阵与驱动规格；`README.md`、`manifests/worktree-files.json`|冻结身份不是产品收益证明|
+|`lg-memory-query-q0b-20261109-01`|`2,000` 行真实应用及语义夹具预检；`README.md`、各运行请求/结果|已有连续变更、重建/失效、质量统计及热/冷工作区的部分覆盖，不是完整正式矩阵|
+|`lg-memory-query-q0c-20261109-01`|`100,000` 行 T1、冷 T2 单轮摸底；`README.md`|没有跨轮噪声或大样本连续操作结论|
+|`lg-memory-query-q0d-20261109-01`|`917,793` 行 T1、冷 T2 历史摸底；`docs/NEXT-STEP.md` 记录当时提出的 Q1 单点和保存问题|历史参照，不能直接与后来的候选作正式配对|
+|`lg-memory-query-q1-20261109-01`|Q1 隔离构建、原始运行与失败归档；`README.md`、`builds/build-a.json`、`failed-runs/`|已由新根取代汇总角色，原始失败和构建证据不改写|
+|`lg-memory-query-q1-20261110-02`|修正短 `fp` 门禁后的完整重跑；`summary/results.json`、`summary/sampling.json`、`cleanup.json`|本次 Q1 运行与汇总入口，不是正式 A/B 验收|
+|`lg-memory-query-q4b-view-calibration-20261114-01`|`Q4b` 两代 `917,793` 行 + 每代完整视图磁盘校准；`summary.json`、`readings.jsonl`、`calibration.test.ts.txt`、`README.md`|校准测试运行后已移除；只证明测试自有 SQLite 的结构与磁盘高水位，不代表生产接线、性能或正式验收|
+|`lg-memory-query-q4c-text-calibration-20261114-01`|`Q4c` 单代 `917,793` 行全量 `src`/`dst` 正文排序、原文搜索、搜索+排序与 TEMP 文件高水位校准；`summary.json`、`readings.jsonl`、`calibration.test.ts.txt`、`README.md`、`attempt-01-filtered-454337/`、`attempt-02-all-outcomes-1m/`|校准测试运行后已移除；单代四视图结构不能直接替代 Q4b 两代主库口径，TEMP 瞬时采样间隔 `10ms`，不代表生产接线、性能或正式验收；其中按均衡层级估算的归并下限已被组合校准更正|
+|`lg-memory-query-q4c-two-generation-calibration-20261114-01`|`Q4c` 同一次运行内两代 `917,793` 行 + 两个完整自然序视图 + 全量 `src` 排序 TEMP 的组合校准；`summary.json`、`readings.jsonl`、`calibration.test.ts.txt`、`README.md`、`combined-monitor.mjs`、`merge-analysis.mjs`、`merge-analysis.json`、`attempt-01-summary-after-close/`|校准测试运行后已移除；只证明测试自有 SQLite 的单次组合结构与磁盘高水位，第三个视图在首个成员处取消，不覆盖并发、worker 正文传输、生产接线、性能或正式验收|
+
+新 Q1 根的 `preflight-02`、`t1-a-02`、`t1-b-02`、`cold-t2-02` 成功门分别为 `7/7`、`22/22`、`22/22`、`21/21`；`analyze.mjs`、`summarize.mjs`、`cleanup.mjs` 均通过且无失败项。这里的“通过”仅指对应驱动门和记录，不代表第 3、7 节全矩阵已通过。
+
+**本轮角色固定为 A = Q1 候选、B = 冻结参考构建**，不是按通常习惯猜测 A 为基线；构建身份见新根 `builds/a/app`、`builds/b/app` 及身份记录。以下仅抄录单轮观察值：
+
+|T1 指标|A：Q1 候选|B：参考|可以得出的结论|
+|---|---|---|---|
+|首次评估|`94,658 ms`|`88,675 ms`|A 约慢 `6.75%`，收益或回归均待重复验证|
+|首次保存|`7,127 ms`|`7,245 ms`|不能归因于投影顺序，仍属独立问题|
+|终态树私有提交中位数|`1,285.08 MiB`|`1,262.13 MiB`|A 高约 `1.82%`，未证明稳态下降|
+|树私有提交观测峰值|`1,780.81 MiB`|`1,993.18 MiB`|A 低约 `10.65%`，不是完整进程树峰值验收|
+
+仍须保留的限制：
+
+- `cold-t2-02` 使用 B 的 `builds/b/app`，只绑定同根 `t1-b-02`；`workspace` 为 `159,515 ms`，内容、ID、计数、警告和 reset 一致。这证明参考构建的驱动/输出检查，不是 Q1 候选的冷 T2 对照；候选冷 T2 和热工作区尚无本轮配对。
+- T1 每侧仅 `36` 次混合热查询，每动作 `6` 次；窗口 p95 为 A `7 ms`、B `17 ms`。混合 p95 的 `170/281 ms` 不能代替各动作门槛，不能据此宣称筛选、全文搜索或排序均已验收。
+- 树采样实际约 `1.24–1.29 s`；短寿命脚本宿主的 `scriptChildren.dataRows` 为 `0`。`summary/sampling.json` 通过不等于短宿主或所有短峰值被覆盖，完整进程树峰值仍未决。
+- `summary/results.json` 的 `environment` 是空数组，`summary/` 无 `environment-*.json`。汇总中的环境文件说明是模板文字，不是本轮环境证据，不能用旧轮环境补作本轮采集。
+- `44/44` 是隔离驱动反例测试。产品测试源码已有新增断言，但运行记录须另行逐项核对，不能将驱动通过扩大为产品语义全矩阵通过。新旧根结果不合并充当正式重复。
+
+`fp` 是 `4` 字符 base36 短冲突令牌，不是唯一 ID。新根仅保留 `fingerprintPresent` 成功门，重复数量作诊断；真正的完整性与唯一性由 entry/extra 的 `item_id` 等检查证明。旧根误判和启动期后端/网络失败均保留原证据，不改写成成功。
+
+本次修改会改变本计划相对冻结快照的字节身份；旧 `cleanup.json` 只证明其记录时的工作区一致性，不证明本次修改后的工作区仍与旧快照相同。后续另建新快照，不重写旧锁、旧清理记录、夹具、驱动或原始 JSON。
+
+## 2. 已确认的责任入口与隐藏依赖
+
+以下是源码与只读归档核对所得事实，不是新的产品内存测量；执行时应按符号复核。
+
+|责任入口|当前行为|计划影响|
+|---|---|---|
+|[ProjectDatabaseAccess](src/backend/database/project-database-access.ts) 的 `read_all_items`|`SELECT id, data FROM items ORDER BY id` 后 `.all()`、解析 JSON|加载峰值与有界读取入口|
+|[ProjectDataReader](src/backend/project/project-data-reader.ts) 的 `read_snapshot` / `read_items`|产生全量规范条目数组|最后移除加载期全量正文契约|
+|[CacheManager](src/backend/cache/cache-manager.ts) / [ItemCache](src/backend/cache/item-cache.ts)|仍安装全量 `Map<number, ProjectItemPublicRecord>`；`readBatches` 已改为同步投影后深克隆，预算仍序列化完整记录|Q1 改复制目标，不改正文拥有权与常驻模型|
+|[ProofreadingCache](src/backend/cache/proofreading-cache.ts) 的 `build_full` / `read_sync_batches` / `to_runtime_item`|将校对投影传给 `readBatches`，先解释姓名/内部路径再丢弃无关字段；同步身份及取消守卫保持|复核完整/增量投影一致性；后续正文读取适配器的组合入口|
+|[ComputeWorkerClient](src/backend/worker/compute-worker-client.ts)|`postMessage` 跨线程传输；P1 保持单批背压和作业 FIFO|保留线程隔离、取消与结算屏障|
+|[proofreading-reader.ts](src/shared/proofreading/proofreading-reader.ts) 的 `begin_evaluated_full`|批次只把定位、状态和评估事实写入 `item_by_id`；正文经窄源端口按需读取|正文与评估结果已拆分，常驻状态不再保留第二份完整正文|
+|同文件的 `upsert_runtime_item_in_state` / `apply_counter_delta`|只读取上一代常驻评估记录扣旧计数，再评估新条目、加新计数；不读取旧正文|旧计数贡献已独立；后续紧凑化仍须保留同一去重与失效语义|
+|同文件的 `resolve_proofreading_rows` / `create_list_view_cache`|遍历、筛选、排序；缓存完整 ID 顺序与反向 `Map`|数据库查询与磁盘视图成员索引|
+|[list.ts](src/shared/proofreading/list.ts) / [text-pattern.ts](src/shared/text/text-pattern.ts)|`Intl.Collator("zh-Hans-CN")` 排序；共享字面量和 JS 正则语义|不能直接换成 SQLite 默认排序、`LIKE` 或分词搜索|
+|[project-summary-service.ts](src/backend/project/project-summary-service.ts)|为工作台分组和统计复制全部条目|优先改为聚合与轻量查询|
+|[workspace/service.ts](src/backend/agent/workspace/service.ts)|复制并排序完整条目，跨警告查询和写盘持有；预演也读取完整条目|有界快照导出、预演读取范围|
+|[quality-rule-statistics-cache.ts](src/backend/cache/quality-rule-statistics-cache.ts)|`readItems()` 后生成全量文本组再送 worker|批次统计与结果聚合，不与旧 P2 混为一谈|
+|[batch-translation-project-store.ts](src/backend/batch-translation/batch-translation-project-store.ts) / [batch-translation-runner.ts](src/backend/batch-translation/core/batch-translation-runner.ts)|任务启动深克隆全部条目，再准备目标、规划和上下文|迁移缓存前必须检查任务快照、上下文与规划存活期|
+|[ProjectWriteStore](src/backend/project/project-write-store.ts) 的 `read_item_scope_records`|缓存重复组范围不可用或修订不匹配时回读全表|删除 `ItemCache` 前先替代该范围查询，避免每次保存全表读取|
+|[project-committed-change.ts](src/backend/project/project-committed-change.ts)|完整替换事件携带全部规范记录|最后调整内部提交载荷，公开事件契约保持不变|
+|[project-lifecycle-service.ts](src/backend/project/project-lifecycle-service.ts)|打开事务内还做预过滤对齐、重复协调与统计|不能只改 `.all()` 就宣称打开工程已经有界|
+|[database-operations.ts](src/backend/database/database-operations.ts)|同工程排队；访问句柄只在批次有效；每批结束关闭连接|有界游标不能跨作用域复用，连接与长查询调度须单独验证|
+|[translation-file-generation-service.ts](src/backend/file/translation-file-generation-service.ts) 的 `read_project_items`|读全表后生成完整 `Item[]`，再补重复组译文|译文生成的瞬态峰值；不能与工作区 JSONL 导出混称同一负载|
+|[workspace-submission-service.ts](src/backend/remote/workspace-submission-service.ts) 的 `read_asset_items` / [novel-source-service.ts](src/backend/remote/novel-source-service.ts)|存在读全表后按资产处理的路径|记录按资产投影的候选，不为测量实际上传或访问远端|
+|[project-content-service.ts](src/backend/project/project-content-service.ts) / [project-migrations.ts](src/backend/migration/project-migrations.ts) 及其迁移操作|内容变更及部分打开期迁移读取完整条目|区分普通热查询、显式批量操作与一次性迁移，避免漏计或混测|
+
+补充：`read_project_preview` 当前虽只读取状态，仍会 `.all()` 生成全量状态数组；不能把它描述为已经只返回 SQL 计数。`ItemCache.replace` 的浅复制不等于复制全部字符串；各容器独立成本仍待测。
+
+当前复制链为“完整记录 → 完整 `JSON.stringify` 预算估算 → 同步 `to_runtime_item` 投影 → 投影结果 `structuredClone` → worker 消息克隆 → 后端投影与评估进入 reader”。Q1 未消除完整序列化、投影隔离或跨线程克隆。`ItemCache.readItem` 仍只做顶层浅复制；`Q2b` 在源适配器归一化姓名并在响应边界 `structuredClone`，但不把浅复制本身当作嵌套隔离已成立的依据。
+
+首次保存约 `8 秒` 仍未归因：`ItemCache.readWriteScope` 的首次全表重复组构建、`ProjectWriteStore.read_item_scope_records` 的修订不匹配全表回读只是候选路径，尚无实际命中及分段耗时证据。本次不诊断、不提前预热；若另行授权，分开比较首次/后续保存、数据库事务和提交后同步，不能把该问题归入 Q1 的预期收益。
+
+`Q0a` 的消费者清单按“会话常驻”“单次操作瞬态”“条件性迁移/批量操作”分类，记录拥有者、字段、数量级、复制边界、释放点和受影响契约。仅使用 `CacheReadPort` 的小型规则、提示词或语言读口不等于持有全量正文；清单不自动授权重构每个消费者。
+
+## 3. 必须守住的行为
+
+依据现有实现及相邻测试，以下是迁移的硬门槛：
+
+1. 正文、评估、计数与响应修订一致。规则、语言、格式上下文、工程世代变化后，迟到结果不得发布。
+2. 新评估完整成功后才发布。失败、取消或缺批不能破坏旧完整结果，也不能暴露半状态；失效后查询仍按现有同步责任等待或报告错误。
+3. 普通条目增量更新当前窗口内容，但保留该视图的成员与顺序；用户重新查询才重新筛选和排序。结构变化、完整同步及相关文件归属变化按原语义撤销旧 `view_id`。
+4. `row_ids_range`、`row_index`、锚点恢复、`items_by_row_ids`、批量选择与当前视图一致。警告查询、摘要和上下文不替换 GUI 视图。
+5. 上下文遵守同文件边界、空白过滤与当前名额规则；PDF 页面身份、处置和文本条目不能混淆；容器路径与内部路径共同确定文件范围。
+6. 搜索覆盖正文和姓名，保留多关键字 OR、`NFKC`、共享 casefold、空输入与非法正则行为。非法正则在列表中提示但不裁剪结果；不可改成静默空列表。
+7. 排序保留 `Intl.Collator`、状态排序位、自然顺序兜底和混合 PDF 行规则。降序不意味着把所有自然顺序兜底一起反转。
+8. 警告摘要按条目及警告类型去重。无警告不等于无术语应用；不能丢弃健康条目的有效术语结果。姓名数组的后续格式信息和完整 `extra_field` 在详情、提交与导出中保留。
+9. `.lg` 仍经 `ProjectWriteStore` 提交，顺序为事实提交、运行态更新、公开通知。提交后查询缓存失败不能伪装成事实回滚或诱导重复写入，继续遵守 `data.committed_sync_failed` 语义。
+10. 工程卸载、切换、同路径重开、关闭与取消都等实际游标、worker、写句柄结算后清理。产品 Agent 和 GUI 不另建互相独立的质量判定逻辑。
+
+## 4. 目标架构与首版存储选择
+
+```text
+.lg：唯一工程事实；ProjectWriteStore：唯一语义写入口
+  │ 按身份、范围和修订读取
+  ├─ 有预算的正文热缓存 ───────────────→ 当前窗口、编辑器、当前任务批次
+  │
+  └─ 可重建 SQLite 查询缓存
+       ├─ 文件、顺序、状态等查询投影
+       ├─ 评估摘要、稀疏警告证据、术语应用
+       └─ 当前 view_id 的成员与 ordinal 索引
+            ↑
+       计算线程：只接收有界不可变输入，返回评估事实
+```
+
+### 4.1 推荐的首版范围
+
+- `Q3` 优先验证**每个工程会话专用的磁盘 SQLite 缓存文件**，不是 `:memory:`。正文仍以 `.lg` 为权威；查询投影和评估结果可删除重建。
+- 首版不跨应用启动复用查询缓存，不改 `.lg` schema，不加入用户工程格式兼容层。这样先验证磁盘查询缓存的可重建、发布与清理机制，避免把同路径文件替换、备份恢复后修订碰撞当作缓存命中；`Q3` 单独不降低生产内存，移除 `O(N)` 内存评估的收益由 `Q4` 迁移 reader 查询后兑现（见 `Q3` 设计门 D3）。
+- 会话内复用评估，普通增量局部更新，不因离开校对页就销毁并重算。跨启动复用、把索引永久写入 `.lg` 等另作决策，不是本计划默认附带功能。
+- `Q3` 设计门只选择一种产品存放方案，不长期同时维护 sidecar 和 `.lg` 两套实现。若会话缓存方案成本不合适，先交付证据、调整设计，而不是自动修改工程格式。
+
+### 4.2 状态拥有者与预算
+
+|状态|拥有者与寿命|约束|
+|---|---|---|
+|源条目与修订|`.lg`、`ProjectWriteStore`|查询缓存和 worker 不直接写用户事实|
+|正文热缓存|后端工程读取入口，当前会话|同时限制估算字节和条目数；不返回可变共享引用|
+|评估代与查询投影|后端会话查询缓存服务|磁盘存全量；JS 只缓存有预算的页与详情；`Q3` 先验证磁盘机制、`Q4` 迁移查询后撤除常驻 `O(N)` 评估 Map|
+|列表成员与顺序|当前 `view_id`|默认只维护现有的一个活动视图及一个待发布候选；磁盘按位置和身份双向定位|
+|批次输入、排序工作区|对应作业|字节、行数、并发数均有上限；超长单条单独处理，不截断数据|
+|页面状态与阅读位置|现有前端拥有者|不把百万行缓存搬进 renderer|
+
+预算分层冻结，不在 `Q0` 为尚未实现的组件凭空指定 MiB：
+
+|冻结时点|内容|
+|---|---|
+|`Q0`|预算对象、计量方法、超限/超长单条规则、回收时点与测量上限；保留当前 `PROOFREADING_BATCH_BUDGET` 的 `20,000` 条 / 估算 `16 MiB` 和单批在途，不借基线采集调参|
+|`Q2` 设计门|确认评估常驻与两代重叠的测量/停止上限、响应组装和临时扫描预算；仅在确有需要时新增详情热缓存并固定预算|
+|`Q3` 设计门|已冻结（2026-11-12）：阶段边界 A（Q3 验证磁盘机制、Q4 兑现内存收益）与 SQL 连接数、页缓存、WAL、结果队列、候选代、磁盘空间校准方法及降级规则；具体数值见 Q3 设计门预算表。磁盘空间绝对上限已于 2026-11-13 按该方法的 Q0d 两代校准回填 `448 MiB`，`Q3` 机制阶段收口|
+|`Q4` 设计门|只读设计门与审阅后的契约补充已交付（2026-11-13）；`Q4a` 小样本实现、两轮 schema v2 磁盘校准与审查缺陷修复/复测已执行（2026-11-14 整数键结构），`Q4-D2a`—`Q4-D2c` 已落地；`Q4b` 视图成员实现与两代磁盘校准已完成（测试自有 SQLite）；`Q4c` 文字搜索与正文排序机制已实现并通过小样本验证，随后完成 TEMP 文件峰值、Q0d `917,793` 行大样本校准与两代 + 两视图 + TEMP 组合校准；schema v2 上限已冻结 `768 MiB`，具体列/索引仍为候选；`Q4d` 生产接线已实现并通过定向验证，reader 仅保留为测试 oracle|
+|`Q5` 设计门|确认任务批次与其余消费者的具体上限，再迁移对应读口|
+
+各阶段在候选性能结果出现前固定相关预算；预算或算法调整生成新候选身份并重做适用对照，不在同一组结果里混用配置。输入 JSON 长度估算不是实际堆或原生内存的严格上界；真实占用仍须测量，超长单条单独处理并披露其峰值。内存紧张时让冷数据落盘，不创建第二套完整对象镜像。
+
+上表状态归属描述最终目标，不代表 Q2 已落盘。Q2 仍保留 `ItemCache`，先移除 reader 的第二份正文，允许必要的 `O(N)` 评估状态；既有 ID/顺序索引、筛选/排序临时结果也须单列。`Q3` 验证评估落盘与查询投影的磁盘机制（测试自有 SQLite，不接生产 reader），`Q4` 迁移 reader 查询并撤除常驻 `O(N)` 评估 Map 后才兑现生产内存收益，不能提前宣称 Q2/Q3 已解决全部 `O(N)` 占用。
+
+### 4.3 一致性、失败与清理
+
+- 会话、评估代、查询视图采用显式身份。评估身份包含工程世代、实际源修订、规则及处理配置、算法/缓存 schema 版本；不能只用路径或汇总 `projectRevision`。
+- 全量评估分批写入未发布代，校验总量、批序与身份后短事务切换活动代。候选失败只清理本代材料；旧数据的回收要等待使用者结算。
+- 分批读 `.lg` 时，采用一致快照或“每批修订校验、变化即取消重启”中的一种明确方案。不得把旧评估与最新正文拼接。默认优先验证后者，以延续 P1 的失效/背压语义；旧窗口已返回的内容可继续显示，不冒充新修订。
+- `.lg` 和缓存文件不假定存在跨文件原子提交。源提交之后缓存更新失败，标记不可用/待重建；在完整修订恢复前不返回“最新”成功响应。缓存故障与恢复失败都记录原始错误，不无说明地吞异常。
+- 磁盘满、损坏、锁超时和权限错误必须有可观察恢复。故障恢复不得回退为全量 JS 镜像来掩盖问题；也不因派生缓存错误删除用户 `.lg`。
+- 验证生成目录边界、跨实例隔离、工程关闭清理与崩溃残留回收。清理仅覆盖本缓存明确拥有的文件，不动工作区 `work`、用户材料、历史实验和其他实例。
+
+## 5. 分阶段执行与停止门
+
+每阶段交付：精确差异、行为证据、容量/性能读数、失败和未决项、继续或停止建议。正确性失败立即停止。基础阶段不要求独自达到最终节省比例，但不能凭结构更简洁就宣称产品内存改善。
+
+### Q0 — 建立可重现基线与最小评估协议
+
+目标是让后续比较可信，不是提前证明节省比例，也不是解释历史 `+135 MiB`。**状态：** `Q0a`—`Q0c` 及另获授权的 `Q0d` 大样本摸底已执行，见 §1.1；正式噪声方法、阈值与复测上限尚未冻结。以下保留分步范围和执行门作为后续复现约束，不表示本次重跑，也不把所有原定交付追认为已完成。
+
+#### Q0a — 离线冻结与契约清单
+
+**状态：** `U0`、消费者清单、契约矩阵和最小驱动规格已冻结；第 5 项的正式验收参数仍待确认，不能以快照存在代替协议冻结。
+
+**原执行范围：** 在新任务目录保存基线材料、整理清单和驱动规格；不启动应用、不构建、不运行测试、不打开用户工程。以下材料已经冻结，待执行的协议项与已取得结果分开记录。
+
+1. 已将当时完整工作区冻结为 `U0`。保存 `HEAD`、分支、完整 tracked diff、必要未跟踪文件和逐文件哈希；同时记录源码、测试、`builtin/`、锁文件、构建配置及运行资源身份。只保存 `git diff` 会漏掉未跟踪文件，只保存 `HEAD` 会丢失现有用户改动。后续复现读取该快照，新增快照使用新身份，不覆盖或重新定义 `U0`。
+2. 建立独立源码快照，不复制用户 `userdata/`、日志或凭据。记录实际依赖版本与依赖锁身份；若复用依赖目录联接，期间不得更新依赖，构建前后核对身份。基线不得通过联接依赖仍在变化的源码或构建输出。
+3. 完成第 2 节消费者分类及数据拥有关系图，覆盖加载、普通保存、完整提交、工作区、质量统计、批量规划及条件性全表操作。标出 `O(N)` 常驻和 `O(N)` 瞬态，区分共享引用、浅复制、深复制和跨线程克隆，不凭容器数量估算实际 MiB。
+4. 对照第 3、7 节建立契约矩阵：行为、公开入口、独立预期、已有测试、缺口及补齐阶段。重点冻结普通编辑保留旧视图成员/顺序、Unicode 匹配、排序兜底、证据/姓名、重复组、修订失效与提交后失败；只补真实缺口，不重写全部测试。
+5. 审阅第 6 节的操作、样本身份、采样时点、指标、超时、稳定性判定、噪声统计方法与复测上限；将最终收益门槛与各阶段机制门分开。运行版协议必须在对应采集前给出明确数值和判断方法，不能带着未决参数开始正式比较。
+
+**交付/门：** 基线清单、消费者清单、契约矩阵、最小驱动规格与授权清单。`U0` 此时是冻结源码/输入，不冒充已取得的产品性能基线；用户审阅后决定是否进入 `Q0b`。
+
+#### Q0b — 小样本真实应用预检
+
+**状态：** `2,000` 行工程与语义夹具预检已完成；历史覆盖范围和旧驱动日志限制以该根 `README.md` 为准，不扩大为 Q1 候选已复跑。
+
+**范围：** 另获授权后适配驱动、准备测试自有夹具、执行适用目标测试及启动隔离应用；默认不做诊断构建，不运行大工程。
+
+1. 从小型自有源文件准备约 `2,000` 行的真实小工程，并用更小的独立夹具覆盖语义边界。记录条目数、正文/资产体积、规则、警告/术语密度、格式与哈希；不能只按行数称为“小工程”。旧裁剪夹具的限制见 §6.1。
+2. 优先核对现有发行目录与 `U0` 的源码、构建参数和全部必要资源是否对应。仅有相同版本号、文件存在或单独的 `app.asar` 哈希不能证明对应关系；证据不足时报告缺口，另获隔离构建授权后从 `U0` 生成目录产物，不使用正在运行的安装版代替。
+3. 从历史 P3 工具复制必要的隔离启动、采样和比较能力到新目录，核对当前 HTTP、实例注册、renderer 桥与退出契约；不在旧证据目录修改或直接重跑。每轮使用唯一应用根、工程副本、用户数据、端口和输出目录；资源联接仅指向已冻结的只读产物，不能指向会被下一轮构建覆盖的目录。
+4. 校对和保存走现有 HTTP；工作区沿真实 Agent 工具路径，通过 loopback mock 固定调用 `workspace_run`，脚本仅输出固定标记，不加载全量 JSONL。只使用测试配置，不读取用户模型凭据、不请求真实模型、不增加产品测试 API；启动期额外网络/资源准备如会影响负载，必须预检并记录。
+5. 验证启动、打开、同步、列表/窗口、查询、普通保存、冷/热工作区和正常关闭。记录驱动及 renderer 的请求顺序，确认冷路径之前未触发评估；普通编辑后先用旧 `view_id` 验证内容变化与成员/顺序保留，再发新查询。首次保存可能建立重复组索引，与后续保存分开记账。
+6. 验证采样绑定、时间轴、阶段覆盖、子进程识别及本轮资源回收。先正常退出，异常时只回收本轮明确创建的进程；输出比较和大文件哈希放在应用退出后，避免比较器的内存与 IO 干扰负载。
+
+**交付/门：** 可复现的小样本结果、驱动/采样身份、正确性输出与清理记录。现有 `GuiBackendBootstrap` 测试显式使用 `in_process`，真实 compute 集成测试只覆盖其自身边界；二者不能代替真实 GUI 的内存测量。接口不符、资源缺失、路径隔离或采样不可信时停在本阶段，不靠扩大样本排障。
+
+#### Q0c — 有限规模摸底与进入实现的决定
+
+**状态：** `100,000` 行 T1/冷 T2 已完成；其后另获授权的 `917,793` 行摸底归档为 `Q0d`，不重命名或重写旧阶段。两种规模均只有量级证据，不是最终验收。
+
+**范围：** `Q0b` 通过并获运行授权后，先用 `100,000` 行样本，T1 校对和 T2 冷工作区各一轮，分别使用新进程；目的仅是确认量级、运行成本及测量能力。
+
+- 只有中样本的操作、采样与清理可信，且仍需验证规模风险时，才提请用冻结的 `917,793` 行副本对上述两个负载各做至多一轮。大样本不是默认前置，也可推迟到 `Q1` 首次配对；不在 `Q0` 运行完整 T0—T5 矩阵或正式多轮 A/B。
+- 分别记录打开、评估完成、首视图、热查询、保存、工作区完成等阶段标记，只对协议指定终态执行空闲观察，不要求每一步都等待 `60 s`。终态使用 §6.2 的操作完成时间窗，冷工作区不先构建 reader；热工作区在独立的规定场景里测，不混入冷场景。
+- 单轮只有量级信息，不能估计可靠的跨轮噪声、宣称 `20%` 收益或完成最终峰值验收。跨轮波动和配对收益留给 §6.4；相邻阶段差值也不能直接归因到某一容器。
+- 正式采集前审阅并冻结最终指标、阈值、噪声算法及复测上限；新增组件的具体预算按 §4.2 在对应设计门冻结。原计划要求在优化结果出现前确认这些参数，目前未核到冻结记录，因此 Q1 只作机制检查，不倒填为已按正式协议验收。不为获得更好结果临时调 GC、内存限制、批次或观察窗口。
+
+**交付/门：** 已采样本与未采范围、操作成本和占用量级、机制检查的准入建议；正式评估协议的未决单独记录。已完成摸底不等于完整测量能力和正式门槛均已关闭。新增规模或场景须先解决适用的驱动/采样问题并获授权，不以节省比例或历史归因完成为摸底条件；大样本之外未测的行为与格式仍保留为风险。
+
+**可选诊断分支：** 只有新的基线或后续候选出现无法由行为/进程指标解释的异常，且诊断结果会影响继续决策时，才提出独立的最小诊断范围。main、Backend Runtime、compute 的实际线程身份及各 isolate 堆采样不是 `Q0` 必做前置；不默认新增探针、生成大堆快照、主动 GC、提权 ETW 或重启已停止的 P1 归因。
+
+### Q1 — 减少无效分配，不改变常驻模型
+
+**状态：** 仅“先投影、后深克隆”单点已实现，一对代表性 T1 机制检查及参考构建冷 T2 检查已完成。用户已选择决定 C：保留为未证实收益的研究起点，不合并、不改名、不替换固定 `U0`，也不宣称 `20%` 或性能通过；本阶段不再补跑。相对 `U0` 的运行时/类型变化为 `cache-types.ts`、`item-cache.ts`、`proofreading-cache.ts`；对应测试适配为 `item-cache.test.ts`、`proofreading-cache.test.ts`、`quality-rule-statistics-cache.test.ts`、`agent/workspace/service.test.ts`。精确路径/哈希对照 Q0a 清单与 Q1 快照，不把整个脏工作区都算作 Q1。
+
+**动作与当前取舍：**
+
+- 已实现：批次先投影为校对实际需要的字段，再对小结果隔离；姓名数组与内部路径继续由原投影处理。源码测试已补复制前投影、预算、失败游标、嵌套隔离及完整/增量投影一致性断言，执行记录另核。
+- 未实施：删除“同 isolate 中提前深克隆 + `postMessage` 再克隆”。当前保留两处隔离；若未来再提候选，须独立证明拥有权，保持外部读口隔离。
+- 未实施：替代每条 `JSON.stringify` 预算估算。当前保留完整记录估算、`20,000` 条 / 估算 `16 MiB` 上限及超长单条例外，不与投影顺序同时调参。
+- 未实施：数据库流式加载，留到 `Q5` 的加载责任整体处理；迭代器仍不得跨已关闭连接作用域。
+
+**交付/门：** 嵌套隔离、背压、取消、过期游标与线程测试通过；观察分配路径、采样峰值和耗时，分配量未直接测量时不得把源码推断写成实测。先做局部机制检查，不改 SQL 查询或引入列式双表示；只有信号值得继续才按冻结上限复测。没有可复现收益的独立改动不自动保留；不要求本阶段独自达到最终 `20%` 稳态目标。
+
+**收口清单：**
+
+1. 只读核对七文件差异、复制目标与既有产品测试日志，按“已运行通过 / 仅有源码覆盖 / 仍有缺口”列出证据；缺日志不自动重跑。真实线程、格式、姓名和增量行为不能由驱动 `44/44` 替代。
+2. 将剩余动作明确标为暂不实施或另立候选，不以完成本单点宣称 Q1 所有优化均完成。记录 §1.1 的未决，不为收口自动补大样本、候选冷 T2 或完整矩阵。
+3. 提交候选决定供审阅：停止/撤出、按预先约定上限复测，或仅作为未证实收益的研究起点继续 Q2。后者不是性能通过，也不能替换固定 `U0`；Q2 若使用它，必须写明依赖及最终相对 `U0` 的累计比较。
+4. 用户确认决定后才标记 Q1 收口、授权下一阶段；任何撤出只处理本任务明确差异，不丢弃无关改动或改写旧构建。
+
+**收口决定：** C，作为未证实收益的研究起点保留。Q1 不是通过基线，不占据“上一已通过候选”角色；后续若以它为基础，累计比较仍须最终相对固定 `U0`。首次保存约 `8 秒` 仍独立未决，不归因 Q1。
+
+### Q2 — 正文与评估拆分，紧凑摘要与稀疏详情
+
+**状态与最小范围：** `Q2a` 设计已接受；`Q2b` 最小责任分离已实现并通过定向验证，排序瞬态已修正为只保留当前列字符串；`Q2c` 评估后暂缓，收益未决。暂留 `ItemCache`、当前评估器和查询语义，不引入 SQL、通用内存数据库、零复制或新的持久化事实入口。先分离责任，再决定是否值得紧凑化；不同时改存储、查询算法和位编码。
+
+#### Q2a — 只读设计门
+
+**状态：** 设计已交付并经用户接受。结论为同步窄文本端口、`source_blank`/`file_type` 常驻、`src`/`dst`/`name_src`/`name_dst` 按需读取；文本排序接受 `O(M)` 单列瞬态；精确 MiB 预算留待 Q2b 基线后冻结。
+
+先交付字段/消费者表、源读取契约、全量/增量发布时序、预算与适用测试清单。以下问题逐项有答案后，才申请实现；不能仅以“给 reader 一个 `readItem` 回调”代替设计。
+
+|设计门|必须明确的决定与证据|
+|---|---|
+|正文责任与依赖方向|reader 仅保存身份、必要索引和评估事实；通过窄源端口读取正文，在响应边界组装。端口由共享层声明、后端组合/适配，不让共享 reader 导入 `ItemCache` 或得到整个 `CacheReadPort`；逐项列出列表、搜索/排序、上下文、警告、详情所需字段及读取规模|
+|修订一致性|读取绑定工程世代、条目/规则/语言/处理配置及相关文件/PDF 修订；源已前进而评估尚未发布时，沿用等待同步或报错，不把旧评估与最新正文拼接。明确同步临界区和跨 `await` 的前后守卫；旧窗口已经显示的内容不等于允许再次混读|
+|增量旧计数|源提交可能先覆盖 `ItemCache`，因此扣旧计数只能依赖旧评估代保存的最小贡献，如旧状态分类、警告/术语贡献；不能临时从源读旧正文。定义同一条多警告/术语的去重、无效增量的失效与重建策略|
+|完整代发布与失败|保留 `begin_evaluated_full` 的批次身份、重复/缺批/总量检查；旧完整评估与候选仅重复评估状态，不再各留正文。取消、失败、迟到和切工程不能发布半代；状态切换、旧代使用者结算与清理归属明确|
+|嵌套隔离|`Readonly` 和 `ItemCache.readItem` 的顶层浅复制不足以隔离姓名数组/元数据。区分同步借读、作业持有和公开返回，定义何处投影/复制及禁止引用逃逸；修改返回值不得回流源或另一响应，不靠 worker 克隆掩盖后端别名|
+|证据与术语|独立保留非空警告证据及全部有效术语应用，包含健康条目；规则文本/字典绑定该评估代，不从最新规则补旧结果。对外 `ProofreadingEvaluation`、姓名与格式路径不变；完整 `extra_field` 仍从原详情/提交/导出责任取得|
+|扫描、预算与释放|列出常驻评估、旧/新代重叠、ID 索引及查询临时对象的数量级；不能借窄端口重新建常驻正文副本。固定 §4.2 上限与超长单条例外，说明大范围搜索/排序仍有哪些全量瞬态；失败释放源闭包、游标及候选引用，不为 Q3/Q4 临时再造通用索引框架|
+
+#### Q2b — 最小责任分离候选
+
+1. 经授权后，只拆 `ProofreadingItemRecord & ProofreadingEvaluation` 的持有责任，接通源适配器；全量和增量使用同一投影/组装规则，不改变评估算法或公开字段。必要索引和评估结构先用可读的显式类型，不急于位压缩。
+2. 按设计门维护旧计数贡献、完整代发布及响应修订。查询失效继续走已有恢复路径；不因去掉正文而令每次窗口读取触发全量评估。
+3. 先用测试自有源证明 reader 不再长期持有第二份完整正文，核对直接调用者与 §7 适用测试；不加入生产诊断 API，不仅凭字符串相等推断物理共享。
+4. 交付责任分离的独立差异、机制证据及剩余 `O(N)` 项。只有另获应用运行授权才测稳态、瞬态和耗时；性能不足时先复核持有路径，不直接推进 SQL 或紧凑化。
+
+**状态：** 已实现。运行时/类型改动为 `proofreading-types.ts`、`list.ts`、`proofreading-reader.ts`、`proofreading-cache.ts`、`cache-manager.ts`；测试改动为 `list.test.ts`、`proofreading-reader.test.ts`、`proofreading-cache.test.ts`。
+
+- reader 常驻 `ProofreadingEvaluatedRecord`，只含定位、状态、`source_blank`、警告与术语证据；正文和姓名经 `ProofreadingTextSource` 按需读取。
+- 列表窗口、上下文、警告分页和按行详情只组装实际返回的行；文本搜索扫描参与筛选的行；文本排序只在本次调用内保留当前排序列的 `O(M)` 字符串，不进入 reader 状态，也不保留完整 `ProofreadingItemText`。
+- 增量旧计数只扣常驻评估事实，不读取已被基础缓存覆盖的旧正文。完整代仍先构建候选，校验总量后切换；缺源抛 `runtime.internal_invariant`，源修订前进抛 `request.validation_failed`。
+- 生产适配器按 `projectPath` 与 `items` 修订校验源；姓名数组归一化，公开响应再 `structuredClone`，消费者修改不回流源或另一响应。
+- 定向验证：`npm run typecheck` 通过；排序瞬态修正及新增用例后，校对、缓存与 worker 入口共 `6` 文件 `75` 项定向测试通过；`npm run lint`、`npm run check` 与本任务文件格式化检查通过。
+- 仍常驻或瞬态：每条评估事实、自然顺序 `row_id` 数组、当前视图有序 `row_id` 数组、文本排序的 `O(M)` 单列字符串，以及首次加载/完整同步的既有全量输入。相应实际分配量、热查询身份复核成本、两代重叠和搜索/排序耗时尚未测量。
+- 未执行：构建、应用启动、性能采集、真实模型或远端操作。定向测试通过只证明所列行为，不构成 MiB 收益或正式验收。
+
+#### Q2c — 按证据决定紧凑化
+
+**状态：评估后暂缓，未实现。** 现有证据只能确认警告/术语证据稀疏、评估摘要不含正文，不能证明逐条评估记录的实际占用很小；Q0d 的 `7,302` 个术语应用来自 `items/warnings.jsonl` 警告导出，只覆盖有警告条目，不代表全部术语应用。按计划 `Q3` 验证磁盘评估机制、`Q4` 迁移查询后撤除常驻 `O(N)` 评估 Map、`Q4b` 已在测试自有 SQLite 将视图成员落盘、`Q5` 撤除全量正文，因此暂不投入会被替换的稠密槽、位编码或规则字典重构。若 `Q3`/`Q4` 设计不能按计划替换评估状态，或 `Q2b` 后测量显示评估状态是主要峰值，再重新提出 Q2c。未做 MiB 收益或性能结论。
+
+- 只有评估状态本身是值得处理的剩余占用，才提出紧凑摘要、稀疏警告详情和代内规则字典候选，单独冻结预算与行为测试；没有必要时明确跳过，不把所有理论优化都做一遍。
+- 非空证据稀疏存放不等于丢弃无警告条目的术语应用。规则身份、字段、片段、顺序与公开结构须可无损还原；不重新维护另一套质量逻辑。
+- 若采用稠密槽或紧凑数组，独立验证条目增删、稀疏/大主键、容量扩展及回收。数据库 `item_id` 和 PDF `row_id` 保持原身份；不能按最大主键分配数组，不能未经边界校验就压成 `Uint32Array`。
+- 预计很快会被 Q3/Q4 磁盘索引替换的结构，只做必要最小改动；若投入不合算，记录跳过理由，不设永久双表示兼容层。
+
+**交付/门：** 完整查询、证据、计数、混合 PDF、姓名、增量与旧视图行为等价；重点覆盖源先更新/评估未更新时不得混读、连续状态变化扣旧计数、规则重建失败保留旧完整代但不返回错误修订、嵌套返回值不回流，以及缺批/重复批/取消/切工程清理。证明正文责任已分离，逐项报告仍常驻及瞬态的 `O(N)` 数据；正式稳态收益按 §6 另测，不由结构改变自动通过。进入 Q3 仍须审阅单独的存储设计与授权。
+
+### Q3 — 会话 SQLite 查询缓存与分批评估落盘
+
+**状态：** `Q3` 只读设计门已交付并收口（2026-11-12）：`D3` 阶段边界已裁决 `A`（Q3 验证磁盘机制、Q4 兑现内存收益），`D1`/`D2`/`D4`/`D5`/`D6` 与预算已冻结。其后用户单独授权并执行 `Q3` 小样本机制实现（见下方「Q3 小样本实现」）：新增独立机制模块与测试自有 SQLite 文件的小样本验证，已按审查计划修复行为门缺口并通过 `23` 项小样本测试与 `7` 文件 `98` 项定向回归。`D6` 已于 2026-11-13 用 Q0d `917,793` 行导出完成两代真实磁盘校准，回填 `448 MiB` 绝对上限并补超限关闭/删库/`file.io_failed` 回归，**`Q3` 机制阶段收口**。**不接生产 reader、不构建/不启动应用/不跑性能/真实模型/远端/安装替换**。设计门本身未创建 SQLite 文件、未改产品代码、未运行应用或性能采集。下方「动作」保留为原执行范围约束，不因设计交付或冻结追认为已执行。
+
+#### Q3 设计门（只读设计）
+
+**代码事实基线**（只读盘点，均取自当前工作区）：
+
+- 驱动：`node:sqlite` 的 `DatabaseSync`（同步 API）；`package.json` 无第三方 SQLite 绑定。`ProjectDatabase`（`src/backend/database/database-operations.ts`）用 `@earendil-works/pi-durable` 的 `NodeSqliteDatabase` 仅作事务/序列化适配。
+- 连接：`.lg` 按 `path.resolve(project_path)` 串行排队（`schedule` / `queues`），**每批打开→关闭**（`use_connection` → `execute_connection` → `close_connection_record`），空闲不持连接；`connection_records` 只回收关闭失败的连接，**无连接池、无长期读事务**。
+- PRAGMA：`query_only=ON`（query 模式）、`journal_mode=WAL` + `synchronous=NORMAL`（`enable_project_writes`）、`auto_vacuum=FULL` + `VACUUM`（`apply_project_storage_mode`）；`busy_timeout` 由 `new DatabaseSync(..., { timeout: 5000 })` 传入；**无 `page_size`、无产品级 `wal_autocheckpoint`**。
+- 事务：SDK `NodeSqliteDatabase.transaction` 发 `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`；`run_in_transaction`（`src/backend/migration/database-migrations.ts`）同样用 `BEGIN IMMEDIATE`。
+- 取消：`ProjectDatabase` 公开方法不接受 `AbortSignal`；取消只在批次边界 `signal.throwIfAborted()`（如 `src/backend/project/project-translation-transfer-service.ts`）与句柄 `active`/`closed` 失效（抛 `runtime.cancelled`）处生效。**没有任何机制中断正在执行的同步 SQL**。
+- 会话身份：`CacheManager.epoch`（`src/backend/cache/cache-manager.ts`）、`ProjectSessionState.session_revision`、`ProofreadingCacheKey = { projectPath, sessionEpoch, revisions{items,quality,proofreading}, processingConfig }`（`src/backend/cache/proofreading-cache.ts`）。`snapshot().epoch` 与 `session_key = JSON.stringify([projectPath, sessionEpoch])` 是现成的会话隔离凭据。
+- 临时/会话原语：`NativeFs.make_temp_dir` / `make_dir_exclusive` / `create_file_exclusive`（`src/native/native-fs.ts`）、`random_id`（`src/shared/utils/identifier.ts`）、`AgentWorkspaceDirectories`（随机 8 位 ID + 原子占用 + `prune` 上限 20，`src/backend/agent/workspace/directories.ts`）、`AppPathService.get_user_data_path` / `get_agent_workspace_root_dir`（`src/backend/app/app-path-service.ts`）、`.${randomUUID()}.tmp` 快照模式（`project-translation-transfer-service.ts`）。**无「按工程路径 + epoch 生成会话 SQLite 文件」的现成实现**。
+- 错误：`APP_ERROR_DEFINITIONS`（`src/shared/error/app-error.ts`）中**无磁盘满/缓存损坏专用码**；可复用 `file.io_failed`、`file.invalid_structure`、`database.busy`、`runtime.internal_invariant`、`data.committed_sync_failed`、`runtime.cancelled`、`request.validation_failed`。`database_error` / `database_cleanup_error`（`src/backend/database/database-error.ts`）是存储边界统一包装。
+- 测试模板：`database-operations.test.ts` 用 `os.tmpdir()` + `mkdtempSync` → `ProjectDatabase.close()` → `fs.rmSync(..., { recursive: true, force: true })`；`:memory:` 用 `using db = new DatabaseSync(...)` 自动释放。
+- 现状：磁盘会话查询缓存在当前代码库中**完全不存在**；`src/backend/cache/` 全为内存缓存。
+
+**方案选择**（`D1`/`D2`/`D4`/`D5` 已冻结、`D3` 已裁决 A；2026-11-12。下表「推荐」列即为冻结值）：
+
+| 决策 | 推荐（已冻结值） | 依据 | 状态 |
+|---|---|---|---|
+| 存放形态 | 每工程会话专用磁盘 SQLite 文件，**不是 `:memory:`**，不与 `.lg` 同目录 | §4.1 要求磁盘文件、缓存可删重建，用于 Q3 验证磁盘发布/回收机制（非为 Q3 消除生产内存对象）；正文仍以 `.lg` 为权威；同目录会污染工程目录并混淆 `-wal`/`-shm` 副文件 | **D1 已冻结** |
+| 存放根与生命周期 | 新增 `AppPathService` 会话缓存根（如 `<data_root>/query-cache/`），每实例 `make_dir_exclusive` 随机子目录，内含 `cache.sqlite`；首版**不跨启动复用**，`clearProject`/切换/关闭时 checkpoint→close→删目录，崩溃残留由下次启动按根扫描回收（只删命名前缀匹配且不属于活跃会话的目录） | 比 `os.tmpdir()` 便于配额、跨实例隔离与「只删本缓存拥有文件」的清理边界；`AgentWorkspaceDirectories` 已有原子占用 + `prune` 范式；§4.1、§4.3 | **D1 已冻结** |
+| 连接策略 | 会话内**单一长连接**（专用文件、单后端线程同步读写），不复用 `.lg` 的每批打开/关闭 | 缓存文件为本会话独占、无跨实例写竞争；避免每批重开与关闭时 WAL checkpoint 抖动；单线程同步 API 无需并发读连接 | **D2 已冻结** |
+| 读写排队 | 沿用单一同步写入口（后端拥有者），查询读与候选写在同一连接上串行；不为读开第二个连接，也不与 `.lg` 共队列 | `DatabaseSync` 同步、单线程；`ProjectDatabase.schedule` 仅作写入侧参照 | **D2 已冻结** |
+| schema 版本 | `PRAGMA user_version` 整数（当前代码未用），**版本不符即删库重建，不做迁移兼容** | 查询缓存可删除重建、不是事实源；避免引入第二套迁移框架（现有 `database-migrations.ts` 为 `.lg` 专用） | **D4 已冻结** |
+| 错误码 | 复用现有码 + `diagnostic_context` 区分，**不新增磁盘满/损坏专用码** | 避免扩大公开错误契约；`database_error` 已保留 `sqlite_code` 与原始上下文 | **D5 已冻结** |
+| 生产接线 | Q3 只做测试自有 SQLite 文件的机制验证、不接生产 reader；Q2b 内存评估仍是唯一生产评估状态，Q4 才迁移 reader | Q3 动作 1「在测试自有 SQLite 文件中验证…这是候选 schema，不在本轮直接创建」、动作 4 全为「验证」；§4.1/§4.2 已按 D3 裁决修正为「Q3 验证磁盘机制、Q4 兑现内存收益」 | **D3 已裁决 A**（2026-11-12） |
+
+**范围与收益时点（D3 已裁决 A）**：原计划 §4.2 把「评估落盘」归 Q3、「查询有界化」归 Q4，本章交付/门又禁止「迁移 reader 后长期并存完整内存评估和磁盘评估镜像」。但当前 reader 的全部查询（`read_list_view`、`build_filter_panel`、`read_warning_page`、`read_context_items` 等）都读内存 `item_by_id` Map（Q2b 的 `ProofreadingEvaluatedRecord`）。若 Q3 在生产侧移除该 Map，所有查询立即需要改为读磁盘——那正是 Q4 的职责；若 Q3 同时保留 Map 供查询、又落盘一份，就形成被禁止的双镜像，且不降低内存。用户已裁决 **A**：Q3 交付可验证的磁盘机制、生产内存收益由 Q4 查询迁移后兑现；§4.1/§4.2/动作 4 措辞已同步修正。**结论：Q3 单独不降低生产内存占用**，不在本阶段隐含假设收益。
+
+**候选 schema**（仅设计，本轮不创建；正文不入库）：
+
+| 表 | 关键列 | 用途 |
+|---|---|---|
+| `cache_meta` | `schema_version`, `session_key`, `identity_json`, `active_generation`, `state` | 单一权威行，身份与活动代指针 |
+| `generation` | `generation_id`, `identity_json`, `state`（`building`/`active`/`retired`/`unavailable`）, `item_count`, `batch_count` | 代与发布状态；最多 1 active + 1 building |
+| `item_projection` | `generation_id`, `item_id`, `file_path`, `internal_file_path`, `row_number`, `status`, `file_type`, `source_blank`, `natural_ordinal` | 文件/状态/顺序投影，避免每次解析行 JSON（Q3 动作 2）；不含 `src`/`dst`/姓名/`extra_field` |
+| `evaluation` | `generation_id`, `item_id`, `outcome_codes`, `warning_codes`, `has_glossary_miss` | 支撑筛选与计数的紧凑摘要，一条一行；后续 Q4 若查询计划需要再评估补充标记列 |
+| `warning_detail` | `generation_id`, `item_id`, `ordinal`, `payload_json` | **稀疏**：仅非空警告证据；`payload_json` 无损还原 `ProofreadingWarning` 结构与顺序 |
+| `glossary_application` | `generation_id`, `item_id`, `ordinal`, `payload_json` | **稀疏**：仅非空术语应用；`payload_json` 无损还原 `GlossaryApplication`（含 `entry_id`/`src`/`dst`/`case_sensitive`/`fields` 的 `applied` 标记） |
+| `view_member` | `view_id`, `ordinal`, `row_id`, `generation_id` | 视图成员与 `view_id + ordinal` / `view_id + row_id` 双向定位，供 Q4b 使用；Q3 只建表与代回收清理，Q4b 已在测试自有 SQLite 的 schema v2 实现成员写入与窗口查询 |
+
+索引原则（Q3 动作 2「以实际查询计划和成本为依据，不盲目建索引」）：`item_projection` / `evaluation` 主键 `(generation_id, item_id)`；`view_member` 主键 `(view_id, ordinal)` + `(view_id, row_id)` 唯一；`status`/`file_path`/`outcome` 等筛选列**先不建二级索引**，待 Q4 用 `EXPLAIN QUERY PLAN` 与实际扫描行数决定。
+
+**发布协议**（对齐 §4.3 与现有 `begin_evaluated_full` / `commit`）：
+
+1. 建库写 `cache_meta.state = building`、创建 `generation_id = Gc`（`state = building`），`active_generation` 仍指向上一代 `Ga`（首代为空）。
+2. 复用 `ItemCache.readBatches(PROOFREADING_BATCH_BUDGET, ...)`（`20,000` 条 / 估算 `16 MiB`、单批在途）逐批读源；worker 用**同一** `createProofreadingEvaluator` 返回 `ProofreadingEvaluatedSlice`。
+3. 后端拥有者在每批 `accept` 内，于**一个短事务**把该批 `item_projection` / `evaluation` / `warning_detail` / `glossary_application` 写入 `Gc`；不攒完整 `evaluations` 数组（Q3 动作 3 背压）。每批前后复核身份（`assert_sync_current` 等价物）与批序。
+4. 全部批完成后校验总量 == `total_item_count`、批序连续无缺/重、身份一致；短事务把 `cache_meta.active_generation = Gc`、`Gc.state = active`、`Ga.state = retired`。
+5. **旧代回收等待使用者结算**：已返回的 `view_id` 对应读游标结算后才删 `Ga` 的行，不能切换即删（§4.3）。
+6. 失败/取消/迟到/切工程：只清 `Gc`（`DELETE ... WHERE generation_id = Gc`），`Ga` 保持 active，不发布半代。
+
+**增量协议**（对齐 `applyChange` / `upsert_runtime_item_in_state`）：单条 `delta` 在 `active` 代内以事务**重写该 `item_id` 的评估行 + 先删后插其稀疏详情**，旧计数贡献只从同一代 `evaluation` / `glossary_application` 读取，不回读 `.lg` 旧正文（延续 Q2b 语义）。`quality` / `project` 变化或修订倒退（`should_clear_delta_identity`）触发整代重建，不做部分失效。
+
+**取消、关闭与 WAL**（Q3 动作 5、§4.2）：
+
+- 取消点只在**批次边界**（每批写入前、发布事务前）与 `accept` 之后检查 `signal` / 身份；**同步 SQL 执行中不检查**，不假设 `AbortSignal` 能中断它。最长不可中断单元 = 单批写入（受 `20,000` 条上限约束）+ 发布事务。
+- 单批写入用 `BEGIN IMMEDIATE`…`COMMIT`，`busy_timeout` 沿用 `5000` ms；锁等待超时映射 `database.busy`，只清候选代。
+- 会话长连接须显式设 `PRAGMA wal_autocheckpoint` 并设 WAL 大小观察上限，**不用长期读事务固定 WAL**；批次/发布等边界按需观察 WAL 大小，超限时执行 `wal_checkpoint(TRUNCATE)` 并复读，关闭时同样 `wal_checkpoint(TRUNCATE)` 再 close + 删文件/空目录。
+
+**错误与恢复**（§4.3）：磁盘满/IO → `file.io_failed`（`database_error` 包装保留 `sqlite_code`）；损坏/schema 不符 → `file.invalid_structure` 或 `runtime.internal_invariant` → 删库重建；锁超时 → `database.busy`。缓存故障标记 `state = unavailable`（参照 `CacheManager.freshness = recoverable_error` 的「已提交但派生态不可用」模型）：不返回「最新」成功响应、不删 `.lg`、不回退全量 JS 正文镜像，原始错误记入 `diagnostic_context` 不吞。崩溃残留只回收本缓存拥有的 `cache.sqlite` + `-wal` + `-shm`，不动 `userdata/workspace`、工程文件、日志与其他实例。
+
+**预算（`D6` 已冻结，2026-11-12）**：以下为 Q3 实现与适用对照的固定基准，调整任意数值都生成新候选身份并重做适用对照，不借基线采集调参（§4.2）。磁盘空间一项先冻结**校准方法与超限降级规则**，再按该方法实测回填绝对 MiB；回填不改变 Q3/Q4 阶段边界。
+
+| 对象 | 冻结上限 | 说明 |
+|---|---|---|
+| SQL 连接数 | 每会话缓存文件 **1** 写连接、**0** 额外读连接 | 单线程同步 API；不与 `.lg` 排队共用 |
+| 页缓存 | `PRAGMA page_size = 4096`；`PRAGMA cache_size = -16384`（16 MiB 页缓存上限） | 与 `.lg` 默认页大小一致 |
+| WAL | `wal_autocheckpoint = 1000` 页；WAL 大小观察上限 `64 MiB` | 超限时主动 checkpoint；不用长期读事务固定 WAL |
+| 结果队列 | 单批在途 `20,000` 条 / 估算 `16 MiB`（复用 `PROOFREADING_BATCH_BUDGET`） | 不攒完整 `evaluations` 数组；worker 背压已存在 |
+| 候选代 | **最多 2 代**（1 active + 1 building），旧代结算后回收 | §4.2「一个活动视图及一个待发布候选」 |
+| 磁盘空间 | 每会话缓存文件 **`448 MiB`（`469,762,048` 字节）**，覆盖 `1 active + 1 building/retired` 两代状态 | 2026-11-13 用 Q0d `917,793` 行导出实测两代主库文件高水位 `355,450,880` 字节（含回收后 freelist），加 `64 MiB` WAL 与实测 SHM 高水位 `360,448` 字节后约 `403.3 MiB`，向上取整到 64 MiB 边界。超限时关闭连接、删除自有 `cache.sqlite`/`-wal`/`-shm` 并报 `file.io_failed`，由调用方重建；不截断正文。`view_member`/Q4 查询索引不在本次 schema 内，Q4b/Q4 增加结构时重新校准；Q4d 生产接线采用 schema v2 上限 `768 MiB`，本行 `448 MiB` 保留为 Q3 机制阶段历史基准 |
+
+**验证矩阵**（测试自有 SQLite 文件，对齐 §7.1 / Q3 动作 4）：夹具用 `os.tmpdir()` + `mkdtempSync` → `close()` → `rmSync`，`:memory:` 用 `using`（不依赖内置技能具体名称/数量/内容）。场景覆盖：建库与 `user_version`、身份不符重建、缺批/重复批/乱序批/总量不符、两代发布与切换原子性、旧代延迟回收、单条增量重写与旧计数扣减、`quality`/修订倒退整代重建、批次边界取消、磁盘满注入、文件损坏、会话切换、崩溃残留回收、同时排队任务不与写事务死锁。独立预期用显式断言或冻结的旧构建结果核对证据、计数、顺序与公开字段，不比较两个共用实现的输出。交付证据含可删/可重建/可恢复/有界结果管线与 `EXPLAIN QUERY PLAN` 扫描行数（为 Q4 索引决策备料）。
+
+**明确排除**：不改 `.lg` schema、不引入第二套迁移框架、不跨启动复用、不把正文写进缓存、不迁移 reader 查询（Q4）、不删 `ItemCache`（Q5）、不长期并存完整内存评估与磁盘评估镜像（本章交付/门，Q4 迁移后核查）、不新增磁盘满/损坏专用错误码（D5 已冻结，维持复用现有码）、不做性能/正式 A/B、不构建/不启动应用/不跑真实模型或远端。**Q3 单独不产生生产内存下降、不宣称稳态或峰值 MiB 收益**；收益按 §6 另测、由 Q4 兑现。
+
+**决策状态**：`D3` **已裁决 A**（阶段边界与收益时点：Q3 验证磁盘机制、Q4 兑现内存收益）；`D1` 存放根与生命周期、`D2` 连接/WAL 策略、`D4` schema 版本不符即重建、`D5` 错误码复用、`D6` 上表预算数值（连接数、页缓存、WAL、结果队列、候选代、磁盘空间校准方法与降级规则）**已冻结**（2026-11-12，用户确认）。磁盘空间绝对上限已于 2026-11-13 按冻结方法实测回填 `448 MiB`。冻结值是 Q3 实现与适用对照的固定基准；调整任意值生成新候选身份并重做适用对照。**冻结不等于实现授权**；已获授权的小样本实现与 `D6` 校准已完成，`Q3` 机制阶段收口。
+
+**交付/门**：本设计 + `D3` 裁决 + `D1`/`D2`/`D4`/`D5`/`D6` 冻结结论。Q3 小样本若无法证明取消/一致性/清理协议，停在本阶段、不进入产品实现；进入 Q3 实现仍须单独授权。磁盘空间绝对上限已按冻结方法用 Q0d 两代投影实测回填，校准读数与证据见「Q3 小样本实现」；未接生产 reader，生产接线与 Q4 查询迁移仍须另行授权。
+
+**动作：**
+
+1. 在测试自有 SQLite 文件中验证第 4 节的存放、身份和发布协议。设计必要的文件/行索引、评估摘要、警告详情、术语关系和视图成员表；这是候选 schema，不在本轮直接创建。
+2. 先投影文件、状态、顺序等常用字段，避免每次查询解析所有行 JSON；索引设计以实际查询计划和成本为依据，不给每个字段盲目建索引。
+3. worker 继续使用唯一评估器，分批返回事实；数据库写入由后端拥有者完成。结果写入有背压，不能为了批量插入先攒完整 `evaluations` 数组。
+4. 验证单条更新、规则重建、磁盘满、缺批、崩溃中断、缓存损坏、会话切换及同时排队的统计任务。旧完整代与候选代在**测试自有 SQLite 文件**中以磁盘两代验证发布与回收协议，不产生两代完整 JS 对象；生产 reader 仍由 Q2b 内存评估服务，Q4 迁移查询后才撤除该常驻状态（D3 裁决 A）。
+5. 明确连接和线程策略：现有“每批打开/关闭”的代价、读写排队、长扫描、锁等待、取消、关闭及 WAL 增长。不能用长期读事务无上限固定 WAL，也不能假设同步 SQL 能被 `AbortSignal` 立即中断。
+
+**交付/门：** 在小样本证明可删、可重建、可恢复和有界结果管线。生产只采用通过审阅的一种缓存方案；没有可行取消/一致性/清理协议时停在本阶段。迁移 reader 后不得长期并存完整内存评估和磁盘评估镜像。
+
+#### Q3 小样本实现（机制模块 + 测试自有 SQLite，已授权并执行）
+
+**范围与落点：** 用户单独授权的 `Q3` 小样本实现仅做**机制模块 + 测试自有 SQLite 文件的小样本验证**。新增文件：
+
+- `src/backend/database/proofreading-query-cache.ts`：自包含的 `ProofreadingQueryCache` 机制模块，构造接收 `directory`、`identity`、`native_fs`、可选 `budget` 与 `signal`。
+- `src/backend/database/proofreading-query-cache.test.ts`：`23` 项小样本测试，夹具用 `os.tmpdir()` + `mkdtempSync` 创建测试自有目录，收尾 `close()` + `rmSync`；WAL 超限场景使用只替换 `stat` 读数的测试注入口，checkpoint 仍由真实 SQLite 执行；绝对磁盘上限回归只替换主库 `stat` 读数，避免测试真写 `448 MiB`。
+
+落点原因：`npm run check` 的 `NativeFs 落点边界`/分层规则（`buildtools/check/backend-rules.mjs`）禁止 `src/backend/cache/` 直接 `import "node:sqlite"`，且禁止后端生产代码裸 `node:fs`；SQLite 连接生命周期只允许在 `database/`/`migration/` 边界。故机制模块落在 `src/backend/database/`，磁盘 IO 全部经注入的 `NativeFs`，`node:path` 合法。此为冻结功能范围内的落点调整，不改变 D1/D3 决议：模块**未**接线 `AppPathService.get_user_data_path` 或生产 `ProofreadingCache`，D1 存放根接线是未来生产工作。
+
+**实现要点（对齐冻结设计）：** `PRAGMA user_version` 版本不符、`cache_meta` 缺失或**会话身份**不符即删库重建、不做迁移兼容（D4）；确定性重建，磁盘满/IO/损坏/锁等其余异常一律包装上抛、不静默重写文件（D5，错误映射见下）。文件生命周期绑定 `session_key`，每个评估代单独保存 `identity_json`；同一会话可用新评估身份构建候选代，发布事务完成后才切换活动代与活动身份，打开既有文件时不再把评估身份等同于文件生命周期。单一长连接 `busy_timeout=5000`、`page_size=4096`、`cache_size=-16384`、`wal_autocheckpoint=1000`、`journal_size_limit=64 MiB`（D2/D6）。
+
+分代发布（`building`/`active`/`retired`）统计所有未回收代，最多 2 代且最多 1 个候选；`discard_generation` 只允许删除 `building` 代；回收旧代时在事务内一并删除 `item_projection`/`evaluation`/`warning_detail`/`glossary_application`/`view_member`。批序校验、单批 `20,000` 条/`16 MiB` 预算、批边界取消（`signal.throwIfAborted()`）、单条增量先删后插、稀疏警告/术语详情无损还原。事务入口统一覆盖 `BEGIN`/执行/`COMMIT`，按 `isTransaction` 决定是否回滚，避免磁盘满自动回滚后的二次 `ROLLBACK` 覆盖主因；锁错误在 `BEGIN` 阶段也映射 `database.busy`。
+
+WAL 在批次写入、发布、单条增量、候选丢弃和旧代回收后观察真实文件大小；超过 `64 MiB` 主动 `wal_checkpoint(TRUNCATE)` 并复读，checkpoint 忙或仍超限时有界失败，并在诊断中标记 `committed: true`。绝对磁盘上限另在相同边界检查主库 + WAL + SHM 总和；超限先 checkpoint 复读，仍超限则关闭连接、删除自有 `cache.sqlite`/`-wal`/`-shm` 并抛 `file.io_failed`（`reason = proofreading_query_cache_disk_limit_exceeded`，`committed: true`），由调用方重建。关闭先 checkpoint 再 close；checkpoint 失败不阻止关闭，close 未确认时保留可重试状态。`close_and_remove` 不再接收路径参数，只删除实例拥有的文件，最后只尝试删除空目录，不递归删除同目录材料或相邻目录。错误按 SQLite 主码映射 `file.io_failed`/`file.invalid_structure`/`database.busy`，其余经 `database_error` 保留 `sqlite_code` 与原始 `cause`。只读 `read_status`/`read_item` 供机制验证，不含视图成员写入与窗口查询（Q4b）。
+
+**验证结果（精确）：**
+
+- `npx vitest run --config buildtools/vitest/vitest.config.ts src/backend/database/proofreading-query-cache.test.ts --project node`：`23` 项全部通过（`23 passed`）。覆盖建库与 `user_version`/PRAGMA、版本不符重建、会话身份不符重建、同一会话跨修订候选发布、候选身份校验、发布失败/发布前取消/迟到批次、批次边界取消、事务执行失败整批回滚、真实磁盘满、真实锁竞争、候选唯一与含 `retired` 的两代预算、活动/旧代误删拒绝、稀疏证据无损还原、单条增量与身份切换、清理边界、checkpoint/关闭失败重试、WAL 超限成功 checkpoint/仍超限/被读事务阻塞、绝对磁盘上限超限关闭/删库/`file.io_failed`、损坏文件上抛。
+- 定向回归 `7` 文件 `98` 项通过：新测试 + `proofreading-reader.test.ts`、`proofreading-cache.test.ts`、`list.test.ts`、`cache-manager.test.ts`、`compute-worker-integration.test.ts`、`compute-worker-task.test.ts`。
+- `npm run typecheck`、`npm run lint`、`npm run check` 通过；两个任务文件经 `node buildtools/format-related-files.mjs` 格式化，并以 `--check` 复检干净。
+
+#### Q3 D6 绝对磁盘上限校准（2026-11-13，已授权并执行）
+
+**输入与边界：** 只读使用 Q0d 冷 T2 导出的 `items/entries.jsonl`（`917,793` 行，SHA-256 `299F4F53F3F2B2EA2E51A95ADCE9A897170EDAB119C38F8D316453244D00874C`）与 `items/warnings.jsonl`（`7,921` 行、`8,104` 条警告、`7,302` 条术语应用，SHA-256 `E8B2392EE6313FA34B6B03CFF85104ABFBB233F2C75B95586C1EE25BF5A5F467`）；未打开或写入 `.lg`，未启动应用、未接生产 reader。
+
+**方法：** 一次性 Vitest 校准测试（运行后从仓库移除，归档于证据根）导入现有 `ProofreadingQueryCache` 与 `NativeFs`，在测试自有目录写两代完整投影，每代 `46` 批（`45 × 20,000 + 17,793`）。每批后记录 `cache.sqlite`/`-wal`/`-shm` 大小、`page_count`、`freelist_count`；发布两代后核对行数与 `read_item` 抽查，执行 `PRAGMA integrity_check`，再 `retire_generations`、`close`、`close_and_remove`。
+
+**实测读数：**
+
+| 边界 | 主库字节 | WAL 字节 | SHM 字节 | 合计字节 |
+|---|---:|---:|---:|---:|
+| 第 1 代发布 | 174,268,416 | 8,211,192 | 32,768 | 182,512,376 |
+| 第 2 代发布（两代） | 352,010,240 | 8,211,192 | 32,768 | 360,254,200 |
+| 回收旧代后（主库高水位） | 355,450,880 | 0 | 360,448 | 355,811,328 |
+| 关闭后 | 355,450,880 | 0 | 0 | 355,450,880 |
+| `close_and_remove` 后 | 0 | 0 | 0 | 0 |
+
+- 两代高水位 `360,254,200` 字节（约 `343.6 MiB`），主库文件高水位 `355,450,880` 字节（约 `339.0 MiB`，含回收后 `43,364` 个 freelist 页）。
+- 两代行数均为 `item_projection = 917,793`、`evaluation = 917,793`、`warning_detail = 8,104`、`glossary_application = 7,302`；`PRAGMA integrity_check = ok`；抽查 `item_id 643`（警告 + 术语）、`6`（仅警告）、`1`（健康）通过。
+- 单代写入约 `17.0 s`、两代约 `33.3 s`、完整校准约 `45.2 s`；只用于说明校准操作成本，不是性能结论。
+- `close_and_remove` 后目录与三个自有文件均无残留。
+
+**上限回填：** 冻结公式预留 `32 KiB` SHM；实测 SHM 高水位 `360,448` 字节，按实测值计入：`355,450,880 + 64 MiB WAL + 360,448 = 422,920,192` 字节（约 `403.3 MiB`），`ceil_to_64MiB` 后为 `448 MiB`（`469,762,048` 字节）；取整结果与按 `32 KiB` 计算一致。`auto_vacuum` 未启用，回收旧代不缩小文件，因此按两代文件高水位而非回收后的逻辑大小计算。`view_member` 和 Q4 查询索引不在本次 schema 内；Q4b/Q4 增加结构时重新校准。证据根：`C:\Users\bennyli\AppData\Local\Temp\opencode\lg-memory-query-q3-d6-calibration-20261113-01`（`summary.json`、`readings.jsonl`、`calibration.test.ts.txt`）。
+
+**边界与未决：** 模块未被任何生产代码引用（仅本类测试 import）；`ItemCache`、现有缓存链路、生产 `ProofreadingCache`/reader 均未改动；Q3 单独不降低生产内存（D3=A）。审查发现的清理、事务、身份、代预算、WAL 与关闭重试缺口已修复并由上述测试覆盖；`Q3` 机制阶段已收口。绝对磁盘上限已按冻结方法实测回填 `448 MiB`，并在每批/发布/增量/回收边界执行关闭、删库、`file.io_failed` 降级；尚未接入生产缓存服务的 `state = unavailable` 映射，那是 Q4 接线工作。生产接线、迁移 reader、撤除常驻评估 Map 属 Q4 之后、须另行授权；`view_member`/Q4 查询索引增加时重新校准磁盘上限。未做性能/正式 A/B、未构建/启动应用、未跑真实模型/远端/安装替换、未停止用户实例、未暂存/提交/推送。
+
+### Q4 — reader 查询迁移，保持视图与文本语义
+
+**状态：** 2026-11-13 只读设计门与契约补充已交付；其后用户单独授权并完成 `Q4a` 小样本机制实现（测试自有 SQLite、共享语义核心、schema v2 查询适配器），schema v2 文本结构磁盘校准暴露出提交期整代重写，据此裁决 `Q4-D2a`—`Q4-D2c`；2026-11-14 用户再次单独授权并完成整数键重构与重新校准，随后批准并完成审查缺陷修复与复测，见下方「Q4a 小样本实现」「Q4a schema v2 文本结构磁盘校准」「Q4a 结构裁决与整数键落地」「Q4a 整数键实现与重新校准」与「Q4a 审查缺陷修复」。同日用户另行授权并完成 `Q4b` 测试自有 SQLite 的视图成员、窗口/行范围/行索引/锚点、增量与失效回收及两代磁盘校准，见「Q4b 视图成员实现与磁盘校准」。随后用户又单独授权并完成 `Q4c` 文字搜索与正文排序的候选缩小、有界扫描、TEMP 运行表、多轮归并及取消/内容版本/正文缺源守卫，见「Q4c 文本搜索与正文排序实现」；随后继续单独授权并完成 `Q4c` 的 TEMP 文件峰值与 Q0d `917,793` 行大样本校准，见「Q4c 大样本 TEMP 校准」。最后又单独授权并完成两代行 + 两完整视图 + 全量 `src` 排序 TEMP 的组合校准，闭合事后复合缺口并修正 FIFO 归并的工作区下限，见「Q4c 两代 + 两视图 + 全量正文排序组合校准」。`Q3` 机制模块仍未接线生产 `ProofreadingCache`，`ItemCache` 仍持有完整正文；schema v2 上限已于 2026-11-14 冻结为 `768 MiB`；`Q4d` 生产接线已实现，定向验证与资源回收通过，见「Q4d 生产接线实现」。
+
+#### Q4 只读设计门
+
+**代码事实基线：**
+
+- 生产查询路径为 `ProofreadingQueryService` → `ProofreadingCache` → `createProofreadingReader`。reader 常驻 `item_by_id`（`Map<string, ProofreadingEvaluatedRecord>`）、`natural_row_ids`、`page_by_id`、计数 Map、默认筛选和单个 `list_view_cache`；完整正文仍由 `ItemCache` 提供。
+- `read_list_view` 每次扫描全部自然顺序行，执行筛选、搜索、排序后生成完整 `ordered_row_ids` 和 `row_index_by_id`；`read_warning_page`、`build_filter_panel` 也扫描全量行；`read_context_items` 用 `indexOf` 定位后再扫描同文件邻项。
+- Q3 schema v1 已有 `item_projection`、`evaluation`、`warning_detail`、`glossary_application` 和空置的 `view_member`，但只有 `read_status`/`read_item` 两个读口；`natural_ordinal` 当前是写入顺序，不是 reader 的自然顺序；`outcome_codes`、`warning_codes` 和术语证据仍以 JSON 存放，尚无文件顺序、页面投影、视图元数据或 Q4 查询索引。
+- Q3 的 `448 MiB` 是按 v1 两代投影校准的基准。Q4 增加 schema、索引、页面或视图成员后必须重新校准，不能直接沿用为最终上限。
+
+**查询面盘点：**
+
+|入口|当前实现|Q4 迁移责任|
+|---|---|---|
+|`sync` / 全量构建|worker 分批评估 → `begin_evaluated_full.append` 写入 `item_by_id`；提交后保留整代评估 Map|`Q4a` 在测试自有 SQLite 验证批次写入候选代；`Q4d` 生产接线已改为候选代分批写入，生产会话不保留完整评估 Map|
+|`list`|全量自然顺序扫描；筛选、搜索、排序后物化完整 ID 数组和索引 Map|Q4a 下推筛选/自然顺序/计数；Q4b 已在测试自有 SQLite 写入成员；Q4c 已在测试自有 SQLite 实现文字搜索与 `src`/`dst` 正文排序并完成 Q0d 全量校准，生产接线留 Q4d|
+|`window` / `row_ids_range` / `row_index`|从内存 ID 数组切片和 Map 查索引|Q4b 已在测试自有 SQLite 按 `view_id + ordinal` 读窗口、按 `view_id + row_id` 反查；禁止滚动时重跑全量筛选或增大 `OFFSET`|
+|`items_by_row_ids`|`item_by_id` 直接查|Q4a 批量读投影/评估 + 按身份读正文；页面行保持返回空|
+|`warnings`|全量扫描后组合筛选、搜索、自然序切片|Q4a 下推警告/状态/文件筛选与计数；Q4d 处理分页、导出和大结果边界|
+|`warning_summary`|常驻计数 Map|Q4a 用 SQL 聚合 `PROCESSED` 条目的警告类型|
+|`filter_panel`|全量扫描结果、文件和术语证据|Q4a 用规范化结果/警告/术语表聚合；分别保持结果计数、术语计数与可选项的实际条件，不能套用通用分面规则|
+|`context`|自然顺序数组 + `indexOf` + 同文件邻项扫描|Q4d 用自然序范围和同文件条件读取，跳过空正文并保持同文件边界|
+|`raw_item`|`ItemCache` 直接读取完整条目|Q5 才迁移；Q4 不改其事实来源|
+|PDF 页面|`page_by_id` 常驻页面记录；列表可混合页面行|Q4b 已在测试自有 SQLite 保存页面成员并验证删除剪除；Q4c 页面搜索经窄源端口读取已翻译 markdown；Q4d 完成生产混合行接线和页面状态|
+
+**必须保持的现有语义：**
+
+- 默认筛选与请求筛选合并；显式空文件选择表示空集，不回退默认全选；`include_without_glossary_miss`、指定术语 miss 和页面无术语语义不能合并简化。
+- 自然顺序沿用 `list.ts` 的工程文件顺序、路径比较器、行号/页码；两个条目以数值 `item_id` 兜底，其余组合以行身份比较器兜底。文件/状态/正文列值相同时仍沿自然顺序，降序不反转该兜底；不能直接把 Q3 的写入序 `natural_ordinal` 当作自然序。
+- 普通内容或评估增量保留当前视图成员和顺序；成功的新查询才替换视图；文件结构变化和完整评估代切换使旧视图失效；页面内容更新保留视图，页面删除剪除成员。只保留一个公开活动视图，另允许一个未发布候选。
+- 文字搜索继续复用共享 matcher，非法正则只返回诊断、不裁剪结果；正文排序继续使用 `Intl.Collator("zh-Hans-CN")`，同值按自然顺序兜底。SQL 原生比较必须逐字等价后才可替换。
+- warning 查询只消费成功条目的警告，按自然顺序分页；上下文跳过空正文、同文件停止、前后各最多十条，页面目标返回空。
+- `build_filter_panel` 的 `outcome_count_by_code` 只受文件筛选影响，忽略结果与术语筛选；`without_glossary_miss_count` 和术语列表受文件与结果筛选影响，忽略术语筛选。页面计入无术语 miss；文本的术语列表另要求存在 `GLOSSARY` 警告，再统计至少一个字段未落实的应用。`available_outcomes` 来自固定词表加全局运行态扩展项，不由当前筛选请求创建。依据为 `src/shared/proofreading/proofreading-reader.ts` 的 `build_filter_panel`。
+- `read_warning_summary` 按不同成功条目与警告类型去重；`total_count` 是各类型计数之和，不是命中任意警告的不同条目数。`glossary_term_entries` 沿用应用计数及既有排序，不把所有聚合统一改成同一种去重口径。
+- 响应继续复制正文、姓名和评估证据，不能把 SQLite 行对象或缓存嵌套引用直接交给调用方。
+
+**推荐架构（待裁决）：**
+
+1. 提取 `shared/proofreading` 的纯语义核心：筛选编译、结果/警告/术语判定、默认筛选、搜索 matcher、排序比较器和窗口边界。生产 SQL 适配器与测试内存 oracle 共用该核心以避免规则漂移，但相等对照不是唯一正确性证据，仍须独立预期验证。
+2. Q3 的 `ProofreadingQueryCache` 继续拥有生命周期、事务、WAL、磁盘上限和代切换；新增查询适配器实现窄查询端口。`shared` 不直接依赖 `node:sqlite`，SQL 连接仍只落在 `database/` 白名单边界。
+3. SQL 先按可索引字段缩小候选，再由共享语义做精确筛选/搜索/排序；SQL 条件必须是不会漏行的超集。计数、摘要和面板优先用规范化表聚合，不能为每行回读 JSON 数组。
+4. `view_member` 成为视图事实：候选成员分批写入，验证完成后短事务切换活动视图指针；窗口、行范围和锚点只读活动视图，旧视图按现有语义失效。不把全部扫描/排序放进一个长事务，不保留生产双路径。
+5. Q4a—Q4c 先用测试自有 SQLite 和现有 reader oracle 验证，不接生产；Q4d 才接入 `ProofreadingCache`/`CacheManager`、`AppPathService` 会话根、崩溃残留回收和 `state = unavailable`。
+6. 区分查询候选失败与活动缓存不可信；后者标记 `state = unavailable`，不得冒充最新结果或回退全量 reader。恢复遵守下文的单次尝试与持续超限停止规则，不以自动重建循环掩盖故障。
+
+**长查询与候选视图契约（推荐，未实现）：**
+
+- 后端会话查询服务拥有作业与候选身份。跨批作业绑定不可变的会话身份、`generation_id`、实际 `items`/`quality`/`proofreading`/`files`/`pdf` 修订、处理配置、schema/算法版本和查询参数；列表候选另绑定单调查询序号，不能只检查代身份，因为同一活动代内也会发生增量更新。
+- 每次取批前、worker 结果吸收前、候选写入前及最终发布前复核身份与取消状态。源事实前进则撤销本作业，不混读不同修订的正文与评估，不在同一请求中无界重启。长窗口/按身份读取若因分批产生 `await`，响应组装完成后也须复核，失败时不返回半个成功响应。
+- 每会话至多一个构建中的列表候选；更新的列表请求撤销旧候选，等待 worker、游标和写句柄结算后再占用候选额度。迟到结果不得写入或发布，警告/摘要/上下文查询不占用列表候选身份，也不推进其查询序号。
+- 扫描、排序和成员写入使用有预算的批次及短事务；跨 `await` 只保留代/作业身份，不保留打开的 SQL 读事务或行游标。发布前验证候选完整性、行数、连续序号、行身份唯一性与当前查询序号；同一短事务更新活动指针和元数据，不在发布事务内重做扫描、外部归并或全量旧视图删除。
+- 候选尚未发布时，活动视图按既有增量语义服务；候选失效不撤销仍有效的活动视图。发布后旧 `view_id` 立即失效；普通编辑只更新活动视图的内容，不重算成员。若活动评估或源修订已不可用，则不得因磁盘上仍有旧成员而返回最新成功响应。
+- 候选撤销及旧视图/旧代回收均由拥有者等待实际使用者结算后进行，按批清理自有行和排序临时文件；未完成回收仍计入预算，额度不足时不启动下一候选，不能积压完整旧视图或排序文件。失效的 `view_id` 不作为无限期保留旧代的理由。页面删除后的成员序号须重新连续并原子可见，`Q4b` 已在测试自有 SQLite 验证其写入方式与清理边界，不能暴露中间缺口。
+
+**预算与响应边界（未测项不冻结数值）：**
+
+|对象|当前性质与验证门|
+|---|---|
+|SQLite 页缓存|沿用 `cache_size=-16384` 的 `16 MiB` 配置；不是 SQLite 总原生内存或进程占用的硬上限，另计查询排序、statement 和结果组装占用|
+|窗口与批量响应|`160` 只是默认窗口数；现有 `normalize_window_bounds` 未设最大 `count`，`items_by_row_ids` 也不是固定小请求。不得通过静默截断、漏行或更换公开响应形状来满足预算|
+|扫描/排序分块|`20,000` 条 / 估算 `16 MiB` 只是排序分块候选，不等于实测峰值；单批在途、超长单条不截断。`Q4c` 已实现机制候选 `chunk_rows`、`merge_fan_in`、`scan_budget_rows`、工作区行/字符上限并验证分块归并与超限失败；Q0d `917,793` 行校准已完成 TEMP 文件峰值与全量排序/搜索验证，组合校准进一步把 FIFO 归并的工作区行下限修正为 `1,704,514`，默认 `250,000` 不足；worker 拷贝和作业并发仍未实测，相应上限未冻结|
+|磁盘工作区|v2 主库、WAL/SHM、活动视图与候选重叠、排序运行文件及回收中残留分别计量；排序临时文件不包含在 Q3 的三文件 `448 MiB` 校准内，须有独立及聚合预算、超限退出和清理规则。`Q4c` 已实测 TEMP 文件在使用 `PRAGMA temp_store_directory` 时的峰值与关闭清理行为；组合校准在同一时点测得主库 + WAL/SHM + TEMP 合计 `690,705,872` 字节（`658.71 MiB`），冻结公式含 `64 MiB` WAL 预留为 `757,802,344` 字节（`722.70 MiB`）→ `768 MiB`，实测 WAL 口径 → `704 MiB`；2026-11-14 用户裁决采用 `768 MiB` 作为 schema v2 绝对上限，`704 MiB` 未采用；`DROP TABLE`/`VACUUM temp` 不缩小已分配文件，持久高水位计入磁盘预算|
+|页面与 PDF|页面 Map、PDF 文本及构建/更新重叠在 `Q4d` 前用自有夹具测量，确定保留字段、读取方式和上限；不能以行数或正文窗口数代替预算|
+
+内部读取可分批，但现有完整数组响应仍可能形成 `O(M)` 瞬态；`Q4d` 必须核对批量选择、警告导出及按身份读取的真实调用者，披露不可避免的输出占用。若不能兼顾既有契约和预算，列为阻塞，另请用户裁决公开接口/调用方式调整；不能把内部分页当成已解决完整输出峰值。数值预算在对应实验采集前冻结，校准方法、样本和停止上限须先明确，不事后用结果反定预算。
+
+**故障与恢复契约（推荐，未实现）：**
+
+|场景|处理|
+|---|---|
+|候选取消、迟到、修订变化或计算失败，且存储仍可信|只撤销并清理本作业候选，保留仍与源身份一致的活动视图/代；本请求按既有错误契约失败，不把查询级失败一律升级为全缓存不可用|
+|活动缓存的完整性/修订不可确认，或 IO、损坏、锁超时等使其无法可靠服务|在拥有者运行态标记 `state = unavailable`，保留原始错误与提交上下文，不返回最新成功响应；不能只依赖故障库内的状态行表达不可用|
+|缓存写入超限|沿用 Q3 的 checkpoint、复读、关闭、只删自有 `cache.sqlite`/`-wal`/`-shm`、`file.io_failed`；此时不能宣称旧活动视图仍可服务，不扩大为删除 `.lg` 或其他材料|
+|恢复构建|后续查询最多触发一次恢复构建，并合并同身份并发请求；该次失败即向调用方报告，不在请求内循环重建。同一输入身份、schema 与预算再次确认绝对超限后，停止自动重建并保留会话内失败原因；相关输入/预算变化或明确重试请求才能解除停止状态，不假设已有新 UI/API|
+
+上述区分不更改 Q3 已冻结的错误码映射、超限清理或事实提交后的 `data.committed_sync_failed` 语义。清理失败若使连接或活动数据不再可信，同样进入不可用；恢复必须先等失败作业与关闭句柄结算。
+
+**schema v2 候选（只读设计，未实现）：**
+
+|对象|候选变更|用途|
+|---|---|---|
+|`file_entry`|新增 `(generation_id, file_path, file_order, kind)`|自然顺序和文件/页面混合排序不再依赖 JS Map|
+|`item_projection`|沿用现有列；写入正确的 `natural_ordinal`|自然顺序、上下文和 warning 分页|
+|`page_projection`|新增页面行身份、文件、页码、状态和自然序号|混合视图、页面筛选、锚点；是否保存页面正文另行测量|
+|`evaluation_outcome`|新增 `(generation_id, item_id, outcome_code)`|结果筛选、计数和面板聚合|
+|`warning_detail`|增加 `code`（保留 `payload_json` 用于完整还原）|警告筛选、摘要和面板|
+|`glossary_application`|增加 `entry_id`、`has_miss`（保留 payload）|术语 miss 筛选、面板计数和默认筛选|
+|`view_meta`|候选记录视图/作业身份、所属代、行数、绑定修订与发布状态；`Q4b` 已用单例 `query_view_state` 落活动/候选指针|分批构建、短事务发布、过期判断和清理|
+|`view_member`|增加行类型和可空 `item_id`；保留 `row_id` 唯一约束|窗口按 ordinal、反查按 row_id，避免文本 ID 转数值|
+
+**索引候选与验证：**
+
+|查询形态|候选索引|验证重点|
+|---|---|---|
+|自然顺序|`item_projection(generation_id, natural_ordinal)`；页面表同构|扫描行数、排序是否仍发生、页面/条目 tie-break|
+|文件筛选|`(generation_id, file_path, internal_file_path, natural_ordinal)`|显式空集、容器同名路径、页面 null 内部路径|
+|状态/结果筛选|`evaluation_outcome(generation_id, outcome_code, item_id)`；`item_projection(generation_id, status, natural_ordinal)`|一条命中多个结果时按条目去重|
+|警告筛选/摘要|`warning_detail(generation_id, code, item_id)`|稀疏警告、同条目多警告、成功状态限制|
+|术语筛选/面板|`glossary_application(generation_id, entry_id, item_id)`（可评估 `has_miss=1` 部分索引）|include-without-miss、同名 entry、姓名证据|
+|上下文|`(generation_id, file_path, source_blank, natural_ordinal)`|空正文跳过、同文件边界、前后十条上限|
+|视图窗口/反查|`view_member` 主键 `(view_id, ordinal)` 与唯一 `(view_id, row_id)`|禁止滚动 `OFFSET` 全量扫描；过期视图返回空身份|
+
+索引不作为“建了就快”的结论：`Q4a` 先在小型自有混合夹具验证语义与代表性 `EXPLAIN QUERY PLAN`；具体表/索引保留为机制候选，不预先冻结全部集合。其后已另行授权完成多轮大样本机制校准（Q0d `917,793` 行、测试自有 SQLite），记录扫描范围、排序临时空间及 v2 两代磁盘高水位；整数键结构把两代主库高水位从 `994,344,960` 降到 `335,638,528` 字节，修复后复测为 `335,642,624` 字节。`Q4b` 已把 `query_view_member` 纳入两代校准，主库高水位 `422,555,648` 字节，冻结公式候选为 `512 MiB`、实测 WAL 口径为 `448 MiB`。`Q4c` 已在 Q0d 全量上实测 TEMP 临时文件峰值 `267,981,932` 字节，并验证全量 `src`/`dst` 排序与搜索；把 TEMP 计入同一冻结公式后，候选升至 `768 MiB`（冻结公式含 TEMP）与 `704 MiB`（实测 WAL 含 TEMP）。随后的组合校准在同一次运行中同时保留两代行、两个完整视图与全量 `src` 排序 TEMP，实测合计峰值 `690,705,872` 字节（`658.71 MiB`），确认上述两个候选均未低估该结构，并把 FIFO 归并的工作区行下限修正为 `1,704,514`。schema v2 绝对上限已于 2026-11-14 冻结为 `768 MiB`；具体列/索引集合仍须结合搜索/排序结构另行裁决，不能用小夹具计划替代大样本证据。v2 结构变化不直接修改 Q3 的 v1 证据和 `448 MiB` 基准；并发会话的聚合预算仍须另验。
+
+> 上表的表名沿用 Q3 v1 设计门口径；`Q4a` 实际实现使用 `query_generation`/`query_file`/`query_status`/`query_outcome`/`query_warning_code`/`query_glossary_entry`/`query_row`/`query_row_outcome`/`query_warning`/`query_glossary`。本节的 `file_path`、`row_id`、`status`、`outcome_code` 等文本列与相关索引，以「Q4a 结构裁决与整数键落地」的 `Q4-D2a`—`Q4-D2c` 为准：统一改整数代理键，提交期不得整代重写。
+
+**实施切片（`Q4a`—`Q4d` 生产接线已实现）：**
+
+- **Q4a：** 验证必要的 schema v2 表与索引候选、共享语义核心、SQL 筛选/自然顺序、文件与状态列排序、计数/摘要/面板；先以小型自有混合夹具的独立预期验证，再作 reader 完整结果对照。暂不接生产，不删除 `item_by_id`。schema v2 两轮磁盘校准（文本结构、整数键重构后）均已另行授权并执行，见「Q4a schema v2 文本结构磁盘校准」与「Q4a 整数键实现与重新校准」。
+- **Q4b：** 已完成测试自有 SQLite 的视图成员、窗口、行范围、行索引和锚点；覆盖内容/评估增量保留视图、文件结构失效、页面删除剪除、候选分批不可见、短事务发布、取消/迟到、旧视图分批回收及 schema 生命周期守卫。按同一冻结公式纳入 `view_member` 重新校准两代磁盘，见「Q4b 视图成员实现与磁盘校准」。仍不接生产。
+- **Q4c：** 已完成测试自有 SQLite 的文字搜索与正文排序：共享 matcher、原文/译文/姓名/页面范围、非法正则诊断、`src`/`dst` 升降序与自然序兜底、分块 TEMP 运行表、多轮归并、工作区预算、取消、内容变化和正文缺源守卫；随后完成 TEMP 文件峰值与 Q0d `917,793` 行大样本校准，最后以两代行 + 两完整视图 + 全量排序 TEMP 的组合校准闭合复合上限口径。仍不接生产。见「Q4c 文本搜索与正文排序实现」「Q4c 大样本 TEMP 校准」与「Q4c 两代 + 两视图 + 全量正文排序组合校准」。
+- **Q4d：** 已完成 `ProofreadingCache`/`CacheManager` 生产接线、`AppPathService` 会话根、独占目录、崩溃残留回收、`state = unavailable`、错误映射和资源清理；生产查询路径不再引用 `createProofreadingReader`，`item_by_id`、`natural_row_ids` 与视图数组只保留在共享 reader 测试 oracle 中，列表与警告查询互不改变对方视图。仍不撤 `ItemCache`（Q5）。见「Q4d 生产接线实现」。
+
+**决策分类（本轮未冻结）：**
+
+|决策|提请裁决的内容|当前性质|
+|---|---|---|
+|`Q4-D1`|共享语义核心 + SQL 适配器；不以 SQL 重写全部语义，不保留生产双 reader；验证须有独立预期|可提请冻结的架构原则|
+|`Q4-D2`|schema v2、具体表/索引、自然序生成方式及磁盘上限|`Q4-D2a`/`Q4-D2b`/`Q4-D2c` 已于 2026-11-13 裁决（WAL 口径与提交形态、整数代理键、结果不内联），并于 2026-11-14 实施整数键结构；`Q4b` 已把 `query_view`/`query_view_member`/`query_view_state` 纳入 schema v2 并完成两代校准，`Q4c` 已确定 TEMP 运行表与工作区形状并完成 TEMP 文件峰值校准，随后完成两代 + 两视图 + TEMP 组合校准，确认 `768 MiB`/`704 MiB` 两个候选口径；最终上限已于 2026-11-14 冻结为 `768 MiB`，具体列/索引集合仍是候选，须另行裁决|
+|`Q4-D3`|一个公开活动视图 + 至多一个未发布候选；增量保留、结构/完整代切换失效、页面删除剪除；分批构建后短事务发布|`Q4b` 已在测试自有 SQLite 验证候选/活动/退役/丢弃、短事务发布与分批回收；`Q4d` 生产会话已接入并在发布后回收退役视图|
+|`Q4-D4`|`Q4a`—`Q4c` 只用测试自有 SQLite，`Q4d` 才生产接线；逐步审阅，大样本校准、构建/应用/性能另获授权|可提请冻结的阶段原则；冻结不等于实施授权|
+|`Q4-D5`|保留 JS matcher 与 `Intl.Collator`；SQL 缩小候选，跨批复核身份，迟到结果不发布|可提请冻结的语义原则；扫描/排序成本已作测试自有 SQLite 大样本校准|
+|`Q4-D6`|不新增完整条目/评估/视图常驻副本；保留页缓存配置但不把默认窗口当上限；按上文拆分响应、排序、PDF 与聚合预算|不新增全量副本可提请冻结；未测预算及分块数值仍是候选|
+|`Q4-D7`|区分候选失败与活动缓存不可信；不删 `.lg`、不伪报最新、不回退全量 reader；恢复单次尝试且持续超限停止自动重建|可提请冻结的故障原则；`Q4d` 已实现状态归属、单次恢复及按身份停止条件|
+
+**验证矩阵（实施时执行，不在本设计门运行）：**
+
+- 独立预期：提取共享核心前，先用测试自有混合夹具明确断言完整有序 ID、各计数、证据顺序、筛选面板条件和旧视图增量行为；预期不得调用待验证的 matcher、比较器或 SQL 查询生成。新旧 reader 对照只作补充，现有固定断言及可用冻结旧构建结果仍按 §7.1 复用，不在本轮生成测试或 golden 文件。
+- Q4a：多结果去重、文件/内部路径、术语 miss/include、空正文、页面混合、自然序、文件/状态列升降序、警告类型去重与总数、筛选面板的不同条件及代表性 `EXPLAIN QUERY PLAN`；从小型自有夹具开始，不以共用核心输出相等作为唯一通过门。
+- Q4b（已执行，测试自有 SQLite）：窗口、行范围、行索引、锚点、旧视图过期、内容增量保留、文件结构/完整代切换失效、页面删除后的序号连续、候选分批写入不可见、取消/迟到不发布、短事务切换、旧视图/代结算回收和磁盘上限；禁止用滚动 `OFFSET` 代替视图索引。本轮结果见「Q4b 视图成员实现与磁盘校准」。
+- Q4c（已执行，测试自有 SQLite）：普通文本/正则/大小写/原文/译文/姓名字段、非法正则、`src`/`dst` 升降序与自然序兜底、分块归并、单条超长输入、取消、内容变化和正文缺源（修订不一致）；未使用 worker。随后用 Q0d `917,793` 行完成全量 `src` 升序、`dst` 降序、原文搜索与搜索+排序校准，并实测 TEMP 文件高水位；最后在同一次运行中完成两代行 + 两完整视图 + 全量 `src` 排序 TEMP 的组合校准。本轮结果见「Q4c 文本搜索与正文排序实现」「Q4c 大样本 TEMP 校准」与「Q4c 两代 + 两视图 + 全量正文排序组合校准」。
+- Q4d（实现与定向验证已完成，大样本项待授权）：上下文、按身份读取、warning 分页/导出、大选择与完整响应峰值、PDF 混合行与锚点、候选失败保留有效活动态、缓存不可信转 `state = unavailable`、恢复请求合并、持续超限停止重建，以及生产查询路径不再持有 `item_by_id`/`natural_row_ids`/视图数组。已覆盖定向行为与资源回收；完整响应峰值、PDF 页面预算、worker 正文传输和并发聚合尚未实测。
+- 实施阶段交付查询计划、扫描行数、临时磁盘/原生内存、完整结果对照、热窗口与搜索排序延迟。超慢单次正则可能无法靠批次中断，须验证可终止计算边界，不能承诺批次一定解决所有取消问题；语义或交互门槛无法满足的动作列为阻塞，不静默改规则、不以常驻完整 JS reader 兜底。
+- 性能、应用启动、构建、真实模型和正式 A/B 仍须另获授权；本设计门不产生收益或延迟结论。
+
+**未决与风险：**
+
+- Q0d 样本只有单个短 TXT，无 PDF、姓名或复杂元数据；页面 Map、PDF 文本和 schema v2 磁盘上限需要额外夹具或重新校准。
+- 自然序与文件列排序中的路径比较使用 `Intl.Collator`，SQL 默认 collation 不一定等价；若不能在 SQL 中逐字保持，须在边界内用共享比较器生成序号或做有界归并。
+- 大选择、warning 导出和 `items_by_row_ids` 的完整数组响应仍可能形成大结果；`Q4d` 核对真实消费者和响应预算，无法兼顾则阻塞并另请产品契约裁决，不静默截断或声称分批读取已消除最终输出峰值。
+- Q3 单文件上限不约束并发会话；Q4 生产接线需要聚合预算或并发限制，不能在多工程同时打开时简单相乘。
+- 文字搜索/排序若跨 worker 传输正文，可能产生新的峰值；`Q4c` 已先用进程内窄源端口验证输入读取、分块、归并和取消，不把“移到 worker”当作零成本；worker 输入/输出拷贝留给 `Q4d` 单独验证。
+
+#### Q4a 小样本实现（测试自有 SQLite，已授权并执行）
+
+**范围与落点：** 新增 `src/shared/proofreading/proofreading-query-semantics.ts`，集中筛选归一化、文件/术语谓词、默认筛选、窗口边界和筛选面板收口；`proofreading-reader.ts` 改为复用该核心，`list.ts` 导出自然序、状态序和行文件引用辅助，`proofreading-types.ts` 增加按计数构造警告摘要的共享出口。新增 `src/backend/database/proofreading-query-adapter.ts` 与 `.test.ts`：schema v2 只使用 `query_*` 自有表，适配器只接收调用方连接，未接入生产缓存或 reader；生产代码无引用，`item_by_id`、`natural_row_ids` 与现有 reader 视图仍保留。表结构在 2026-11-14 按 `Q4-D2a`—`Q4-D2c` 重构为整数代理键，详见下方「Q4a 结构裁决与整数键落地」。
+
+**验证：** 小型混合夹具先断言独立字面预期，再与 `createProofreadingReader` 完整结果对照，覆盖多结果去重、文件/内部路径、术语 miss/include、空正文、页面混合、自然序、文件/状态升降序、警告摘要去重与总数、警告分页、筛选面板的不同条件及证据回读；代表性 `EXPLAIN QUERY PLAN` 断言自然序、文件排序、状态排序和警告摘要索引；schema 入口拒绝不兼容版本与缺表/缺列/缺索引，且不覆盖既有版本号。新增 `6` 项测试，相关 `4` 文件 `39` 项定向回归通过，`typecheck`/`lint`/`check`/格式化检查通过。警告分页本轮不含文字搜索，搜索留在 `Q4c`；未跑生产性能、构建或应用运行。
+
+**边界：** `Q4a` 只验证机制与语义等价；schema 入口已区分空库落戳与既有 v2 结构校验，其他版本明确拒绝，重建由生命周期拥有者处理，但重建接线仍留给 `Q4d`。`Q4b` 视图成员已在测试自有 SQLite 实现并另行校准；`Q4c` 已在后续轮次实现文字搜索与正文排序并完成 TEMP/大样本校准及组合校准，见「Q4c 文本搜索与正文排序实现」「Q4c 大样本 TEMP 校准」与「Q4c 两代 + 两视图 + 全量正文排序组合校准」；`Q4d` 生产接线已实现，生产查询路径不再引用 reader，`item_by_id` 等仅保留为测试 oracle，见「Q4d 生产接线实现」。文本结构两代磁盘高水位首次校准为 `994,344,960` 字节主库 / `309,902,312` 字节 WAL（远高于 Q3 v1 `448 MiB`）；按 `Q4-D2a`—`Q4-D2c` 重构为整数键后重新校准为 `335,638,528` 字节主库 / `8,343,032` 字节 WAL，审查缺陷修复后复测为 `335,642,624` 字节主库 / `8,343,032` 字节 WAL，冻结公式候选回到 `448 MiB`。三轮数值都未冻结最终上限，详见下方校准记录与「Q4a 审查缺陷修复」。
+
+#### Q4a schema v2 文本结构磁盘校准（2026-11-13，已授权并执行，已被整数键结构取代）
+
+**范围：** 使用 Q0d 冷 T2 导出的 `917,793` 行（`entries.jsonl` SHA-256 `299F4F53...00874C`、`warnings.jsonl` SHA-256 `E8B2392E...5A5F467`），在测试自有 SQLite 文件写两代 schema v2 投影。未改产品代码、未接生产 reader、未读写 `.lg`、未构建/启动应用、未跑性能/真实模型/远端/安装替换。
+
+**读数：**
+
+|边界|主库|WAL|SHM|合计|
+|---|---:|---:|---:|---:|
+|单代提交|496,992,256|309,667,472|622,592|807,282,320|
+|两代提交（高水位）|994,344,960|309,902,312|622,592|1,304,869,864|
+|`checkpoint(TRUNCATE)` 后|994,344,960|0|622,592|994,967,552|
+|`close()` 后|994,344,960|0|0|994,344,960|
+
+- 两代各表：`query_row = 917,793`、`query_row_outcome = 917,976`、`query_warning = 8,104`、`query_glossary = 7,302`、`query_file = 1`。
+- `query_generation` 两代均 `complete=1`、`row_count=item_count=917,793`、`page_count=0`。
+- `read_items_by_row_ids` 抽查 `item_id 1/6/289/643` 与源导出逐字段一致；`PRAGMA integrity_check = ok`。
+- 两代写入约 `188 s`，完整校准约 `285 s`；只说明操作成本，不是性能结论。
+
+**上限候选：**
+
+- 冻结公式口径（`64 MiB` WAL 预留）：`994,344,960 + 67,108,864 + 622,592 = 1,062,076,416` 字节 ≈ `1,012.9 MiB`，取整 `1,024 MiB`。
+- 实测 WAL 口径：`994,344,960 + 309,902,312 + 622,592 = 1,304,869,864` 字节 ≈ `1,244.4 MiB`，取整 `1,280 MiB`。
+- 两者都远高于 Q3 v1 `448 MiB`；schema v2 不能沿用旧上限。
+- 已裁决不采用实测 WAL 口径（`Q4-D2a`）：`1,280 MiB` 只是当前写入方式的观测结果，不是预算。`1,024 MiB` 同样只对应本次未优化的文本结构，结构按 `Q4-D2b`/`Q4-D2c` 改完后须重新校准，任何数值都不是最终上限。
+
+**结构观察：** `dbstat` 针对两代库（主库 `994,344,960` 字节 ≈ `948.3 MiB`）采集，下表按 `MiB`（`1,048,576` 字节）给出两代合计并折算单代：
+
+|对象|两代合计 MiB|单代 MiB|
+|---|---:|---:|
+|`query_row` 表|222.0|111.0|
+|`query_row_file` 索引|146.5|73.3|
+|`query_row_outcome_code` 索引|96.1|48.1|
+|`query_row_outcome` 自动索引|96.0|48.0|
+|`query_row_outcome` 表|86.4|43.2|
+|`query_row_status_sort` 索引|76.1|38.1|
+|`query_row` 主键自动索引|73.1|36.6|
+|`query_row_file_sort` 索引|72.4|36.2|
+|`query_row_natural` 索引|70.3|35.1|
+
+`query_row_file` 以 `(generation_id, file_path, internal_file_path, natural_ordinal)` 存储长路径文本，是最大单一索引；Q0d 只有单个文件、同一 `37` 字节路径重复 `917,793` 次，其他工程若路径更长或内部路径更多，占用会继续上升。`query_row_outcome` 平均每行约 `1.0002` 条结果，表加两个索引在单代共 `43.2 + 48.1 + 48.0 = 139.3 MiB`。`query_row_status_sort` 同时保存 `status_rank`、`status_sort_rank`、`natural_ordinal`，而固定状态词表只有少量不同值。三项已在下方「Q4a 结构裁决与整数键落地」定下处理方向并已实施；`Q4b` 已把 `view_member` 纳入并完成重新校准，见「Q4b 视图成员实现与磁盘校准」。
+
+（原归档曾把这些字节数按十进制 MB 写作 “MiB”，归档说明已同步改为真正的 `MiB`；`dbstat` 原始字节不受影响。）
+
+**写入成本旁证：** 单代写到 `batch_45` 时主库 `471,937,024` 字节、WAL `11,470,112` 字节；执行 `commit` 后主库 `496,992,256`、WAL 跃升到 `309,667,472`。第 2 代 `batch_44`、`batch_45` 的 WAL 均停在 `67,108,864`（`journal_size_limit`），提交后同样升到 `309,902,312`。`commit` 的三次回写虽然只有 `1` 条路径、`4` 个状态、逐行序号三类输入，但每条 `UPDATE` 都命中全部 `917,793` 行，因而把每页都写进 WAL。这是 `Q4-D2a` 要求消除的写入形态，不是查询成本。
+
+**证据：** `C:\Users\bennyli\AppData\Local\Temp\opencode\lg-memory-query-q4a-schema-v2-calibration-20261113-01`（`summary.json`、`readings.jsonl`、`calibration.test.ts.txt`、`console.txt`、`README.md`）。`summary.json` SHA-256 `FD090CBF3ECE59DE296C642629912DDF8BF657864F14C263E19FBB567F7F7F5F`，`readings.jsonl` `5228D2F56FEB3CE2ACA90352CF4A2F80F0514524C9A99E92E16F5F7B8BAA8577`。校准测试运行后已从仓库移除。
+
+#### Q4a 结构裁决与整数键落地（2026-11-13 裁决，2026-11-14 实施）
+
+**`Q4-D2a` WAL 口径与提交写入形态：** 配额沿用冻结公式的 `64 MiB` WAL 预留，不采用实测 `309.9 MB` 口径；同时把「候选提交不得整代重写」列为 schema v2 硬约束。
+
+- 理由：`309,902,312` 字节 WAL 不是结构固有成本，而是 `commit` 内的三次回写。`assign_file_sort_ranks` 的 `UPDATE` 虽只按不同路径执行（Q0d 只有 `1` 条路径），但语句本身匹配并重写全部 `917,793` 行；`assign_status_sort_ranks` 同理（`4` 个状态覆盖全部行）；`assign_natural_ordinals` 更是逐行 `UPDATE`。单代 `batch_45` 的 WAL 只有 `11,470,112`，第 2 代各批 WAL 一直停在 `journal_size_limit` 的 `67,108,864`，只在 `commit` 处跃升。按观测值设上限等于把可消除的写入浪费固化成预算。
+- 落地要求：排序值不得在 `commit` 里靠整代 `UPDATE` 回填。`commit` 只做计数校验、默认筛选落库和 `complete` 标记。任何仍需回写正文行的大范围 `UPDATE` 都视为违反本约束，须先单独报告。
+- 与 `Q4-D2b` 的衔接：文件与状态排序交给整数键的数值次序，`query_file.file_order` 只按文件数（而非行数）赋整数，因而不再需要在 `917,793` 行上各存一份秩；原先的 `file_sort_rank`、`status_rank`、`status_sort_rank` 三列及其索引可整体取消。
+- 自然序已按此约束落地（2026-11-14）：不保存 `natural_ordinal`，改为在 `query_row` 存 `file_order`、`position`、`kind_rank`、`row_key` 四个整数列，由索引直接 `ORDER BY`；写入时就地引用，提交期不做任何正文行回写。`kind_rank` 让条目排在页面之前，因此不需要页面的 `page:[...]` 文本参与排序。
+- 该约束使 WAL 高水位预期回到 `journal_size_limit` 量级；实测见下方「Q4a 整数键实现与重新校准」，`view_member` 纳入后的上限候选见「Q4b 视图成员实现与磁盘校准」。
+
+**`Q4-D2b` 文本列归一化为整数代理键：** 不保留长文本参与行级存储，`generation_id`、`file_path`、`internal_file_path`、`row_id`、`status`、`outcome_code`、`warning.code`、`glossary.entry_id` 统一改为整数代理键，文本只存小表。
+
+- `query_file(generation_id, file_key)` 保存 `file_path`、`internal_file_path` 与 `file_order`。`file_key` 对应一个 `(file_path, internal_file_path)` 对，因为文件筛选是按这一对选择的；`query_row` 只存 `file_key`。
+- 键的数值次序须等于现有比较器：文件列排序按 `compare_proofreading_text(file_path)` 的定序赋 `file_key`；状态按 `compare_proofreading_status_order` 的定序赋 `status_key`。自然序还要「工程文件顺序」这一层，因此 `query_file.file_order` 必须保留，不能只用 `file_key`。
+- 状态与结果用固定词表加运行态扩展表：状态只有 `7` 个已知值，本次样本只出现 `4` 个；结果本次只有 `8` 个不同值，`917,976` 条中 `98.7%` 是 `RULE_SKIPPED` 与 `NO_WARNING`。每代只有个位数到几十行文本，替代 `917,793` 行的重复字符串。
+- `row_id` 改为整数键：条目行直接用 `item_id` 作为 `row_key`；页面行用负整数 `row_key`（同一代内递减，不与条目键冲突），公开身份仍由 `query_file.file_path` 与 `query_row.position` 重建。对外仍返回原有 `row_id` 文本，只在边界转换，不改变公开契约。
+- 自然序兜底：条目对条目用数值 `item_id`（现即 `row_key`）；条目与页面混合时用 `kind_rank` 分出先后，与现有 reader 中「数字串身份排在 `page:` 之前」的 `Intl.Collator` 结果一致。同文件内页码唯一，页面之间的文本兜底在现有语义下不可达，因此不需要保留 `page:[...]` 文本参与索引。该校准用 `917,793` 行全量自然序逐项对照源导出顺序验证。
+- 状态、结果、警告码与术语表每代只有个位数到几十行文本（实测 `query_status = 4`、`query_outcome = 8`、`query_warning_code = 4`、`query_glossary_entry = 58`），已不再随行数增长。
+
+**`Q4-D2c` 结果不内联，只改整数 `outcome_key`：** `query_row_outcome` 保持统一表结构，`outcome_code` 换成整数键，不用「行内单结果列 + 稀疏多结果表」两套表示。
+
+- 理由：本次 `917,976` 条结果对应 `917,793` 行，多结果行只有 `183` 条；内联能再省约 `43.2 MiB`/代的主表，但会让筛选、计数、面板、警告摘要每条路径都要处理「行内列或关联表」两种来源，语义分叉成本高于收益。
+- 单表加整数键仍可消除 `outcome_code` 文本重复与 `query_row_outcome_code` 索引中的字符串比较；代价是单结果行仍有一行关联记录，这部分开销接受。
+- 若改整数键后 `query_row_outcome` 仍显著偏大，再作为独立候选重新评估，不在本轮预先承诺内联。
+
+**尚未裁决：** `view_member` 已在 `Q4b` 纳入并完成两代校准，`Q4c` 已确定 TEMP 运行表与工作区形状，完成 Q0d 全量 TEMP 峰值校准与两代 + 两视图 + TEMP 组合校准；`Q4-D2` 的磁盘上限已于 2026-11-14 冻结为 `768 MiB`（冻结公式含 TEMP，候选对比见 `704 MiB`），具体列/索引集合仍未冻结。视图结构与校准见「Q4b 视图成员实现与磁盘校准」，搜索/排序见「Q4c 文本搜索与正文排序实现」，TEMP 与全量校准见「Q4c 大样本 TEMP 校准」，组合测量见「Q4c 两代 + 两视图 + 全量正文排序组合校准」。
+
+#### Q4a 整数键实现与重新校准（2026-11-14，已授权并执行）
+
+**范围：** 按 `Q4-D2a`—`Q4-D2c` 重构测试自有 schema v2 适配器与其测试；不接生产 reader、不改 `ItemCache`、不构建/启动应用、不跑性能或真实模型。校准使用 Q0d `917,793` 行导出，输入哈希与上一轮一致。
+
+**结构落地：**
+
+- 行级存储只有整数：`query_row(row_key, kind_rank, file_key, position, status_key, file_order, path_rank, source_blank, has_glossary_miss, has_glossary_warning)`。
+- 新增五张码表：`query_status`、`query_outcome`、`query_warning_code`、`query_glossary_entry`，与已有的 `query_file`（含 `file_path`、`internal_file_path`、`file_order`、`path_rank`、`file_type`）一起承接全部文本。
+- `query_generation` 增加 `generation_key` 整数主键，`generation_id` 降为唯一文本列，仅供入口定位。
+- 提交只做计数校验、扩展状态排序秩落码表、默认筛选落库与 `complete` 标记；任何情况下都不回写正文行。
+- 状态键与排序秩分离：固定词表内的状态以 `resolve_proofreading_status_sort_rank` 作稳定身份键，运行时扩展状态按首次出现分配身份键；提交时只按 `compare_proofreading_status_order` 更新 `query_status.sort_rank`，不重编号行。
+- 派生索引：`query_row_natural(generation_key, file_order, position, kind_rank, row_key)`、`query_row_path_sort(generation_key, path_rank, …)`、`query_row_status_sort(generation_key, status_key, …)`、`query_row_file(generation_key, file_key, …)`；状态列按码表秩分组读取，组内由 `query_row_status_sort` 保持自然序。
+- `path_rank` 按 `compare_proofreading_text` 的比较结果分配；比较器相等的路径共享同一秩，避免在相等键上引入额外顺序。
+
+**验证：** 适配器测试由 `6` 项增至 `8` 项，修复轮再增至 `12` 项；本轮新增「文件对分键与排序前定」「`row_key` 与公开身份映射」，修复轮新增「扩展状态身份键稳定」「失败事务回滚后重试」「比较器相等路径共享秩」「全扩展状态提交不重写正文行」。修复后相关 `4` 文件 `45` 项定向回归、`typecheck`/`lint`/`check`/格式化检查通过。代表性 `EXPLAIN QUERY PLAN` 断言随索引改名同步：自然序 `query_row_natural`、文件列 `query_row_path_sort`、状态列按分组读取仍命中 `query_row_status_sort`、警告摘要 `query_warning_code_key`。
+
+**重新校准读数（两代，每代 `46` 批）：**
+
+|边界|主库|WAL|SHM|
+|---|---:|---:|---:|
+|单代提交|`159,641,600`|`8,240,032`|`32,768`|
+|两代提交|`332,275,712`|`8,343,032`|`32,768`|
+|`checkpoint(TRUNCATE)` 后（主库高水位）|`335,638,528`|`0`|`32,768`|
+|`close()` 后|`335,638,528`|`0`|`0`|
+
+- **提交写入形态已验证（固定状态样本）：** 两代 `commit` 各只改动 `1` 行（`query_generation` 的完整标记），WAL 在提交前后完全不变（`8,240,032` → `8,240,032`、`8,343,032` → `8,343,032`）；旧结构对应为 `11,470,112 → 309,667,472`。该 `1` 行结论只对固定状态样本成立；修复后的全扩展状态样本由适配器测试证明 `query_row` 更新为 `0`，提交只更新 `query_status.sort_rank`。
+- 各表两代计数：`query_row = 917,793`、`query_row_outcome = 917,976`、`query_warning = 8,104`、`query_glossary = 7,302`、`query_file = 1`；码表 `query_status = 4`、`query_outcome = 8`、`query_warning_code = 4`、`query_glossary_entry = 58`。
+- 全量自然序：以该代全部结果码筛选，`read_row_ids` 的 `917,793` 个公开身份逐项等于源导出 `entries.jsonl` 顺序。
+- 抽查 `item_id 1/6/289/643` 逐字段一致；`PRAGMA integrity_check = ok`。
+
+**磁盘对比：** 两代主库高水位由 `994,344,960` 降到 `335,638,528`（`-66.2%`），WAL 高水位由 `309,902,312` 降到 `8,343,032`（`-97.3%`）。按冻结公式 `335,638,528 + 67,108,864 + 32,768 = 402,780,160` 字节 ≈ `384.12 MiB`，取整 **`448 MiB`**；按实测 WAL 口径 `343,014,328` 字节 ≈ `327.12 MiB`，取整 `384 MiB`。两者只差一档，不再是 `256 MiB` 级分歧；本轮仍不冻结最终上限。
+
+**结构观察：** 行级结构（主表 + 主要索引）由每代约 `469.4 MiB` 降到约 `157.4 MiB`（`-66.5%`）；`dbstat` 其余约 `2.7 MiB`/代为 `query_glossary`、`query_warning` 与码表。当前最大单项是 `query_row` 表本身（每代 `22.0 MiB`），其后是四个排序索引（`status`、`path`、`natural`、`file`，各 `19–21 MiB`/代）。若还需压缩，可评估把 `file_order`/`path_rank` 从行里挪回 `query_file`（代价是排序多一次关联），或让 `Q4b` 的 `view_member` 复用这些排序索引；本轮不做。
+
+**证据：** `C:\Users\bennyli\AppData\Local\Temp\opencode\lg-memory-query-q4a-schema-v2-calibration-20261114-integer-keys`（`summary.json`、`readings.jsonl`、`calibration.test.ts.txt`、`console.txt`、`README.md`）。`summary.json` SHA-256 `11470D5E578BF7B9BD60603AD5559262B48F688A7F88DCF295F60A95765FEEAF`，`readings.jsonl` `B8C318F6E2D88018D30466F0A8E21DC96B632302A5300DB1B4D87FB9882C1CA3`。校准测试运行后已从仓库移除。
+
+#### Q4a 审查缺陷修复（2026-11-14，已授权并执行）
+
+**范围：** 只读审查复现的四类缺陷，修复仍限测试自有 SQLite 的 `proofreading-query-adapter.ts` 与其测试；不接生产 reader、不改 `ItemCache`、不构建/启动应用、不跑性能或真实模型。修复后按同一 Q0d 输入复测两代磁盘。
+
+**缺陷与修复：**
+
+- **扩展状态部分重编号：** 旧实现把扩展状态行先取负，再按最终键逐条更新；当某状态的目标键恰好是另一状态搬走后的源键时，第二次更新会再次命中已映射行，留下负键并使 `read_items_by_row_ids` 返回空状态。现改为身份键稳定、`query_status.sort_rank` 只决定排序，提交不再改 `query_row.status_key`；状态列按排序秩分组读取，组内保持自然序。
+- **失败事务后的内存键：** 重复 `row_key` 导致整批回滚后，内存中的文件/状态/结果/证据键仍指向已撤销的 SQL 行，重试会写出引用空码表的行，`integrity_check` 仍为 `ok`。现在事务开始前快照全部键分配与计数器，失败回滚后恢复；成功提交后内存状态与 SQL 一致。
+- **比较器相等路径：** `Intl.Collator` 判定相等的路径原先各得一个 `path_rank`，文件列排序因此引入不存在的顺序。现按比较器相等分组共享同一秩，文件列升降序均由自然序兜底。
+- **全扩展状态提交写入：** 旧实现会对整代 `query_row.status_key` 取负再重写，`total_changes()=1` 只是固定状态样本的观测，不是一般不变式。现提交最多更新每个不同扩展状态的一行 `query_status`，任何输入都不更新正文行。
+
+**验证：** 新增四项回归覆盖上述缺陷；适配器测试 `8` → `12` 项，相关 `4` 文件 `41` → `45` 项定向回归通过，`typecheck`/`lint`/`check`/格式化检查通过。全扩展状态测试在 `query_row` 上建立 `AFTER UPDATE` 探针，提交后计数为 `0`。
+
+**修复后复测：** 两代各 `46` 批，Q0d `917,793` 行输入哈希不变。单代主库 `159,645,696` 字节 / WAL `8,240,032`；两代主库 `332,279,808` 字节 / WAL `8,343,032`；`checkpoint(TRUNCATE)` 后主库 `335,642,624` 字节 / WAL `0`；`close()` 后主库 `335,642,624` 字节 / SHM `0`。两代 `commit` 的总改动各 `1` 行，`query_row` 更新探针各 `0`，提交前后 WAL 不变。冻结公式 `335,642,624 + 67,108,864 + 32,768 = 402,784,256` 字节 ≈ `384.13 MiB`，候选仍为 `448 MiB`；实测 WAL 口径 `343,018,424` 字节 ≈ `327.13 MiB`，取整 `384 MiB`。上限仍未冻结，`Q4b` 已纳入 `view_member` 重算，见下一节。相较修复前，主库各项恰增 `4,096` 字节：校准测试的 `query_row` 更新探针占一页，`query_status.sort_rank` 新列落在既有码表页内。
+
+**证据：** `C:\Users\bennyli\AppData\Local\Temp\opencode\lg-memory-query-q4a-schema-v2-calibration-20261114-query-fixes`（`summary.json`、`readings.jsonl`、`calibration.test.ts.txt`、`console.txt`、`README.md`）。`summary.json` SHA-256 `0C290147D0A884BF809FDFE2F43C1686BE25597778A97049E5BB747E48DF3E0E`，`readings.jsonl` `57FFE1DC164DA0307F13AD0D26AD338AD8122E3F70151824DE8046070E649B07`。校准测试运行后已从仓库移除。
+
+#### Q4b 视图成员实现与磁盘校准（2026-11-14，已授权并执行）
+
+**范围与结构：** 只改测试自有 SQLite 的 `proofreading-query-adapter.ts` 与其测试；不接生产 reader、不改 `ItemCache`、不构建/启动应用、不跑性能/真实模型/远端。schema 版本仍为 `2`，新增 `query_view`、`query_view_member`、`query_view_state` 与 `query_view_id`、`query_view_member_row` 两个唯一索引；适配器 schema 现为 `13` 张自有表、`13` 个显式索引。
+
+- `query_view` 保存 `view_key`、`view_id`、`generation_key`、`row_count`、查询 JSON 和状态；状态只允许 `candidate`、`active`、`retired`、`discarded`。
+- `query_view_member` 保存 `view_key`、`ordinal`、`row_key`；主键 `(view_key, ordinal)` 负责窗口和行范围，唯一索引 `(view_key, row_key)` 负责行索引与锚点反查。窗口始终按 `ordinal >= start` 加 `LIMIT` 读取，不使用滚动 `OFFSET`；锚点反查后减去 offset，锚点不存在时回退 `window_start`。页面行身份仍由文件路径与页码重建。
+- `query_view_state` 单例行保存活动视图、候选视图和递增序号，保证最多一个活动视图与一个未发布候选。
+- schema 校验要求三张视图表、列集合、两个唯一索引和单例状态行齐全；缺失或版本不符按 `file.invalid_structure` 拒绝。
+
+**生命周期与行为：**
+
+- `begin_list_view` 先归一化筛选、计算预期行数并建立键集游标，再创建候选；`append_batch` 按批写入成员并在短事务内推进候选行数。候选未发布时窗口、行范围和行索引一律返回空身份，旧活动视图继续服务。
+- 发布前在事务外校验成员总数、`0…N-1` 连续序号、行身份唯一性和当前筛选行数；短事务只退役旧活动视图、激活候选并切换状态指针；发布后旧 `view_id` 立即返回空身份。首个视图发布改动 `2` 行，替换视图改动 `3` 行，成员表没有 UPDATE/DELETE。
+- 内容与评估增量只更新行事实、结果、警告/术语证据和筛选计数，保留活动视图成员与顺序；页面内容更新同样保留成员。页面删除在活动视图内剪除成员、重排 ordinal、更新 `row_count`，并删除行事实及其结果/警告/术语证据，不暴露中间缺口。
+- 文件结构变化或完整代切换由 `invalidate_active_view` 处理：退役活动视图并丢弃同一代未发布候选；迟到的追加和发布按 `proofreading_query_adapter_view_candidate_not_current` 失败。候选必须属于当前代且仍是当前候选。
+- `collect_view` 只回收 `retired`/`discarded` 视图，按批删除成员，最后一批后移除视图元数据；活动视图和候选视图拒绝回收，未知视图返回空结果。
+- 适配器测试 `12` → `15` 项；新增覆盖窗口/行范围/行索引/锚点、候选分批不可见与短事务发布、取消/迟到、内容与页面增量、页面删除重编号、结构失效、分批回收和 schema 生命周期守卫。`4` 文件 `48` 项定向回归、`typecheck`/`lint`/`check`/格式化检查通过；窗口查询计划不出现 `SCAN query_view_member` 或 `TEMP B-TREE`。
+
+**两代磁盘校准（Q0d `917,793` 行，测试自有 SQLite）：**
+
+两代各 `46` 批（`45 × 20,000 + 17,793`），每代提交后构建并发布一个覆盖全部行的自然序视图；每个视图同样 `46` 批。输入哈希与 Q4a 一致。
+
+|边界|主库|WAL|SHM|
+|---|---:|---:|---:|
+|单代提交（尚无视图）|`159,670,272`|`8,240,032`|`32,768`|
+|两代行提交（第一代视图已发布）|`374,222,848`|`8,240,032`|`32,768`|
+|两代视图发布后（未 checkpoint）|`421,675,008`|`8,240,032`|`32,768`|
+|`checkpoint(TRUNCATE)` 后（两代视图高水位）|`422,555,648`|`0`|`32,768`|
+|回收第一代旧视图后|`422,555,648`|`4,437,272`|`32,768`|
+|再次 `checkpoint(TRUNCATE)` 后|`422,555,648`|`0`|`32,768`|
+|`close()` 后|`422,555,648`|`0`|`0`|
+
+- **上限候选（未冻结）：** 冻结公式 `422,555,648 + 67,108,864 + 32,768 = 489,697,280` 字节 ≈ `467.01 MiB`，`ceil_to_64MiB` 后为 **`512 MiB`**；实测 WAL 口径 `422,555,648 + 8,240,032 + 32,768 = 430,828,448` 字节 ≈ `410.87 MiB`，取整 **`448 MiB`**。WAL 高水位 `8,240,032` 出现在第一代第 `30` 批，SHM 高水位 `32,768`。
+- **提交写入形态：** 两代 `commit` 各只改动 `1` 行（`query_generation` 完整标记），`query_row` 更新为 `0`，提交前后 WAL 均为 `8,240,032`。
+- **视图磁盘：** 两代视图对象合计 `86,908,928` 字节 ≈ `82.88 MiB`；`query_view_member` 表加两个索引 `86,896,640` 字节，单代约 `41.44 MiB`，约占两代主库高水位 `20.6%`。相较 Q4a 两代主库高水位 `335,642,624` 字节，本轮增量 `86,913,024` 字节 ≈ `82.89 MiB`，与 `dbstat` 视图对象合计基本一致。
+- **发布成本：** 首个视图发布耗时 `3,881 ms`，替换视图 `1,702 ms`；耗时包含发布前的 `O(N)` 成员与行数校验，只证明短事务写入形态，不作为性能结论。
+- **回收：** 第一代旧视图 `917,793` 个成员按 `20,000` 一批删除，主库仍为 `422,555,648` 字节；`freelist_count = 10,232` 页（约 `39.97 MiB`），`auto_vacuum` 未启用，回收不缩小文件。磁盘预算必须按两代行 + 两代视图的文件高水位计算。
+- `PRAGMA integrity_check = ok`；全部 `917,793` 个公开身份的自然序与源导出顺序一致；抽查 `item_id 1/6/289/643` 与源一致。
+
+**证据：** `C:\Users\bennyli\AppData\Local\Temp\opencode\lg-memory-query-q4b-view-calibration-20261114-01`（`summary.json`、`readings.jsonl`、`calibration.test.ts.txt`、`console.txt`、`README.md`）。`summary.json` SHA-256 `FC88B0EF97D2107B8A88B0310AD51869C1842086AA6F828F85415729010C43E3`，`readings.jsonl` `828DB6801DFDA0C0C087423CA8DAE2F8661E5AC175FB50506D9F4F21D11B3EFA`，`calibration.test.ts.txt` `96C0B17A6870DFA47FF19797C3175FD57F71EED44EEF9D5CEA8F3D731341A561`，`console.txt` `2C5DB69C971350B2E9F45B2A2B4C6E1324B149BB477146014307E3D96303B5ED`。校准测试运行后已从仓库移除；`console.txt` 只保留运行器状态，逐批读数以 `readings.jsonl` 为准。
+
+**边界：** schema v2 最终列/索引集合仍未冻结；磁盘上限已于 2026-11-14 冻结为 `768 MiB`，`Q3` v1 `448 MiB` 保留为历史基准，本轮 `512 MiB`（冻结公式）与 `448 MiB`（实测 WAL）只是 Q4b 中间候选。校准早于最后的候选失效与代身份守卫，但后者不改变表结构、成员写入或发布事务改动行数，并由上述 `15` 项测试覆盖。`Q4c` 文字搜索/正文排序已在测试自有 SQLite 实现并完成 TEMP/大样本校准，随后又以两代 + 两视图 + TEMP 组合校准确认含 TEMP 的上限候选，见「Q4c 文本搜索与正文排序实现」「Q4c 大样本 TEMP 校准」与「Q4c 两代 + 两视图 + 全量正文排序组合校准」；`Q4d` 生产接线已实现，生产查询路径不再引用 reader，见「Q4d 生产接线实现」。
+
+#### Q4c 文本搜索与正文排序实现（2026-11-14，已授权并执行）
+
+**范围：** 只改测试自有 SQLite 的 `proofreading-query-adapter.ts` 与其测试；不接生产 reader、不改 `ItemCache`、不构建/启动应用、不跑性能/真实模型/远端。schema 版本仍为 `2`，没有新增持久表或索引；排序运行表只存在于 SQLite TEMP，连接设置 `PRAGMA temp_store=FILE`，每个候选使用独立的 `query_text_sort_run_<view_key>` 表。
+
+**语义与结构：**
+
+- 列表/视图查询新增可选 `search`（`keywords`、`scope`、`is_regex`、`case_sensitive`）和可选 `abort_signal`；正文搜索/排序由可选的 `text_source` + `text_identity` 读取条目正文，页面搜索由可选的 `page_text_source` 读取已翻译页面 markdown。缺条目正文源时活动搜索或 `src`/`dst` 排序在开始候选前失败；页面搜索在遇到页面行时要求页面正文源。正文源对当前身份返回 `null`（修订不一致）时拒绝续读；非法正则保持非过滤，并通过窗口的 `invalid_regex_message` 返回诊断。
+- 搜索复用 `create_text_keywords_matcher` 与 `read_item_source_text_parts`/`read_item_translation_text_parts`：原文范围匹配 `src` 与 `name_src`，译文范围匹配 `dst` 与 `name_dst`，全部范围取并集；页面仅在非 `src` 范围匹配已翻译正文。`src`/`dst` 排序复用 `compare_proofreading_text`（`Intl.Collator("zh-Hans-CN")`），同值继续按工程文件顺序、行号/页码、行类型和稳定键兜底；页面原文排序文本为补零页码，页面译文为空串。
+- 搜索与文件/状态/自然序排序组合时沿用 Q4b 的键集游标逐批缩小候选，只把命中行写入成员；批次返回已扫描行数，零命中批次不会提前结束。正文排序先把筛选后的行按有界块写入 TEMP 运行表，每块不超过 `chunk_rows`、每轮扫描不超过 `scan_budget_rows`，再按 `merge_fan_in` 多轮归并，最后把有序行写入视图成员；运行表与成员写入均为短事务，滚动窗口仍只按 `view_id + ordinal` 读取。
+- 机制候选上限为 `chunk_rows = 256`、`merge_fan_in = 8`、`scan_budget_rows = 1024`、`max_workspace_rows = 250,000`、`max_workspace_chars = 64 Mi` 字符；行数和字符数只统计本次排序工作区，不是 SQLite 文件字节数。归并写入前按“现有工作区 + 源运行行/字符”校验重叠峰值；超限丢弃候选并清理缓冲、运行表和临时表。默认行上限小于 Q0d `917,793` 行，因此大样本必须另行授权并校准，不能直接套用默认值。
+- 候选持有开始时的 `data_version`；条目增量、页面增量或页面删除推进版本后，后续扫描/归并和发布都会拒绝混修订。内容变化、取消、非法状态或超限都会丢弃候选且不替换活动视图；取消可在开始、构建中和发布前生效。发布、取消、失效和回收都会删除对应 TEMP 表，新候选开始前清理遗留运行表。
+
+**验证：**
+
+- 适配器测试 `15` → `23` 项，新增覆盖普通文本/正则/大小写、原文/译文/姓名/页面范围、非法正则、`src`/`dst` 升降序与自然序兜底、搜索与正文排序组合、分块运行表多轮归并（含扫描批大于 `chunk_rows` 时仍按块截断）、单条超长输入、工作区行峰值、取消（开始时、构建中、发布前）、内容变化、正文缺源（修订不一致）、迟到发布和缺正文端口。
+- `4` 文件 `56` 项定向回归、`typecheck`/`lint`/`check`/格式化检查通过。测试同时断言独立预期和 reader 对照；文本排序固定预期不依赖被测 SQL 生成或适配器自身输出。
+
+**未决与边界：**
+
+- TEMP 文件峰值已在 Q0d 全量校准中实测，组合校准进一步测得两代 + 两完整视图 + 全量排序 TEMP 的同点合计 `690,705,872` 字节，见「Q4c 大样本 TEMP 校准」与「Q4c 两代 + 两视图 + 全量正文排序组合校准」；工作区上限仍是机制候选，不代表生产预算。把 TEMP 峰值计入后，`Q4b` 的 `512 MiB`/`448 MiB` 候选升为 `768 MiB`（冻结公式含 TEMP）与 `704 MiB`（实测 WAL 含 TEMP），组合校准确认两者均未低估该结构，schema v2 上限已于 2026-11-14 冻结为 `768 MiB`。
+- 本轮未使用 worker，正文通过进程内窄源端口读取；`Q4d` 若改为 worker 传输，必须重新验证输入/输出拷贝峰值、取消和并发，不能沿用本轮内存结论。
+- 条目正文源、页面正文源与 `text_identity` 由调用方拥有；适配器的 `data_version` 只覆盖自身条目/页面增量入口。`Q4d` 必须在源修订前进时同步身份或重建适配器，并保证正文可见性与增量通知次序，否则只能依赖源端口按身份返回 `null`，页面正文没有等价身份守卫。
+- `Q4d` 生产接线已实现并通过定向验证；共享 reader 仅保留为测试 oracle，生产查询路径不再持有常驻评估 Map、`item_by_id`、`natural_row_ids` 或视图数组。性能、正式验收、构建/应用运行仍未开始。schema v2 上限已冻结为 `768 MiB`；`Q3` v1 `448 MiB` 保留为机制阶段历史基准。
+
+#### Q4c 大样本 TEMP 校准（2026-11-14，已授权并执行）
+
+**范围：** 在测试自有 SQLite 上把 Q0d 冷 T2 的 `917,793` 行导出写成一代 schema v2。输入 `items/entries.jsonl` SHA-256 `299F4F53F3F2B2EA2E51A95ADCE9A897170EDAB119C38F8D316453244D00874C`、`project_meta.json` `BCFC8F1563448AD99F6F0789AFD58DD72CB9322F975B10E38DC7E8751049FE0F`，与 Q4a/Q4b 一致。只读 Q0d 导出，不读写 `.lg`、不接生产 reader、不改 `ItemCache`、不构建/启动应用、不跑性能/真实模型/远端。为把 TEMP 文件纳入磁盘证据，连接显式设置 `PRAGMA temp_store_directory` 指向证据目录下的 `temp/`；测试生成的 `temp-monitor.mjs` 在 worker 中每 `10ms` 统计目录文件总字节，持久高水位另在每次发布后与关闭前直接读取目录。
+
+**输入与配置：**
+
+- 输入统计：`917,793` 行，`item_id`/`row_number` 顺序错误 `0`；`src` 字符 `20,009,395`、`dst` 字符 `15,926,060`、最长 `src` `542`、最长 `dst` `411`、空原文 `458,984`；状态 `PROCESSED = 454,337`、`RULE_SKIPPED = 459,645`、`DUPLICATED = 3,809`、`LANGUAGE_SKIPPED = 2`；`魔女` 原文/姓名命中 `14,724` 行。
+- 默认筛选只选常用结果组，首次运行只得到 `454,337` 行；失败读数保留在 `attempt-01-filtered-454337/`。正式运行显式传入本代全部 `outcome` 码（`NO_WARNING`、`RULE_SKIPPED`、`DUPLICATED`、`LANGUAGE_SKIPPED`），覆盖全部 `917,793` 行。
+- 机制配置：`chunk_rows = 256`、`merge_fan_in = 8`、`scan_budget_rows = 1024`、默认 `max_workspace_chars = 67,108,864`；`max_workspace_rows` 显式提高到 `2,000,000`。`1,000,000` 行上限在归并时失败，失败读数保留在 `attempt-02-all-outcomes-1m/`。
+
+**结果：**
+
+|操作|行数|耗时|TEMP 目录高水位|峰值来源|
+|---|---:|---:|---:|---|
+|导入并提交|`917,793`|`23,519 ms`（提交 `1,039 ms`）|—|—|
+|全量 `src` 升序|`917,793`|`623,181 ms`|`267,981,932` 字节（`255.57 MiB`）|`10ms` 采样瞬时|
+|全量 `dst` 降序|`917,793`|`408,494 ms`|`261,784,888` 字节（`249.66 MiB`）|`10ms` 采样瞬时|
+|原文搜索 `魔女`|`14,724`|`5,675 ms`|`189,919,232` 字节（`181.12 MiB`）|前序排序持久高水位|
+|搜索 + `src` 升序|`14,724`|`4,965 ms`|`192,238,504` 字节（`183.33 MiB`）|`10ms` 采样瞬时|
+|合计|—|`1,100,656 ms`|—|—|
+
+- **验证：** 两个全量视图、搜索视图与组合视图的全部成员都逐项对照独立预期，`0` 不匹配；每个视图校验首/中/末 `20` 行窗口与 `resolve_row_index` 的首、次、中、末样本；`PRAGMA integrity_check = ok`。
+- **TEMP 持久高水位：** 四次发布全部完成后、关闭前目录仍有 `189,919,232` 字节（`181.12 MiB`），主要文件来自 `src` 排序。`DROP TABLE` 与 `VACUUM temp` 不缩小已分配的 `etilqs_*` 文件，必须按连接生命周期内的高水位计入磁盘预算；`close()` 后 TEMP 文件全部删除。
+- **归并分析：** `917,793` 行按 `chunk_rows = 256` 生成 `3,586` 个运行文件；三级归并 `3,586 → 449 → 57 → 8`，最终 `7 × 131,072 + 289` 行，单组最大 `131,072` 行。第三级归并时“输出工作区 + 8 个源运行”同时存在，所需最低行上限为 `917,793 + 131,072 = 1,048,865`；因此 `1,000,000` 不足，`2,000,000` 可接受。默认 `250,000` 行不能覆盖该样本，工作区行预算必须按归并重叠而不是输入行数计算。**该三级归并是均衡层级估算，已由组合校准更正：适配器实际按 FIFO 队列归并，`512` 次归并组的最大组为 `786,721` 行，最低工作区行数为 `1,704,514`；`1,000,000` 仍不足、`2,000,000` 仍可通过。** 更正依据见「Q4c 两代 + 两视图 + 全量正文排序组合校准」与证据根 `...lg-memory-query-q4c-two-generation-calibration-20261114-01` 的 `merge-analysis.json`。
+- **磁盘：** 校准库 checkpoint 后主库 `247,644,160` 字节、`freelist_count = 0`；结构是一代行 + 四个视图（两个 `917,793` 行、两个 `14,724` 行），不能直接与 Q4b 的“两代行 + 两代完整视图”高水位配对。
+- **上限候选（未冻结）：** 沿用 Q4b 冻结公式 `422,555,648 + 67,108,864 + 32,768 + 267,981,932 = 757,679,212` 字节 ≈ `722.58 MiB`，`ceil_to_64MiB` 后为 **`768 MiB`**；实测 WAL 口径 `422,555,648 + 8,240,032 + 32,768 + 267,981,932 = 698,810,380` 字节 ≈ `666.44 MiB`，取整 **`704 MiB`**。这是把 Q4c TEMP 峰值复合到 Q4b 两代主库高水位上的候选；随后的组合校准已在同一次运行中同时达到该结构并确认两个候选均未低估，见下一小节。Q4b 未含 TEMP 的 `512 MiB`/`448 MiB` 不变。
+
+**证据：** `C:\Users\bennyli\AppData\Local\Temp\opencode\lg-memory-query-q4c-text-calibration-20261114-01`（`summary.json`、`readings.jsonl`、`calibration.test.ts.txt`、`temp-monitor.mjs`、`README.md`、`attempt-01-filtered-454337/`、`attempt-02-all-outcomes-1m/`）。`summary.json` SHA-256 `762D617332050B68A082A407E1C64D29F39B833255FBAEF953F23951FC2236A9`，`readings.jsonl` `B627A47F3E4E0F32F36B805F13457BC421317CE01126CCBBD02C8D46B9FACCB2`（`14` 行），`calibration.test.ts.txt` `4221D4A0A9693EB47B22FD5979ADABFFA9905BAD956645C1DB938CCC93B0996A`，`temp-monitor.mjs` `A217F4192030D775354B12CABB3262167AC40CD2AA4E188A32A53389515B545C`；两次失败归档的 `readings.jsonl` 分别为 `43A538B6C342DD81195162ADB7F5ABD85343FC08ACC11F030EBBF87CB5D32E27` 与 `E92B08A2D4AB979D68DE1AC12D1AEB8C745C2014A908C5050989E68DCBA823EF`。校准测试运行后已从仓库移除。
+
+**边界：** TEMP 瞬时峰值用 worker 每 `10ms` 采样，持久高水位是精确读数；更短命的临时文件理论上可能漏采。Q4c 校准只有一代行、四个视图，不能替代两代行 + 两视图口径；后续组合校准已补测两代行 + 两完整视图 + 全量排序 TEMP 的单次同点合计，但第三个完整视图、两代同时导入、worker 正文传输、输入/输出拷贝、作业并发、生产接线与性能均未验证。schema v2 上限已冻结为 `768 MiB`；`Q3` v1 `448 MiB` 保留为机制阶段历史基准。
+
+#### Q4c 两代 + 两视图 + 全量正文排序组合校准（2026-11-14，已授权并执行）
+
+**范围：** 在测试自有 SQLite 的单次运行中同时建立两代 `917,793` 行、每代发布一个完整自然序视图（共 `1,835,586` 个成员），并在第二代上运行全量 `src` 升序正文排序；用 worker 每 `10ms` 同时采样主库、WAL、SHM 与专用 `PRAGMA temp_store_directory` 下的 TEMP 合计。输入 `items/entries.jsonl` SHA-256 `299F4F53F3F2B2EA2E51A95ADCE9A897170EDAB119C38F8D316453244D00874C`、`items/warnings.jsonl` `E8B2392EE6313FA34B6B03CFF85104ABFBB233F2C75B95586C1EE25BF5A5F467`、`project_meta.json` `BCFC8F1563448AD99F6F0789AFD58DD72CB9322F975B10E38DC7E8751049FE0F`，与 Q4b/Q4c 一致。只读 Q0d 导出，不接生产 reader、不改 `ItemCache`、不构建/启动应用、不跑性能/真实模型/远端。排序候选在第一次写入第三个视图成员时立即取消，避免把第三个完整视图计入“两代行 + 两完整视图”口径。
+
+**结果：**
+
+|项|值|
+|---|---:|
+|两代提交|各改动 `1` 行，WAL 前后均 `8,240,032` 字节|
+|两个自然序视图|各 `917,793` 行、`46` 批|
+|两代两视图 checkpoint 主库|`422,547,456` 字节（比 Q4b 少 `8,192` 字节，差值为未建探针表）|
+|全量 `src` 扫描|`917,793` 行 / `897` 次 / `14,645 ms`|
+|归并组|`512` 次 / `3,502,947` 行输出|
+|排序到首个视图成员|`85,579 ms`|
+|首个成员|`row_key = 2`，与独立预期一致|
+|TEMP 峰值|`268,113,256` 字节（`255.69 MiB`）|
+|TEMP 持久高水位|`189,919,232` 字节（`181.12 MiB`）|
+|组合监控样本|`5,118` 个（间隔 `10ms`）|
+|组合合计峰值|`690,705,872` 字节（`658.71 MiB`）|
+
+组合峰值构成为主库 `422,547,456` + WAL `12,392` + SHM `32,768` + TEMP `268,113,256`；全采样 WAL 最大为 `37,112` 字节，上限计算仍沿用 Q4b 的观测值 `8,240,032`。这是同一采样点的实测合计，闭合了 Q4b 主库与 Q4c TEMP 只能事后复合的缺口。`85,579 ms` 只覆盖扫描、全部归并组和首个成员写入，不包含把全部行写入视图及发布，不能与 Q4c 单代全量排序耗时直接比较，本轮不作为性能结论。
+
+**上限计算（未冻结）：**
+
+|口径|原始值|取整候选|
+|---|---:|---:|
+|冻结公式含 TEMP：`422,547,456 + 67,108,864 + 32,768 + 268,113,256`|`757,802,344` 字节（`722.70 MiB`）|**`768 MiB`**|
+|实测 WAL 含 TEMP：`422,547,456 + 8,240,032 + 32,768 + 268,113,256`|`698,933,512` 字节（`666.55 MiB`）|**`704 MiB`**|
+|同点实测合计|`690,705,872` 字节（`658.71 MiB`）|`704 MiB`|
+
+`768 MiB` 保留 `64 MiB` WAL 预留；`704 MiB` 依赖 WAL 不超过 `8,240,032` 字节。同点实测合计低于 `704 MiB` 约 `45.29 MiB`。schema v2 上限已于 2026-11-14 冻结为 `768 MiB`；`Q3` v1 `448 MiB` 保留为机制阶段历史基准。
+
+**归并队列修正：** 观测到 `512` 次归并组、`3,502,947` 行输出。适配器实际按 FIFO 队列每轮取队首 `8` 个运行、合并后追加队尾，而非均衡层级。确定性复算与观测一致：初始运行 `3,586` 个（`3,585 × 256 + 33`），最大组 `786,721` 行，最终运行 `[131,072, 786,721]`，最低工作区行数 `917,793 + 786,721 = 1,704,514`。Q4c 的均衡层级估算 `1,048,865` 偏低；`1,000,000` 仍不足、`2,000,000` 仍可通过，默认 `250,000` 无法覆盖该样本。
+
+**验证：** 两代各 `917,793` 行、`917,976` 条结果；`source_blank = 458,984`；提交改动均为 `1` 行。两个视图成员合计 `1,835,586`；第一代视图在第二代发布后为 `retired`，第二代视图为 `active`；活动视图首/中/末 `10` 行窗口与 `resolve_row_index` 样本匹配，退役视图经第一代适配器读取返回空身份。`src` 升序首个成员与独立预期一致；取消后 `collect_view` 删除 `1` 个成员并移除候选元数据，成员总数回到 `1,835,586`。`PRAGMA integrity_check = ok`；关闭后 WAL/SHM 为 `0`，TEMP 目录为空；删除校准库后主库/WAL/SHM 均为 `0`。
+
+**证据：** `C:\Users\bennyli\AppData\Local\Temp\opencode\lg-memory-query-q4c-two-generation-calibration-20261114-01`（`summary.json`、`readings.jsonl`、`calibration.test.ts.txt`、`combined-monitor.mjs`、`merge-analysis.mjs`、`merge-analysis.json`、`README.md`、`attempt-01-summary-after-close/`）。`summary.json` SHA-256 `AA4A3B24577A750E3C08C03CFCF239C5EC9F843462F9F4E3B590E590525C06D0`，`readings.jsonl` `1319A0479A0E649C7CD386FFF7C83B469C7D32F27E25B2C9E36802A609B85E9D`（`45` 行），`calibration.test.ts.txt` `E8FDB745F5FF4E63DF40D447D265435C942F1195253BBD78B4AEF6E4D7282B05`，`combined-monitor.mjs` `7AB8F3D8E417A1E578D487FC15B0E3A8DF30910A3AC9E7482BB16967B5EC9E31`，`merge-analysis.json` `77717D6AC7EB32D745F0122E7C009D0F2A87A66FA1F5F18B7099F0605F9064A9`，`merge-analysis.mjs` `4CD7700812F311D25040B0129BEDA38D85032859FEC66F3B91D7457BE387A754`，`vitest.log` `C2BD16223AC097A54D2C6962D3D0029FA50124C3AA6BCF9E537CEABEA9E246FE`。第一次运行完成全部测量，但在 `db.close()` 后构造 `summary.json` 时读取视图状态失败；该次读数归档在 `attempt-01-summary-after-close/`（`readings.jsonl` `4A62B8A5EC91809F17D9D8D9ECC730EF77BB9E8CDECF9F044B02F88EAC001276`，`vitest.log` `D460FFF11449C77055853082FF1AEFBD53246AB91A68F7188F72197A2255EB15`），正式证据以本次 `summary.json` / `readings.jsonl` 为准。校准测试运行后已从仓库移除。
+
+**边界：** 只覆盖“两代行 + 两完整视图 + 一个全量排序候选”的单次结构；第三个视图在首个成员处取消，因此没有“三个完整视图 + TEMP”场景。未覆盖两代同时导入、并发作业、worker 正文传输、输入/输出拷贝或多会话聚合。TEMP 采样间隔 `10ms`，更短命文件理论上可能漏采；持久高水位与关闭清理是精确读数。未接生产 reader、未改 `ItemCache`、未构建/启动应用、未跑性能/真实模型/远端；未暂存、提交或推送。
+
+#### Q4d 生产接线实现（2026-11-14，已授权并执行）
+
+**范围与落点：**
+
+- 新增 `src/shared/proofreading/proofreading-query-port.ts`，定义 `ProofreadingQueryPort` 与全量候选发布句柄；`ProofreadingCache` 只依赖该端口，测试注入 reader 端口、生产注入 SQLite 会话，两条路径不并存。
+- 新增 `src/backend/database/proofreading-query-session.ts`：拥有单个 `node:sqlite` 连接、活动/候选两代适配器、页面状态与正文投影、会话目录和磁盘上限；建库、同步、增量、视图、上下文、warning/面板查询均返回共享 reader 的公开形状。
+- `ProofreadingCache` 改为按需创建生产端口：并发创建合并为一次、清理后迟到的会话立即关闭、`dispose()` 等待目录删除；存储致命错误按身份允许一次自动重建，再次失败保留原错误并停止自动重试，直到身份变化或显式清理。
+- `CacheManager` 注入 `ProofreadingTextSource` 和 `ProofreadingQuerySession.create` 工厂；无会话根时使用 `:memory:`，测试不写盘。`BackendServices` 传入 `AppPathService.get_query_cache_root_dir()` 并在关闭阶段等待 `cache_manager.dispose()`。
+- `AppPathService` 新增 `<data_root>/query-cache` 会话父目录。会话目录为独占的 `session-<pid>-<uuid>`；创建前回收已退出进程的残留目录，不删除存活进程、其他实例或非会话目录。
+- 适配器新增文件/页面独立同步、上下文读取、页面复制/删除、代读取/删除、正文身份更新和退役视图身份读取；全量重建候选沿用当前文件列表，并补齐旧代仍有行的条目和页面路径，避免同一工程重建时因已移除文件抛出未声明路径。
+- 新视图发布后旧活动视图立即退役，会话按批回收其成员；文件结构变化撤销活动视图并回收，页面同步只剪除删除页并重排成员序号。生产查询路径不再引用 `createProofreadingReader`；`item_by_id`、`natural_row_ids` 和视图数组仅保留在共享 reader 中作为测试 oracle，不在生产会话内持有。
+
+**生命周期、错误与资源回收：**
+
+- 生产磁盘上限为冻结的 `768 MiB`（`805,306,368` 字节），计入主库、WAL、SHM 和会话 TEMP；每次全量提交、批次追加、文件/页面同步、增量、列表发布后检查。超限先 checkpoint 复读，仍超限则关闭连接、删除本会话目录并报 `file.io_failed`，由上层标记不可用。
+- 错误映射沿用 Q3 冻结口径：IO/FULL/CANTOPEN/READONLY/PERM → `file.io_failed`；NOTADB/CORRUPT → `file.invalid_structure`；BUSY/LOCKED → `database.busy`；其余保留 `database_error` 上下文。会话在存储致命错误后 `is_available()` 返回 `false`。
+- 全量候选在 `commit` 前不可见；提交失败或取消只丢弃候选代，不撤销仍可服务的活动代。文件结构变化和完整代切换使旧视图失效；页面内容更新保留视图，页面删除剪除成员。同步、增量或视图查询等待期间源修订前进时，`ProofreadingCache` 以 `stale_proofreading_sync` 拒绝旧结果。
+- `clearProject()`、会话创建失败、查询失败后清理、组合根关闭均释放生产端口并等待目录删除；固定测试 reader 不随生产故障回收。
+
+**验证：**
+
+- `npm run typecheck`、`npm run lint`、`npm run check` 通过；本任务文件格式化检查通过。
+- `6` 文件 `86` 项定向回归通过：`proofreading-query-adapter` `25` 项、`proofreading-query-session` `6` 项、`proofreading-cache` `31` 项，以及 `cache-manager`、`app-path-service`、`backend-services` 覆盖生产组合与关闭清理。
+- 会话测试覆盖独占目录创建/删除、内存模式、全量发布后文件/页面独立同步、条目增量保留视图、页面删除剪除、磁盘超限关闭删库、已退出进程残留回收、同一工程重建补齐已移除文件路径、连续列表查询回收退役视图成员。
+- 缓存测试覆盖固定 reader 行为门、生产工厂一次性恢复尝试、并发创建合并、清理后迟到会话、查询身份复核和现有列表/警告/上下文/面板语义；`cache-manager` 使用真实 `ComputeWorkerClient` 与 `:memory:` 会话串联组合根。
+
+**边界：**
+
+- 未构建或启动应用，未跑性能、真实模型或远端；未暂存、提交或推送。
+- 大选择、warning 导出和 `items_by_row_ids` 的完整数组响应峰值、PDF 页面 Map/正文预算、worker 正文传输与并发会话聚合仍未实测；这些属于 `Q4d` 验证矩阵和后续性能/验收工作，不因接线通过而视为已满足。
+- `Q4d` 不改 `Q3` v1 `448 MiB` 校准证据，不撤 `ItemCache`；schema v2 具体列/索引集合仍为候选。共享 reader 保留为 oracle 是行为门需要，不是生产双路径。
+
+### Q5 — 迁移其余消费者，最后撤掉全量正文缓存
+
+此阶段按依赖拆分审阅，不能为了快点删除 `ItemCache` 跳过消费者。
+
+|子步骤|范围与正确性责任|
+|---|---|
+|Q5a 统计与工作台|SQL 聚合替代完整条目分组；复用当前完成率、跳过与 PDF 计数口径，包含零条目资产|
+|Q5b 写入范围|事务内按真实重复身份读取目标及同组成员，替代 `readItemWriteScope`；哈希只作候选，必须精确比较防碰撞；不因缓存撤除而全表回读|
+|Q5c 工作区|流式读取既定顺序、写入 entries/extra/warnings；快照指纹、预演冲突、计数和失败清理不变。处理完整条目和宽警告出口是新设计，不自动恢复旧 P2 实现|
+|Q5d 质量统计|分批准备文本组、累计计数与样例，保证原 `reference_mappings`、规则父项及增量失效语义；不再生成完整 worker 输入|
+|Q5e 批量规划|迁移任务目标准备、进度、token 计数、上下文和 planning worker 输入。目标与配置仍按任务启动快照固定，不能改为读到一半采用新译文或漏掉跨批上下文；用本地确定性桩验证，无真实模型|
+|Q5f 加载与提交|改写 `ProjectDataSnapshot.items`、完整提交载荷、打开期预过滤与重复协调；安装会话和公开通知只能发生在事实提交及必要运行态准备成功后|
+
+所有读口明确为窗口、按身份、有界扫描或聚合。同步调用转异步时检查 API、bootstrap、任务与前端直接消费者的迟到响应和错误恢复。大范围导入/导出本身可处理 `O(N)` 数据，但必须披露是否仍有全量瞬态对象，不能把加载期问题藏到任务启动。
+
+**交付/门：** 对照 `Q0a` 清单重查所有 `readItems` / `get_all_items` / 提交事件和任务规划路径，逐项解释剩余全量读取，尤其区分工作区导出、译文生成、远程资产处理及一次性迁移。确认不会因查询、保存或统计重新建立完整正文 `Map`；保留的全量瞬态路径须说明触发条件、峰值风险和是否影响本次目标，不自动扩大为远端实测或迁移重写。只有对应替代路径通过行为与产品验证，才删除原全量缓存与失效抽象。只撤正文条目缓存，不顺手删除小型文件/规则/提示词缓存或尚未评估的独立组件。
+
+### Q6 — 真实产品集成、正式 A/B 与交付决定
+
+- 每个保留候选既对比上一通过阶段，也最终对比固定 `U0`。禁止逐步移动基线来掩盖累积回退。
+- 没有生产双路径/按规模开关来维持两个 reader；实验 oracle 和旧构建保存在测试或隔离目录。最终候选不携带临时诊断 API、强制 GC 或探针。
+- 完成第 6、7 节，交付收益、代价、失败与未验证范围。只有全部冻结门槛通过才建议交付；不由“代码已合并到工作区”自动获得安装替换授权。
+
+## 6. 性能评估协议（已做机制检查，正式比较前仍须冻结）
+
+本节是后续协议，不追认既有 Q1 为正式验收。已有运行的实际配置和缺口见 §1.1；增加采样、环境记录或驱动门须在新证据根进行，不能补写旧轮数据。
+
+### 6.1 场景与样本
+
+|场景|观察区间与目标|
+|---|---|
+|T0 打开工程|打开事务、预过滤/重复协调、安装后空闲；不能只计 reader 同步|
+|T1 冷校对与热查询|首次完整评估、首窗口；固定筛选/排序/搜索序列、连续滚动、远处跳转、锚点和上下文；随后空闲|
+|T2 工作区快照与 JSONL 导出|冷状态直接准备完整快照、已有 reader 后导出分别测；包含实际格式投影、写盘、原稿准备和清理，不等于译文生成|
+|T3 连续局部变更|同进程至少 5 轮正常提交、查询与快照刷新；观察单次保存是否全表化、缓存预算与平台趋势|
+|T4 重建与失效|规则/语言/格式上下文变化、文件重排、完整条目替换、PDF 增量、切工程；观察两代重叠与取消|
+|T5 任务消费者|本地确定性批量规划/提交、质量统计；覆盖目标、上下文、token 边界和任务结束后回落|
+
+- 小型语义夹具覆盖空工程、稀疏/大主键、多文件、同名内部路径、嵌套姓名、非空 `extra_field`、长单条、无警告/全警告、多个警告/术语同时命中、TXT/PDF 混合。
+- 真实小工程从小型自有源文件创建；超长单条等压力夹具单独标识，不与普通小工程合并。样本清单同时记录条目、正文与资产体积、规则规模及结果密度，不用行数推断加载/解压/原稿准备成本。
+- 只读核对发现：历史 `lg-p3-p1-20261106-01/fixtures/m1-2000.lg` 为 `192,303,104` 字节，约 `183 MiB`；`make-fixture.mjs` 复制母本后只裁剪 `items`，保留原 `assets`。依据为该归档的 `S0-manifest.md`「附加夹具」与生成脚本；其旧 A/B 身份仍成立，但不能当作真正的小资产基线，也不能悄悄改写旧样本来修正这个限制。
+- 中等合成样本建议 `100,000` 行验证规模增长、连续操作与缓存预算；大样本复用已冻结的 `917,793` 行工程的独立副本，先验证哈希和合法使用范围。样本无 PDF/姓名/复杂元数据的限制必须保留，另用自有夹具补覆盖。
+- 同行数另设不同文本长度、较多证据和较多文件分组，防止只对短 TXT 的容器开销优化。
+- 冷分为新进程/无查询缓存、会话热命中和 OS 文件页缓存状态；不把新进程宣称成磁盘物理冷启动。不清用户 OS 缓存、不修剪工作集制造收益。
+
+### 6.2 指标与采样
+
+- **主指标建议：** 完成规定操作后固定空闲窗口末段的进程树私有提交；同时单列 main PID。目标是长期总占用，不以 `heapUsed` 下降或另一个进程增大代替。
+- 每个规定终态在操作完成标记 `t_done` 后观察至少 `60 s`，基础稳态窗口明确为 `t_done + 40 s` 至 `t_done + 60 s`，按同一 tick 汇总进程树私有提交后取中位数，并报告斜率和极差；不以采样器启动零点代替操作完成时间。稳定性判定和延长上限在采集前冻结，延长时仍保留基础窗口及延长结果，不挑最好端点。
+- 同时报完整区间峰值私有提交、主进程和进程树工作集、负载耗时、单动作延迟分布、CPU、读写字节、数据库/临时文件/WAL 峰值与最终残留。工作集合计可能重复共享页，不能直接当独占物理内存。
+- 主进程采样优先复用已验证的独立采样器，目标间隔 `50 ms`，绑定本轮独立可执行路径与 PID，记录实际间隔和缺口。进程树按同一 tick 的 root 与所有后代逐 PID 合计，不能只合计名为 `app.exe` 的进程，也不能叠加各 PID 在不同时间的最大值；线程不另加 RSS，采样器、mock 和比较器不计入产品树。
+- 历史 `sample-tree.ps1` 的目标间隔为 `1 s`，另有枚举耗时；可用于稳态和粗粒度趋势，不能据此排除短寿命子进程或短峰值。`Q0b` 验证覆盖和采样成本；正式峰值门若依赖进程树，先验证更密的树采样或短寿命进程补充采样，再以同一方法配对。覆盖不足时峰值结论为未决，不能用约 `50 ms` 的主进程峰值替代完整进程树峰值放行。
+- 热窗口和常见查询按动作分别统计，每个受验收动作每轮至少 `30` 次，固定参数、命中规模、顺序、预热及计时边界，记录样本数、中位数、p95 和最大值。`window`、`row_ids_range`、`row_index`、`items_by_row_ids`、`context`、`filter_panel` 分开；筛选、全文/正则、正文排序另列。混合动作总数/分位数只作附录，不能替代动作门。
+- 冷同步、完整导出和规则重建分别计时；首次保存与后续同类保存分开。主指标终态也须绑定实际完成的操作（例如本轮 T1 是保存及旧/新视图检查之后），不能改称纯评估后稳态。不得通过提前预热重复组、换保存对象或大量热命中掩盖冷成本。
+- 若另获可选诊断授权，再记录实际线程身份与各 isolate 的 `heapUsed`、`heapTotal`、`external`、`arrayBuffers`；后两者有包含关系，不相加。长循环在工作量检查点取样，不能只靠被阻塞的 timer。相邻阶段的进程读数不直接证明容器成本，诊断结果不混入无探针正式 A/B。
+- SQL 记录代表查询的 `EXPLAIN QUERY PLAN` 与实际耗时/扫描范围，不能把“用了索引”当作最终内存和速度证据。连接页缓存预算、排序 spill 与缓存命中率同时记录。
+- 正式比较使用无探针、无强制 GC 的相同发行构建条件。GUI 的 main/Backend Runtime/compute 和工作区脚本进程都纳入拓扑清单；孤立 Node 原型仅用于机制诊断。
+
+### 6.3 建议验收门槛（尚未由用户冻结）
+
+|项目|正式采集前提请确认的建议|
+|---|---|
+|正确性|第 3、7 节全部通过；数据、证据、顺序、修订与失败语义不能用性能收益抵消|
+|最终稳态收益|大工程 T1/T2 私有提交中位数相对 `U0` 至少下降 `20%`，且超过基线跨轮波动；这是建议目标，不是收益预测|
+|其他内存|完整运行峰值不出现超过噪声的 `>10%` 回退；小工程、任务收尾及连续轮次不能以占用转移或持续增长换收益|
+|负载耗时与保存|打开、评估、导出、规则重建、规划和正常提交的对应耗时无明显回退；建议上限为基线 `+10%`，极短动作使用预先冻结的绝对容差|
+|交互延迟|建议热窗口 p95 `≤100 ms`、常见无正文扫描筛选 p95 `≤300 ms`，同时限制相对基线回退；全文/正则/正文排序单列，不混入此口径|
+|资源与恢复|内存缓存、排队量和临时磁盘遵守冻结预算；取消/关闭有界；磁盘满和坏缓存不损害 `.lg`、不返回错误修订|
+
+以上数字仍是建议，尚未核到用户冻结记录。Q1 单轮结果已经可见，因此后续协议必须注明“见到既有结果后制定，仅适用于新轮次”，不得倒填日期或改称原有验收。正式新候选的预算、阈值与算法须在其采集前固定；若本已超交互建议，先确认目标，不在新结果出来后临时放宽。`Q0` 单轮只用于预检和量级摸底；不能用同一空闲窗口内的数百个采样点冒充数百轮独立基线。跨轮噪声数值从正式重复中取得，方法和复测上限先冻结；证据不足时列为未决。阶段性机制改善不等于通过最终收益门。
+
+### 6.4 配对、环境与证据
+
+- `Q0` 的单轮摸底按 §5 的子阶段门执行，不强制提前重跑完整矩阵。`Q1` 起先小样本正确性，再视必要性和授权至多一对代表性大样本机制检查；最终候选对 T1、T2 冷工作区、T2 已有 reader 后导出三种负载分别做至少 `3` 对正式运行，按 `AB/BA` 交错顺序串行执行，不合并冷/热结果。其他高成本场景先一对风险检查，不据一对宣称统计性收益；是否扩展由冻结协议决定。
+- A/B 使用相同输入、资源、依赖、Electron/Node/V8、构建参数和驱动；隔离应用根、工程副本、用户数据、Chromium 目录、日志、端口与查询缓存目录。无关现有工作区改动在两侧一致。
+- 运行清单显式记录角色、源码快照、精确产品差异、构建/资源哈希、驱动版本、样本及协议版本，不只写 A/B 或版本号。固定 `U0`、上一已通过候选、本阶段候选分开；Q1 尚未通过，不能自动占用“上一已通过候选”角色。复用旧构建须引用其构建对应证据，不能因当前源码/计划变化就重标旧构建身份。
+- 冷 T2 必须绑定同证据根、同构建、同未编辑输入修订的已完成 T1 相应警告基准，并核验绑定文件哈希；不得跨根、跨候选或回退历史预期。Q1 本轮的 B 绑定仅证明 B；未来要验证候选，须为候选另列 T1/T2 与 reset 身份，不改旧轮应用根或偷换预期。
+- 不停止用户实例。每次新运行在启动前、主要阶段边界和退出后实际保存环境记录：时间、OS/CPU/内存与运行时版本、可用内存/提交压力、相关磁盘余量及并行负载概况，同时记录采样缺口；不读取无关进程的敏感命令行或用户配置。汇总应引用真实文件和哈希，缺失须列缺失，不能留下不存在的 `environment-*.json` 声明。受当前并行负载严重干扰时按预定规则暂停或报告阻塞，不事后把坏结果挑作无效样本。
+- 原始采样、构建身份、输入哈希、阶段标记、正确性 canonical、SQL 计划、取消和清理日志写入批准临时根 `C:\Users\bennyli\AppData\Local\Temp\opencode` 下新的 `lg-memory-query-<阶段>-<运行标识>` 目录。复用旧驱动前先验证契约，不修改旧证据目录。输出比较使用应用退出后的独立比较器，优先流式计算哈希与首个差异，不在测量时同时物化 A/B 大结果。
+- 正确性不等价、崩溃、OOM、取消失效是产品失败，不作无效样本。驱动或资源预检故障最多修正重试一次，保留原尝试；性能噪声是否复测按该轮采集前冻结的上限处理，当前尚无正式上限，不据此自动补跑。
+
+### 6.5 下一次运行前的准入与待冻结项
+
+以下不是本次运行授权，也不要求为 Q1 收口立刻补跑。小型机制测试与正式 A/B 分层准入，避免为了核对一个单点先建设整套性能平台。
+
+|范围|开始前必须满足|
+|---|---|
+|任何新的应用运行|明确目的、候选/参考角色、场景与运行次数；授权应用/样本/新证据根；锁定身份；驱动反例与小样本正确性通过；端口、路径和资源预检通过；环境记录及退出清理可核对|
+|声称工作区正确性|除上述项外，entry/extra ID 完整性与内容、姓名/元数据比较、短 `fp` 语义、同根同构建 T1 绑定及 reset 检查可靠；只测 T1 不因此被强迫补 T2|
+|使用完整进程树峰值门|先用测试自有短宿主验证发现/绑定/退出采样，以及与树 tick 的时间对齐、去重和采样成本；不能直接把子进程单独最大值加到树峰值。未覆盖则只报观测峰值，完整峰值门保持未决|
+|正式收益/回归验收|冻结 §6.3 数字、按动作样本数、配对顺序与统计方法、噪声判据、超时、稳定性/延长规则、无效样本规则、最多对数及重试成本上限；至少 `3` 对不等于统计必然充分，达到上限仍不清楚则保持未决|
+
+尚待确认的正式参数必须在运行版协议中填成可执行规则，不能只写“超过噪声”或“无明显回退”：
+
+- **配对与噪声：** 建议每对按候选/参考角色计算相对变化，以各对变化的中位数汇总，同时报告参考侧跨轮离散程度和所有单对读数。采用哪种离散统计、何种比较规则、百分比与绝对容差如何组合，以及最多追加几对仍须确认；不能用本轮单对推导。
+- **稳态与采样：** 保留 `t_done + 40…60 s` 基础窗口，明确斜率/极差允许值、最大延长时长、所需有效 tick、最大采样缺口和超限处理。不得事后挑窗口，也不把窗口平稳当作跨轮噪声低。
+- **阶段预算与覆盖：** 在 Q2/Q3 等设计门冻结对应预算和受影响场景，正式终验才执行其必要矩阵。Q0b 已有的小样本预检可复用为参考，但不能代替新候选的直接影响验证；不默认追加大样本 T3/T4/T5。
+
+若只申请新的机制检查，应明确豁免了哪些正式项、能回答什么以及不能作何种验收结论；不能把尚未解决的测量限制包装成通过。
+
+## 7. 测试与验证入口
+
+遵循 [WORKFLOW](docs/WORKFLOW.md)、[project-test](.codex/skills/project-test/SKILL.md) 与[跨边界测试](.codex/skills/project-test/references/cross-stack-boundaries.md)。本节列后续验证安排，不将以下命令记为本次已执行；历史驱动测试、产品测试源码覆盖和已核对的产品运行日志须分栏记录。Q1 收口先核记录，再决定是否另行授权补测。
+
+### 7.1 复用与补齐
+
+|变化|已有入口及新增覆盖重点|
+|---|---|
+|批次和边界隔离|`item-cache.test.ts`、`compute-worker-client.test.ts`、`compute-worker-entry.test.ts`、`compute-worker-task.test.ts`、`compute-worker-integration.test.ts`；真实线程单批背压、FIFO、取消、退出重建|
+|正文/评估拆分与查询|`proofreading-reader.test.ts`、`proofreading-cache.test.ts`、`proofreading-query-service.test.ts`；独立预期与冻结旧构建结果，不只比较共用实现输出；补源先提交时的修订错配、旧计数扣减、源/响应嵌套隔离及失败代清理|
+|SQLite 语义|`project-database-access.test.ts`、`database-operations.test.ts` 及新查询缓存的同名测试；真实文件、事务、锁、磁盘失败、连接作用域、未发布代不可见|
+|列表契约|完整有序 ID、总数、空窗口、旧 `view_id`、普通编辑后成员不变但内容更新、结构变化失效、锚点、反查、上下文、PDF 混排|
+|文本语义|`list.ts`、`text-pattern.ts`、`literal-matcher.ts` 的测试及调用者；全半角、组合字符、`ß/ẞ`、希腊词尾、姓名、空白、正则和同值排序兜底|
+|事实提交与统计|`project-write-store.test.ts`、`project-committed-change.test.ts`、`project-lifecycle-service.test.ts`、`project-summary-service.test.ts`；重复协调、统计、提交后失败和事件回流|
+|工作区与预演|`workspace/service.test.ts`、`agent-workspace-write.test.ts`、`workspace/runtime/bootstrap.test.ts` 及工具消费者；字节/指纹/计数一致、修订漂移中止、文件清理|
+|批量规划与质量统计|`batch-translation-project-store.test.ts`、`core/batch-translation-runner.test.ts`、规划与统计直接调用者；目标固定、跨批上下文、合并结果及失效|
+|真实产品边界|`GuiBackendBootstrap`、Backend Runtime、Gateway、生命周期与 native 清理相关测试；区分 `in_process` 业务测试、真实 compute 线程测试和完整 GUI 拓扑证据，隔离 Electron 中验证资源、句柄和关闭|
+
+不新增依赖内置技能具体名称、数量或正文的测试；使用测试自有资源。可调缓存预算测试断言边界和行为，不用内部字段名或当前常量值代替业务证据。
+
+### 7.2 按阶段执行
+
+```powershell
+npm test -- --project node <本阶段测试文件及直接调用者...>
+npm test -- --project renderer <若异步交互契约受影响的测试文件...>
+npm run typecheck
+npm run lint
+npm run check
+npm run format -- --check <本阶段支持格式化的文件...>
+```
+
+- 源码阶段执行适用静态检查和目标测试；影响无法可靠界定时才扩大到完整项目。包含真实线程与 SQLite 的测试不得全部替换成 mock。
+- `Q4`/`Q5` 涉及列表、异步与查询寿命，低层测试之外，追加隔离真实 GUI 走查：打开、筛选、排序、搜索、滚动/跳转、选区、编辑、上下文、PDF、切换与关闭。记录窗口/缩放和原界面作为视觉依据；本计划不主动改视觉。
+- 正式产品 A/B 在另获构建/运行授权后执行，并复用既有资源准备入口；不等于运行安装版，不修改用户安装。
+- 文档阶段只做路径、链接、范围和差异检查；Markdown 不在项目格式化脚本处理范围，不为本文件运行无关全仓测试。
+
+## 8. 继续、停止和回退
+
+|结果|决定|
+|---|---|
+|行为不等价或源/缓存修订错配|立即停阶段；定位拥有者与发布边界，不用性能收益抵消|
+|小样本正确，正式收益未超过噪声|列为未决；按既定复测上限处理，不自动扩大样本或改阈值|
+|JS 堆下降但进程树私有提交不降|只记录堆改善，调查原生/进程转移；不宣称长期占用目标达成|
+|稳态降低但保存、全文查询或取消明显退化|停在上一个已通过候选，评估能否修复；需要放宽产品要求时请用户决定|
+|只有峰值降低，稳态更高|不满足本次主要目标；不重复用旧 P1 峰值收益代替验收|
+|收益成立且正确性、预算、延迟均通过|交付证据与候选清单，等待下一阶段或安装授权|
+
+每阶段保留可重现的上一通过候选和本阶段差异。回退只处理本任务自己在隔离候选中的改动及明确拥有的缓存材料，不 `reset`/覆盖当前用户工作区，不回退 P1、不删除无关改动、不修改冻结报告。任何用户工程格式迁移方案均须先另获授权和验证恢复路径。
+
+“上一通过候选”必须有对应审阅结论，不包含尚未确认保留的 Q1。后续允许以未证实收益的 Q1 为研究起点时，明确标注，不能用阶段累积便利替代正式相对 `U0` 的判断。
+
+## 9. 当前交付与下一步
+
+- [x] 阅读当前缓存、reader、数据库、事实写入口、消费者、相邻测试及工作流，形成风险与依赖清单。
+- [x] `Q0a` 冻结 `U0`、消费者清单、契约矩阵与驱动规格；`Q0b` 小样本预检、`Q0c` 中样本及另获授权的 `Q0d` 大样本摸底已完成。
+- [x] Q1 “先投影、后深克隆”单点实现与隔离候选构建完成；不是所有 Q1 动作均完成，也不等于候选已通过保留决定。
+- [x] 新证据根的 preflight、一对 T1 及参考 B 冷 T2、分析/汇总/清理完成；旧失败证据保留。本轮没有 Q1 候选冷 T2 对照、热工作区配对或正式多轮验收。
+- [x] 上一轮仅更新本计划，纠正状态、复制链、证据边界与后续门；不改产品、驱动、夹具、原始 JSON、构建或失败归档，不启动测试、构建、应用和性能运行。本轮 Q2b 定向验证见下项。
+- [x] 按 Q1 收口清单只读核对产品测试运行记录与七文件差异，用户选择决定 C：作为未证实收益的研究起点保留，不作为通过基线；未追加运行或撤出代码。
+- [x] 完成 `Q2a` 只读设计审查并获接受，确认源端口、修订一致性、旧计数贡献、完整代发布、隔离和预算边界。
+- [x] 执行 `Q2b` 最小责任分离与针对性测试；修正 `src`/`dst` 排序瞬态后，`typecheck`、`lint`、`check`、本任务文件格式化检查与 `6` 文件 `75` 项定向测试通过。`Q2c` 评估后暂缓，收益未决。
+- [x] 只读盘点 `node:sqlite` / `ProjectDatabase` 连接、PRAGMA、事务、取消、会话身份、临时文件原语、错误码与测试夹具，交付 `Q3` 只读设计门；未创建 SQLite 文件、未改产品代码、未运行测试或应用。
+- [x] 用户裁决 `D3` 为 `A`：`Q3` 只验证磁盘机制、不接生产 reader，生产内存收益由 `Q4` 迁移查询后兑现；已同步修正 §4.1/§4.2/动作 4 措辞。
+- [x] 冻结 `D1` 存放根、`D2` 连接/WAL、`D4` schema 版本、`D5` 错误码、`D6` 预算数值（连接数 1 写 0 读、`page_size=4096`/`cache_size=-16384`、`wal_autocheckpoint=1000`/WAL 64 MiB、单批 20,000 条/16 MiB、最多 2 代、磁盘空间按校准方法回填），定为 Q3 实现与适用对照的固定基准；**冻结不等于实现授权**。
+- [x] 用户单独授权并完成 `Q3` 小样本机制实现与审查修复：新增 `src/backend/database/proofreading-query-cache.ts` 与 `.test.ts`（落在 `database/` 是因 `npm run check` 禁止 `cache/` 直连 `node:sqlite`）；修复清理边界、事务收尾、会话/代身份、代预算、WAL 观察与关闭重试缺口后，`23` 项新测试 + `7` 文件 `98` 项定向回归通过，`typecheck`/`lint`/`check`/格式化检查通过。不接生产 reader、不改 `ItemCache`/现有缓存链路、不构建/不启动应用/不跑性能，验证结果见「Q3 小样本实现」。
+- [x] `D6` 磁盘空间绝对上限已按冻结方法校准并回填：用 Q0d `917,793` 行导出写两代真实磁盘投影，两代主库高水位 `355,450,880` 字节，上限 `448 MiB`；新增每批/发布/增量/回收边界的绝对上限检查与超限关闭/删库/`file.io_failed` 回归（`23` 项测试）。`Q3` 机制阶段收口；生产接线、迁移 reader、撤除常驻评估 Map 属 Q4 之后，须另行授权。
+- [x] 完成 `Q4` 只读设计门（2026-11-13）：盘点生产查询入口、Q3 schema 差距、自然序/视图失效/搜索排序语义与热缓存边界；推荐共享语义核心 + SQL 适配器、schema v2、仅保留最新视图、Q4a—c 测试自有 SQLite、Q4d 生产接线。未改产品代码、未创建 SQLite、未运行应用/测试/性能；设计内容见「Q4 只读设计门」。
+- [x] 按审阅后的授权补齐 `Q4` 契约：跨批身份复核、单候选与短事务发布、默认值/预算区分、完整输出边界、面板精确语义、独立预期及持续超限停止重建；只改本计划，schema/索引与未测预算仍为候选，该轮未冻结任何 `Q4` 决策或执行 `Q4a`；`Q4a` 随后单独授权并执行。
+- [x] 用户单独授权并完成 `Q4a` 小样本实现：新增共享语义核心、测试自有 schema v2 查询适配器与混合夹具测试，reader 与适配器共用筛选/自然序/计数/面板语义；schema 入口拒绝不兼容版本与缺表/缺列/缺索引，不覆盖既有版本号；`6` 项新增测试 + `4` 文件 `39` 项定向回归、`typecheck`/`lint`/`check`/格式化检查通过。不接生产、不删 `item_by_id`、不跑生产性能/构建/应用。
+- [x] 完成 `Q4a` schema v2 文本结构磁盘校准（2026-11-13，用户授权）：Q0d `917,793` 行两代投影，主库 `994,344,960` 字节、WAL 高水位 `309,902,312` 字节、SHM `622,592` 字节；`integrity_check = ok`，抽查 `1/6/289/643` 与源一致。该读数被判定为提交期整代重写导致的失败方向，`1,024 MiB`/`1,280 MiB` 未冻结；证据根 `...lg-memory-query-q4a-schema-v2-calibration-20261113-01`，校准测试已移除。
+- [x] 裁决 `Q4-D2a`/`Q4-D2b`/`Q4-D2c`（2026-11-13）：WAL 配额沿用冻结公式 `64 MiB` 预留，并要求候选提交不整代重写；文本列统一改整数代理键（含 `generation_id`、`file_path`、`internal_file_path`、`row_id`、`status`、`outcome_code`）；结果不内联，只改整数 `outcome_key`。
+- [x] 用户单独授权并完成 schema v2 整数键重构与重新校准（2026-11-14）：`proofreading-query-adapter` 改为 `10` 表 `11` 索引的整数代理键结构，提交只校验计数、落默认筛选并写 `complete` 标记；适配器测试 `6` → `8` 项，`4` 文件 `41` 项定向回归、`typecheck`/`lint`/`check`/格式化检查通过。两代校准主库 `335,638,528` 字节、WAL 高水位 `8,343,032` 字节，固定状态样本提交各只改 `1` 行且 WAL 不变；`917,793` 行全量自然序与源顺序一致。证据根 `...lg-memory-query-q4a-schema-v2-calibration-20261114-integer-keys`，校准测试已移除。
+- [x] 用户批准并完成 `Q4a` 审查缺陷修复与复测（2026-11-14）：状态身份键/`sort_rank` 分离、事务快照回滚、比较器相等路径共享 `path_rank`、全扩展状态提交只改码表；适配器测试 `8` → `12` 项，`4` 文件 `45` 项定向回归、`typecheck`/`lint`/`check`/格式化检查通过。两代复测主库高水位 `335,642,624` 字节、WAL `8,343,032` 字节，提交 `query_row` 更新为 `0`；证据根 `...lg-memory-query-q4a-schema-v2-calibration-20261114-query-fixes`，校准测试已移除。
+- [x] 用户单独授权并完成 `Q4b` 测试自有 SQLite 视图成员实现与磁盘校准（2026-11-14）：新增 `query_view`/`query_view_member`/`query_view_state`，验证窗口、行范围、行索引、锚点、候选分批不可见、短事务发布、取消/迟到、内容/页面增量、页面删除重编号、文件结构失效和分批回收；适配器测试 `12` → `15` 项，`4` 文件 `48` 项定向回归、`typecheck`/`lint`/`check`/格式化检查通过。两代 `917,793` 行 + 每代完整视图校准：主库高水位 `422,555,648` 字节、WAL `8,240,032` 字节、SHM `32,768` 字节；冻结公式候选 `512 MiB`、实测 WAL 口径 `448 MiB`，上限未冻结。证据根 `...lg-memory-query-q4b-view-calibration-20261114-01`，校准测试已移除。
+- [x] 用户单独授权并完成 `Q4c` 测试自有 SQLite 文字搜索与正文排序（2026-11-14）：共享 matcher/`Intl.Collator`、原文/译文/姓名/页面范围、非法正则诊断、`src`/`dst` 升降序与自然序兜底、按视图隔离的 TEMP 运行表、多轮归并、工作区行/字符上限、取消、内容变化与正文缺源守卫；适配器测试 `15` → `23` 项，`4` 文件 `56` 项定向回归、`typecheck`/`lint`/`check`/格式化检查通过。见「Q4c 文本搜索与正文排序实现」。
+- [x] 用户继续单独授权并完成 `Q4c` 的 TEMP 文件峰值与 Q0d `917,793` 行大样本校准（2026-11-14）：专用 `PRAGMA temp_store_directory` 测得 TEMP 峰值 `267,981,932` 字节（`255.57 MiB`）、持久高水位 `189,919,232` 字节，关闭后 TEMP 文件删除；全量 `src` 升序、`dst` 降序、原文搜索与搜索+排序全部成员对照独立预期 `0` 不匹配，`integrity_check = ok`。多轮归并所需工作区行数为 `1,048,865`（输入 + 最大归并组；该值是均衡层级估算，已由下项组合校准更正为 FIFO 口径 `1,704,514`），`1,000,000` 失败、`2,000,000` 通过。含 TEMP 的上限候选为 `768 MiB`（冻结公式）/`704 MiB`（实测 WAL），均未冻结。见「Q4c 大样本 TEMP 校准」。
+- [x] 用户再单独授权并完成 `Q4c` 两代行 + 两完整视图 + 全量 `src` 排序 TEMP 的组合校准（2026-11-14）：单次运行合计峰值 `690,705,872` 字节（`658.71 MiB`），峰值时点为主库 `422,547,456`、WAL `12,392`、SHM `32,768`、TEMP `268,113,256`（全采样 WAL 最大 `37,112`）；两个视图成员共 `1,835,586`，排序候选在首个视图成员处取消，`integrity_check = ok`，关闭后 TEMP 清空、校准库删除。冻结公式含 TEMP 为 `757,802,344` 字节（`722.70 MiB`）→ `768 MiB`，实测 WAL 口径为 `698,933,512` 字节（`666.55 MiB`）→ `704 MiB`，均未冻结。确定性复算确认适配器按 FIFO 队列归并：`512` 次归并组、`3,502,947` 行输出、最大组 `786,721` 行、最低工作区行数 `1,704,514`。见「Q4c 两代 + 两视图 + 全量正文排序组合校准」。
+- [x] 用户裁决 schema v2 绝对磁盘上限为 `768 MiB`（2026-11-14）：采用冻结公式含 TEMP 的 `757,802,344` 字节（`722.70 MiB`）取整值 `805,306,368` 字节，未采用依赖实测 WAL 的 `704 MiB`。组合峰值 `690,705,872` 字节（`658.71 MiB`）保留约 `109.29 MiB` 余量。
+- [x] 用户已授权并完成 `Q4d` 生产接线实现与定向验证（2026-11-14）：`ProofreadingCache`/`CacheManager`、`AppPathService` 会话根、独占目录与崩溃残留回收、`state = unavailable`、错误映射和资源清理；生产查询路径不再引用 `createProofreadingReader`，`item_by_id`、`natural_row_ids` 和视图数组仅保留在共享 reader 测试 oracle。`6` 文件 `86` 项定向回归、`typecheck`/`lint`/`check`/格式化检查通过。大选择/警告导出/`items_by_row_ids` 响应峰值、PDF 页面预算、worker 正文传输与并发聚合仍未实测；`Q5`—`Q6`、构建/应用/性能/真实模型/远端仍未授权。
+- [ ] 下次实际需要应用运行时，在新根冻结适用协议并补齐 §6.5 的准入项；正式阈值、噪声算法、稳定性与复测上限仍待确认，不追认本轮。
+
+**建议顺序：** `Q3` 机制阶段、`D6` 校准、`Q4` 设计/契约补充、`Q4a` 小样本实现、schema v2 文本结构校准、`Q4-D2a`—`Q4-D2c` 裁决与整数键重构/重新校准、`Q4a` 审查缺陷修复与复测、`Q4b` 视图成员实现与两代校准、`Q4c` 文字搜索与正文排序机制、TEMP/大样本校准及两代 + 两视图 + TEMP 组合校准均已交付，不再重复申请这些阶段。`Q4d` 生产接线已实现并完成定向验证；下一步审阅差异，并在获授权后补大样本响应、PDF 页面预算、worker 正文传输与并发聚合验证，再决定 `Q5` 迁移顺序；schema v2 上限已冻结为 `768 MiB`（`805,306,368` 字节），组合峰值已测、无须再补。`Q4-D2` 具体列/索引集合与 `Q4-D6` 未测预算仍为候选；`Q3` v1 `448 MiB` 保留为机制阶段历史基准。大样本内存/性能校准、迁移 reader、构建/应用运行与正式 A/B 分别另获授权。不先补跑完整大样本矩阵，不把首次保存诊断、真实模型、远端操作或用户安装替换并入下一步。
+
+本文件属于任务计划，不加入长期工程文档专题。将来某阶段真正落地后，只把不能从代码直接明确的跨层设计意图归入 [BACKEND](docs/BACKEND.md)；资源拥有权等共用原则仍引用 [ARCHITECTURE](docs/ARCHITECTURE.md)，验证入口按需要维护 [WORKFLOW](docs/WORKFLOW.md)。失败实验和数字留在独立证据中，不把待验证架构提前写成现行设计。

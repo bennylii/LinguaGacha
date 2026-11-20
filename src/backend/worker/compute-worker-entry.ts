@@ -1,8 +1,9 @@
 import { parentPort } from "node:worker_threads";
+import { setImmediate } from "node:timers/promises";
 
 import { to_log_error } from "../../shared/error";
 import {
-  run_compute_worker_task,
+  ComputeWorkerTaskRunner,
   type ComputeWorkerTask,
   type ComputeWorkerTaskResultByType,
 } from "./compute-worker-task";
@@ -35,6 +36,7 @@ export type ComputeWorkerOutgoingMessage =
 type ComputeWorkerTaskState = { cancelled: boolean };
 
 const task_states = new Map<string, ComputeWorkerTaskState>(); // 只保留执行中的任务，迟到 cancel 不产生陈旧状态。
+const runner = new ComputeWorkerTaskRunner();
 
 function handle_message(message: ComputeWorkerIncomingMessage): void {
   if (message.type === "cancel") {
@@ -50,7 +52,9 @@ async function execute_message(message: ComputeWorkerRunMessage): Promise<void> 
   task_states.set(message.id, state);
   try {
     assert_not_cancelled(state);
-    const data = await run_compute_worker_task(message.task);
+    const data = await runner.run(message.task);
+    // 同步评估结束后让出事件循环，接收排队的 cancel，再决定是否回传这一批。
+    await setImmediate();
     assert_not_cancelled(state);
     post_message({ id: message.id, ok: true, data });
   } catch (error) {

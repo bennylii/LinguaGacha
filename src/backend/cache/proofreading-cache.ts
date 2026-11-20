@@ -1,13 +1,11 @@
 import { GAME_ENGINES } from "../file/shared/game/engines";
 import { is_game_file_type } from "../../shared/project-source-formats";
 import type { PDFDocumentRecord } from "../../shared/pdf";
-import type { AppSettingService } from "../app/app-setting-service";
 import type { ComputeWorkerClient } from "../worker/compute-worker-client";
 import type { CacheReadPort } from "./cache-types";
 import * as AppErrors from "../../shared/error";
 import { type ProjectItemPublicRecord, normalize_item_name_field } from "../../domain/item";
-import { read_json_record, type JsonValue } from "../../domain/json";
-import { normalize_setting_snapshot } from "../../domain/setting";
+import { read_json_record } from "../../domain/json";
 import type {
   ProofreadingContextQuery,
   ProofreadingFilterPanelQuery,
@@ -16,12 +14,12 @@ import type {
   ProofreadingListWindowQuery,
   ProofreadingRowIdsRangeQuery,
   ProofreadingRowIndexQuery,
-  ProofreadingSyncInput,
+  ProofreadingSyncHeader,
   ProofreadingSyncState,
   ProofreadingWarningQuery,
   ProofreadingWarningPage,
-  createProofreadingReader,
 } from "../../shared/proofreading/proofreading-reader";
+import type { ProofreadingQueryPort } from "../../shared/proofreading/proofreading-query-port";
 import type {
   ProofreadingClientItem,
   ProofreadingContextItem,
@@ -37,6 +35,8 @@ import {
   normalize_text_processing_config,
   type TextProcessingConfig,
 } from "../../shared/text/text-processing";
+
+const PROOFREADING_BATCH_BUDGET = Object.freeze({ max_items: 20_000, max_bytes: 16 * 1024 * 1024 });
 
 type ProofreadingCacheKey = {
   projectPath: string;
@@ -65,42 +65,58 @@ export type ProofreadingCacheResult<TData> = {
 /** 校对查询共用当前工程缓存，质量评估按会话、依赖修订和文本处理配置同步。 */
 export class ProofreadingCache {
   private readonly cache: CacheReadPort; // 完整条目与质量同步输入共用当前工程事实。
-  private readonly app_setting_service: AppSettingService; // 语言缺省值来自当前应用设置
   private readonly worker_client: ComputeWorkerClient; // 质量评估在 worker 中执行
-  private readonly reader: ReturnType<typeof createProofreadingReader>; // 持有校对索引与 GUI 列表视图运行态
+  private readonly fixed_query_port: ProofreadingQueryPort | null; // 测试注入的内存 reader 只作行为对照。
+  private readonly create_query_port: (() => Promise<ProofreadingQueryPort>) | null; // 生产适配器按需创建独占 SQLite 会话。
+  private query_port: ProofreadingQueryPort | null = null; // 工厂已发布的生产查询运行态。
+  private query_port_creation: Promise<ProofreadingQueryPort> | null = null; // 并发查询共用同一次会话创建。
+  private query_port_epoch = 0; // 清理或故障切换后拒绝迟到的会话创建结果。
+  private query_port_close: Promise<void> = Promise.resolve(); // dispose 等待目录删除，不阻塞同步清理路径。
+  private unavailable_key: string | null = null; // 自动重建失败后按身份停止重试，直到身份变化。
+  private unavailable_error: AppErrors.AppError | null = null; // 保留首次不可用原因供后续查询直接报告。
+  private rebuild_attempted_key: string | null = null; // 每个身份只允许一次自动重建尝试。
   private readonly read_pages: (projectPath: string) => Promise<PDFDocumentRecord[]>; // 只在页面身份未命中时补读数据库事实。
   private session_key: string | null = null; // 工程或缓存世代变化同时撤销三个同步范围。
   private files_revision: number | null = null; // null 表示文件索引需要同步。
   private pages_revision: number | null = null; // 页面正文只随独立修订补读。
   private synced_key: ProofreadingCacheKey | null = null; // 已同步文本评估的身份，文件和页面独立推进。
   private synced_state: ProofreadingSyncState | null = null; // 最近一次成功同步的公开摘要
-  private sync_promises = new Map<string, Promise<ProofreadingSyncState>>(); // 合并同身份并发同步
+  private sync_job: {
+    key: ProofreadingCacheKey;
+    keyString: string;
+    controller: AbortController;
+    promise: Promise<ProofreadingSyncState>;
+  } | null = null;
+  private sync_settled: Promise<void> = Promise.resolve(); // 失效作业也必须先释放游标、builder 与 worker 上下文。
 
   /**
-   * 注入共享缓存、设置、worker 与页面只读入口；本类只维护查询运行态。
+   * 条目与页面事实由注入的只读入口提供；查询运行态要么是测试内存 reader，
+   * 要么由工厂创建带独占磁盘会话的生产端口，不能同时存在两条生产路径。
    */
   public constructor(options: {
     cache: CacheReadPort;
-    appSettingService: AppSettingService;
     workerClient: ComputeWorkerClient;
-    reader: ReturnType<typeof createProofreadingReader>;
+    queryPort?: ProofreadingQueryPort;
+    createQueryPort?: () => Promise<ProofreadingQueryPort>;
     readPages: (projectPath: string) => Promise<PDFDocumentRecord[]>;
   }) {
+    if ((options.queryPort === undefined) === (options.createQueryPort === undefined)) {
+      throw new AppErrors.AppError("runtime.internal_invariant", {
+        diagnostic_context: { reason: "proofreading_query_port_source_invalid" },
+      });
+    }
     this.cache = options.cache;
-    this.app_setting_service = options.appSettingService;
     this.worker_client = options.workerClient;
-    this.reader = options.reader;
+    this.fixed_query_port = options.queryPort ?? null;
+    this.create_query_port = options.createQueryPort ?? null;
     this.read_pages = options.readPages;
   }
 
   /**
-   * 确保指定语言身份完成全量同步并返回当前 revision。
+   * 确保当前项目语言身份完成全量同步并返回当前 revision。
    */
-  public async sync(input: {
-    sourceLanguage?: JsonValue;
-    targetLanguage?: JsonValue;
-  }): Promise<ProofreadingCacheResult<ProofreadingSyncState>> {
-    const identity = this.build_identity(input);
+  public async sync(): Promise<ProofreadingCacheResult<ProofreadingSyncState>> {
+    const identity = this.build_identity();
     const syncState = await this.ensure_synced(identity);
     return this.with_identity(identity, syncState, syncState.revisions);
   }
@@ -111,19 +127,19 @@ export class ProofreadingCache {
   public async list(
     query: ProofreadingListViewQuery,
   ): Promise<ProofreadingCacheResult<ProofreadingListView>> {
-    return this.query_current(() => this.reader.read_list_view(query));
+    return this.query_current((port) => port.read_list_view(query));
   }
 
   /** 查询当前评估运行态中的真实 warning，不改变 GUI 视图。 */
   public async warnings(
     query: ProofreadingWarningQuery,
   ): Promise<ProofreadingCacheResult<ProofreadingWarningPage>> {
-    return this.query_current(() => this.reader.read_warning_page(query));
+    return this.query_current((port) => port.read_warning_page(query));
   }
 
   /** 读取当前评估运行态中的 warning 类型计数。 */
   public async warningSummary(): Promise<ProofreadingCacheResult<ProofreadingWarningSummary>> {
-    return this.query_current(() => this.reader.read_warning_summary());
+    return this.query_current((port) => port.read_warning_summary());
   }
 
   /**
@@ -132,7 +148,7 @@ export class ProofreadingCache {
   public async window(
     query: ProofreadingListWindowQuery,
   ): Promise<ProofreadingCacheResult<ProofreadingListWindow>> {
-    return this.query_current(() => this.reader.read_list_window(query));
+    return this.query_current((port) => port.read_list_window(query));
   }
 
   /**
@@ -141,7 +157,7 @@ export class ProofreadingCache {
   public async rowIdsRange(
     query: ProofreadingRowIdsRangeQuery,
   ): Promise<ProofreadingCacheResult<string[]>> {
-    return this.query_current(() => this.reader.read_row_ids_range(query));
+    return this.query_current((port) => port.read_row_ids_range(query));
   }
 
   /**
@@ -150,14 +166,14 @@ export class ProofreadingCache {
   public async rowIndex(
     query: ProofreadingRowIndexQuery,
   ): Promise<ProofreadingCacheResult<number | null>> {
-    return this.query_current(() => this.reader.resolve_row_index(query) ?? null);
+    return this.query_current((port) => port.resolve_row_index(query) ?? null);
   }
 
   /** 按行身份读取统一运行态，内部路径与列表、筛选保持一致。 */
   public async itemsByRowIds(
     query: ProofreadingItemsByRowIdsQuery,
   ): Promise<ProofreadingCacheResult<ProofreadingClientItem[]>> {
-    return this.query_current(() => this.reader.read_items_by_row_ids(query));
+    return this.query_current((port) => port.read_items_by_row_ids(query));
   }
 
   /** 完整条目直接读取缓存事实，查看数据无需同步质量评估。 */
@@ -182,7 +198,7 @@ export class ProofreadingCache {
   public async context(
     query: ProofreadingContextQuery,
   ): Promise<ProofreadingCacheResult<ProofreadingContextItem[]>> {
-    return this.query_current(() => this.reader.read_context_items(query));
+    return this.query_current((port) => port.read_context_items(query));
   }
 
   /**
@@ -191,32 +207,165 @@ export class ProofreadingCache {
   public async filterPanel(
     query: ProofreadingFilterPanelQuery,
   ): Promise<ProofreadingCacheResult<ProofreadingFilterPanelState>> {
-    return this.query_current(() => this.reader.build_filter_panel(query));
+    return this.query_current((port) => port.build_filter_panel(query));
   }
 
   /**
-   * 清理指定项目的校对评估运行态；未传项目时清掉当前身份。
+   * 按指定项目清理评估运行态，缺省时清理当前身份。
    */
   public clearProject(projectPath?: string): void {
-    if (
-      projectPath !== undefined &&
-      this.synced_state !== null &&
-      this.synced_state.projectId !== projectPath
-    )
+    const current_path = this.synced_state?.projectId ?? this.sync_job?.key.projectPath;
+    if (projectPath !== undefined && current_path !== undefined && current_path !== projectPath)
       return;
-    if (this.synced_state !== null) this.reader.dispose_project(this.synced_state.projectId);
+    this.cancel_sync();
+    if (this.fixed_query_port !== null && current_path !== undefined) {
+      this.fixed_query_port.dispose_project(current_path);
+    }
+    this.drop_query_port(current_path ?? "");
     this.session_key = null;
     this.files_revision = null;
     this.pages_revision = null;
     this.synced_key = null;
     this.synced_state = null;
-    this.sync_promises.clear();
+    this.unavailable_key = null;
+    this.unavailable_error = null;
+    this.rebuild_attempted_key = null;
+  }
+
+  /** 组合根关闭时停止同步并等待生产会话目录删除完成。 */
+  public async dispose(): Promise<void> {
+    this.cancel_sync();
+    await this.sync_settled;
+    const current_path = this.synced_state?.projectId;
+    if (this.fixed_query_port !== null && current_path !== undefined) {
+      this.fixed_query_port.dispose_project(current_path);
+    }
+    this.drop_query_port(current_path ?? "");
+    await this.query_port_close;
+    this.session_key = null;
+    this.files_revision = null;
+    this.pages_revision = null;
+    this.synced_key = null;
+    this.synced_state = null;
+    this.unavailable_key = null;
+    this.unavailable_error = null;
+    this.rebuild_attempted_key = null;
   }
 
   /** 文本依赖变化只撤销评估身份，独立的文件和页面事实可继续复用。 */
   private invalidate_evaluation(): void {
     this.synced_key = null;
-    this.sync_promises.clear();
+    this.cancel_sync();
+  }
+
+  private cancel_sync(): void {
+    this.sync_job?.controller.abort();
+    this.sync_job = null;
+  }
+
+  /**
+   * 并发查询共用同一次生产会话创建；清理后迟到的会话立即关闭，避免残留目录。
+   */
+  private async ensure_query_port(): Promise<ProofreadingQueryPort> {
+    if (this.fixed_query_port !== null) return this.fixed_query_port;
+    if (this.query_port !== null && this.query_port.is_available?.() !== false) {
+      return this.query_port;
+    }
+    if (this.query_port !== null) {
+      this.drop_query_port(this.synced_state?.projectId ?? "");
+    }
+    if (this.query_port_creation !== null) return this.query_port_creation;
+    const create = this.create_query_port;
+    if (create === null) {
+      throw new AppErrors.AppError("runtime.internal_invariant", {
+        diagnostic_context: { reason: "proofreading_query_port_source_missing" },
+      });
+    }
+    const epoch = this.query_port_epoch;
+    const creation = create().then(async (port) => {
+      if (this.query_port_epoch !== epoch) {
+        await port.dispose?.();
+        throw new AppErrors.AppError("request.validation_failed", {
+          diagnostic_context: { reason: "stale_proofreading_query_session" },
+        });
+      }
+      this.query_port = port;
+      return port;
+    });
+    this.query_port_creation = creation;
+    try {
+      return await creation;
+    } finally {
+      if (this.query_port_creation === creation) this.query_port_creation = null;
+    }
+  }
+
+  private require_query_port(): ProofreadingQueryPort {
+    const port = this.fixed_query_port ?? this.query_port;
+    if (port === null) {
+      throw new AppErrors.AppError("runtime.internal_invariant", {
+        diagnostic_context: { reason: "proofreading_query_port_missing" },
+      });
+    }
+    return port;
+  }
+
+  /**
+   * 查询等待期间工程可能被清理；此时返回过期响应比暴露内部端口缺失更符合既有契约。
+   */
+  private require_query_port_for_read(): ProofreadingQueryPort {
+    const port = this.fixed_query_port ?? this.query_port;
+    if (port === null) {
+      throw new AppErrors.AppError("request.validation_failed", {
+        diagnostic_context: { reason: "stale_proofreading_sync" },
+      });
+    }
+    return port;
+  }
+
+  /** 丢弃工厂端口及其会话目录；测试注入的 reader 不随生产故障回收。 */
+  private drop_query_port(projectId: string): void {
+    this.query_port_epoch += 1;
+    const port = this.query_port;
+    this.query_port = null;
+    this.query_port_creation = null;
+    if (port === null) return;
+    try {
+      port.dispose_project(projectId);
+    } catch {
+      // 关闭失败不能覆盖触发回收的原始错误；残留目录由下次启动回收。
+    }
+    const close = Promise.resolve(port.dispose?.()).catch(() => undefined);
+    this.query_port_close = Promise.all([this.query_port_close, close]).then(() => undefined);
+  }
+
+  /**
+   * 只有会话自身不可用或首个会话创建失败才撤销整代运行态；查询候选失败
+   * 不改变活动缓存。每个身份只允许一次自动重建，再失败则保留原错误直到身份变化。
+   */
+  private handle_port_failure(keyString: string, cause: unknown): void {
+    if (this.create_query_port === null) return;
+    const port = this.query_port;
+    const unavailable =
+      port !== null ? port.is_available?.() === false : is_cache_storage_error(cause);
+    if (!unavailable) return;
+    const error = AppErrors.is_app_error(cause)
+      ? cause
+      : new AppErrors.AppError("runtime.internal_invariant", {
+          cause,
+          diagnostic_context: { reason: "proofreading_query_cache_failed" },
+        });
+    if (this.rebuild_attempted_key === keyString) {
+      this.unavailable_key = keyString;
+      this.unavailable_error = error;
+    } else {
+      this.rebuild_attempted_key = keyString;
+    }
+    this.drop_query_port(this.synced_state?.projectId ?? "");
+    this.synced_key = null;
+    this.synced_state = null;
+    this.files_revision = null;
+    this.pages_revision = null;
   }
 
   /**
@@ -243,7 +392,7 @@ export class ProofreadingCache {
     const item_change = change.items;
     const current_key = this.synced_key;
     if (current_key === null || this.synced_state === null) {
-      this.sync_promises.clear();
+      this.cancel_sync();
       return;
     }
     if (current_key.projectPath !== change.projectPath) {
@@ -256,15 +405,17 @@ export class ProofreadingCache {
     }
 
     try {
-      const sync_state = this.reader.apply_item_delta({
+      const port = this.require_query_port();
+      const sync_state = port.apply_item_delta({
         projectId: change.projectPath,
         revisions: { ...next_revisions, files: this.synced_state.revisions.files },
         upsertItems: item_change.records.map((item) => this.to_runtime_item(item)),
       });
       this.synced_state = sync_state;
       this.synced_key = { ...current_key, revisions: next_revisions };
-    } catch {
+    } catch (cause) {
       // 增量应用失败只丢弃派生运行态，下次查询会从权威缓存快照完整重建。
+      this.handle_port_failure(JSON.stringify(current_key), cause);
       this.invalidate_evaluation();
     }
   }
@@ -272,16 +423,66 @@ export class ProofreadingCache {
   /**
    * 查询前确保当前项目身份已完成同步。
    */
-  private async query_current<TData>(read: () => TData): Promise<ProofreadingCacheResult<TData>> {
-    const identity = this.build_identity({});
+  private async query_current<TData>(
+    read: (port: ProofreadingQueryPort) => TData | Promise<TData>,
+  ): Promise<ProofreadingCacheResult<TData>> {
+    const identity = this.build_identity();
     const sync_state = await this.ensure_synced(identity);
-    return this.with_identity(identity, read(), sync_state.revisions);
+    // 等待期间源事实可能前进；查询只组装与已发布评估同一修订的正文。
+    this.assert_query_identity(identity, sync_state);
+    const port = this.require_query_port_for_read();
+    try {
+      const data = await read(port);
+      // 异步读取期间工程、修订或生产端口可能已变化；迟到结果不能标记为当前身份。
+      const latest = this.synced_state;
+      if (
+        latest === null ||
+        JSON.stringify(this.synced_key) !== identity.keyString ||
+        (this.create_query_port !== null && this.query_port !== port)
+      ) {
+        throw new AppErrors.AppError("request.validation_failed", {
+          diagnostic_context: { reason: "stale_proofreading_sync" },
+        });
+      }
+      this.assert_query_identity(identity, latest);
+      return this.with_identity(identity, data, latest.revisions);
+    } catch (cause) {
+      this.handle_port_failure(identity.keyString, cause);
+      throw cause;
+    }
+  }
+
+  /** 轻量复核查询身份，避免为每次热查询重建完整文件上下文。 */
+  private assert_query_identity(
+    identity: ProofreadingCacheIdentity,
+    sync_state: ProofreadingSyncState,
+  ): void {
+    const snapshot = this.cache.snapshot();
+    const revisions = this.cache.readSectionRevisions();
+    const languages = this.cache.languages.readBlock();
+    if (
+      snapshot.projectPath !== identity.key.projectPath ||
+      snapshot.epoch !== identity.key.sessionEpoch ||
+      Number(revisions.items ?? 0) !== sync_state.revisions.items ||
+      Number(revisions.quality ?? 0) !== sync_state.revisions.quality ||
+      Number(revisions.proofreading ?? 0) !== sync_state.revisions.proofreading ||
+      Number(revisions.files ?? 0) !== sync_state.revisions.files ||
+      languages.source_language !== identity.key.processingConfig.source_language ||
+      languages.target_language !== identity.key.processingConfig.target_language
+    ) {
+      throw new AppErrors.AppError("request.validation_failed", {
+        diagnostic_context: { reason: "stale_proofreading_sync" },
+      });
+    }
   }
 
   /**
-   * 同一身份复用进行中的 Promise；未命中时经 worker 和列表读取器完整重建。
+   * 同一身份复用进行中的 `Promise`。新身份经 worker 和查询端口重建。
    */
   private async ensure_synced(identity: ProofreadingCacheIdentity): Promise<ProofreadingSyncState> {
+    if (this.unavailable_key === identity.keyString) {
+      throw this.unavailable_error!;
+    }
     const session_key = JSON.stringify([identity.key.projectPath, identity.key.sessionEpoch]);
     if (this.session_key !== session_key) {
       this.clearProject();
@@ -289,65 +490,112 @@ export class ProofreadingCache {
     }
     if (this.synced_key !== null && JSON.stringify(this.synced_key) === identity.keyString) {
       if (this.synced_state !== null) {
-        return this.sync_content();
+        try {
+          return await this.sync_content();
+        } catch (cause) {
+          // 热查询复用既有运行态，但文件/页面同步失败同样需要按端口故障处理。
+          this.handle_port_failure(identity.keyString, cause);
+          throw cause;
+        }
       }
     }
-    const pending = this.sync_promises.get(identity.keyString);
-    if (pending !== undefined) {
-      return pending;
-    }
-    const sync_input = this.build_sync_input(identity);
-    const promise = this.worker_client
-      .run(
-        {
-          type: "proofreading_sync",
-          input: sync_input,
-        },
-        new AbortController().signal,
-      )
-      .then((result) => {
-        const current = this.cache.snapshot();
-        // 工程切换或失效已撤销这个同步任务，迟到计算不能重新发布旧索引。
-        if (
-          this.sync_promises.get(identity.keyString) !== promise ||
-          current.projectPath !== identity.key.projectPath ||
-          current.epoch !== identity.key.sessionEpoch ||
-          this.build_identity({
-            sourceLanguage: identity.key.processingConfig.source_language,
-            targetLanguage: identity.key.processingConfig.target_language,
-          }).keyString !== identity.keyString
-        ) {
-          throw new AppErrors.AppError("request.validation_failed", {
-            diagnostic_context: { reason: "stale_proofreading_sync" },
-          });
-        }
-        const sync_state = this.reader.sync_evaluated_full({
-          ...sync_input,
-          ...result,
-        });
-        this.synced_key = identity.key;
-        this.synced_state = sync_state;
-        return this.sync_content();
-      });
-    this.sync_promises.set(identity.keyString, promise);
+    if (this.sync_job?.keyString === identity.keyString) return this.sync_job.promise;
+    this.cancel_sync();
+    const controller = new AbortController();
+    const previous = this.sync_settled;
+    const promise = previous.then(() => this.build_full(identity, controller.signal));
+    const job = { key: identity.key, keyString: identity.keyString, controller, promise };
+    this.sync_job = job;
+    // 结算屏障只负责资源顺序；业务错误仍由原始 Promise 交给查询拥有者。
+    this.sync_settled = promise.then(
+      () => undefined,
+      () => undefined,
+    );
     try {
-      return await promise;
+      const state = await promise;
+      this.unavailable_key = null;
+      this.unavailable_error = null;
+      return state;
+    } catch (cause) {
+      this.handle_port_failure(identity.keyString, cause);
+      throw cause;
     } finally {
-      if (this.sync_promises.get(identity.keyString) === promise)
-        this.sync_promises.delete(identity.keyString);
+      if (this.sync_job === job) this.sync_job = null;
+    }
+  }
+
+  private assert_sync_current(identity: ProofreadingCacheIdentity, signal: AbortSignal): void {
+    const current = this.cache.snapshot();
+    if (
+      signal.aborted ||
+      current.projectPath !== identity.key.projectPath ||
+      current.epoch !== identity.key.sessionEpoch ||
+      this.build_identity().keyString !== identity.keyString
+    ) {
+      throw new AppErrors.AppError("request.validation_failed", {
+        diagnostic_context: { reason: "stale_proofreading_sync" },
+      });
+    }
+  }
+
+  private async build_full(
+    identity: ProofreadingCacheIdentity,
+    signal: AbortSignal,
+  ): Promise<ProofreadingSyncState> {
+    this.assert_sync_current(identity, signal);
+    const port = await this.ensure_query_port();
+    this.assert_sync_current(identity, signal);
+    const header = this.build_sync_header(identity);
+    const builder = port.begin_evaluated_full(header);
+    let cursor: IterableIterator<ProofreadingItemRecord[]> | null = null;
+    try {
+      cursor = this.cache.items.readBatches(PROOFREADING_BATCH_BUDGET, (item) =>
+        this.to_runtime_item(item),
+      );
+      await this.worker_client.runProofreading({
+        header,
+        batches: this.read_sync_batches(identity, signal, cursor),
+        signal,
+        accept: (items, result) => {
+          this.assert_sync_current(identity, signal);
+          builder.append(items, result);
+        },
+      });
+      this.assert_sync_current(identity, signal);
+      this.synced_state = builder.commit();
+      this.synced_key = identity.key;
+      return await this.sync_content();
+    } finally {
+      cursor?.return?.();
+      builder.dispose();
+    }
+  }
+
+  private *read_sync_batches(
+    identity: ProofreadingCacheIdentity,
+    signal: AbortSignal,
+    cursor: IterableIterator<ProofreadingItemRecord[]>,
+  ): IterableIterator<ProofreadingItemRecord[]> {
+    try {
+      while (true) {
+        this.assert_sync_current(identity, signal);
+        const next = cursor.next();
+        if (next.done) return;
+        yield next.value;
+      }
+    } finally {
+      cursor.return?.();
     }
   }
 
   /** 文件与页面独立同步，文本评估完成后读取最新排列，避免迟到结果恢复旧顺序。 */
   private async sync_content(): Promise<ProofreadingSyncState> {
+    const port = this.require_query_port();
     const revisions = this.cache.readSectionRevisions();
     const files_revision = Number(revisions.files ?? 0);
     const pages_revision = Number(revisions.pdf ?? 0);
     if (this.files_revision !== files_revision) {
-      this.synced_state = this.reader.sync_files(
-        this.cache.files.readFileEntries(),
-        files_revision,
-      );
+      this.synced_state = port.sync_files(this.cache.files.readFileEntries(), files_revision);
       this.files_revision = files_revision;
     }
     if (this.pages_revision !== pages_revision) {
@@ -367,28 +615,36 @@ export class ProofreadingCache {
           diagnostic_context: { reason: "stale_proofreading_sync" },
         });
       }
-      this.synced_state = this.reader.sync_pages(pages, pages_revision);
+      this.synced_state = port.sync_pages(pages, pages_revision);
       this.pages_revision = pages_revision;
     }
     return this.synced_state!;
   }
 
   /** 用会话身份、依赖修订和文本处理配置构造同步身份。 */
-  private build_identity(input: {
-    sourceLanguage?: JsonValue;
-    targetLanguage?: JsonValue;
-  }): ProofreadingCacheIdentity {
+  private build_identity(): ProofreadingCacheIdentity {
     const sectionRevisions = this.cache.readSectionRevisions();
     const snapshot = this.cache.snapshot();
     if (snapshot.projectPath === "") {
       throw new AppErrors.AppError("project.not_loaded");
     }
-    const settings = normalize_setting_snapshot(this.app_setting_service.read_setting());
-    const processingConfig = normalize_text_processing_config({
-      source_language: String(input.sourceLanguage ?? settings.source_language),
-      target_language: String(input.targetLanguage ?? settings.target_language),
-      clean_ruby: settings.clean_ruby,
-    });
+    const languages = this.cache.languages.readBlock();
+    const processingConfig: TextProcessingConfig = {
+      ...normalize_text_processing_config({
+        source_language: languages.source_language,
+        target_language: languages.target_language,
+      }),
+      // 排列变化不重评估文本，但实际参与判定的格式上下文变化必须撤销旧构建。
+      file_contexts: Object.fromEntries(
+        this.cache.files
+          .readFileEntries()
+          .toSorted((a, b) => (a.rel_path < b.rel_path ? -1 : a.rel_path > b.rel_path ? 1 : 0))
+          .map((file) => [
+            file.rel_path,
+            { file_type: file.file_type, game_engine: file.game_engine },
+          ]),
+      ),
+    };
     const revisions = {
       items: Number(sectionRevisions.items ?? 0),
       quality: Number(sectionRevisions.quality ?? 0),
@@ -407,26 +663,14 @@ export class ProofreadingCache {
     };
   }
 
-  /** 缓存身份未命中时才复制完整条目与质量配置，热查询不承担 O(N) 输入构造。 */
-  private build_sync_input(identity: ProofreadingCacheIdentity): ProofreadingSyncInput {
-    const items = this.cache.items.readItems().map((item) => this.to_runtime_item(item));
+  /** 作业头只包含固定身份与规则；正文从批次游标读取，热查询也不生成全量输入。 */
+  private build_sync_header(identity: ProofreadingCacheIdentity): ProofreadingSyncHeader {
     return {
       projectId: identity.key.projectPath,
       revisions: { ...identity.key.revisions, files: Number(identity.sectionRevisions.files ?? 0) },
-      total_item_count: items.length,
-      upsertItems: items,
+      total_item_count: this.cache.snapshot().itemCount,
       quality: structuredClone(this.cache.quality.readBlock()),
-      processingConfig: {
-        ...identity.key.processingConfig,
-        file_contexts: Object.fromEntries(
-          this.cache.files
-            .readFileEntries()
-            .map((file) => [
-              file.rel_path,
-              { file_type: file.file_type, game_engine: file.game_engine },
-            ]),
-        ),
-      },
+      processingConfig: structuredClone(identity.key.processingConfig),
     };
   }
 
@@ -458,7 +702,7 @@ export class ProofreadingCache {
   /**
    * 将基础 item 缓存收窄为校对列表需要的稳定字段。
    */
-  private to_runtime_item(item: ProjectItemPublicRecord): ProofreadingItemRecord {
+  private to_runtime_item(item: Readonly<ProjectItemPublicRecord>): ProofreadingItemRecord {
     return {
       item_id: item.item_id,
       file_path: item.file_path,
@@ -474,7 +718,7 @@ export class ProofreadingCache {
   }
 
   /** 格式定位信息只在校对入口解释，普通格式与缺少定位的内容归入无内部路径分组。 */
-  private read_internal_file_path(item: ProjectItemPublicRecord): string | null {
+  private read_internal_file_path(item: Readonly<ProjectItemPublicRecord>): string | null {
     if (is_game_file_type(item.file_type))
       return GAME_ENGINES[item.file_type].read_metadata(item.extra_field).internal_file_path;
     const extra = read_json_record(item["extra_field"]);
@@ -525,4 +769,14 @@ export class ProofreadingCache {
     const parsed = Number(value ?? fallback);
     return Number.isFinite(parsed) ? Math.max(0, Math.trunc(parsed)) : fallback;
   }
+}
+
+/** 首个会话创建没有端口可检查时，用公开错误码判断是否属于存储不可用。 */
+function is_cache_storage_error(cause: unknown): boolean {
+  return (
+    AppErrors.is_app_error(cause) &&
+    (cause.code === "file.io_failed" ||
+      cause.code === "file.invalid_structure" ||
+      cause.code === "database.busy")
+  );
 }

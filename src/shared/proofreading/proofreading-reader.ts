@@ -4,40 +4,51 @@ import {
   proofreading_page_status,
   type ProofreadingRow,
   type ProofreadingFile,
-  type ProofreadingFileSelection,
-  clone_proofreading_file_selection,
 } from "./proofreading-types";
 import type { QualitySnapshot } from "../quality/quality-rule-state";
 import {
-  PROOFREADING_WARNING_CODES,
-  PROOFREADING_OUTCOME_GROUPS,
+  build_proofreading_warning_summary_from_counts,
   clone_proofreading_filter_options,
   create_empty_proofreading_filter_options,
   create_empty_proofreading_filter_panel_state,
   create_empty_proofreading_list_view,
   resolve_proofreading_outcomes,
   type ProofreadingClientItem,
-  type ProofreadingEvaluatedItem,
+  type ProofreadingEvaluatedRecord,
   type ProofreadingEvaluation,
   type ProofreadingContextItem,
   type ProofreadingFilterOptions,
   type ProofreadingFilterPanelState,
   type ProofreadingFilterPanelTermEntry,
+  type ProofreadingItemText,
   type ProofreadingListView,
   type ProofreadingItemRecord,
+  type ProofreadingRevisions,
   type ProofreadingSearchScope,
+  type ProofreadingTextSource,
   type ProofreadingWarningSummary,
   type ProofreadingWarningCode,
 } from "./proofreading-types";
 import {
   build_proofreading_visible_items,
   create_proofreading_client_item,
-  compare_proofreading_text,
+  read_proofreading_row_file_ref,
   sort_proofreading_rows,
-  read_proofreading_row_file_path,
   resolve_proofreading_row_outcomes,
   type ProofreadingRowRecord,
 } from "./list";
+import {
+  build_default_proofreading_filters,
+  create_proofreading_filter_context,
+  finalize_proofreading_filter_panel,
+  item_has_proofreading_glossary_miss,
+  item_matches_proofreading_glossary_filter,
+  normalize_proofreading_filter_options,
+  normalize_proofreading_window_bounds,
+  page_matches_proofreading_glossary_filter,
+  row_matches_proofreading_files,
+  type ProofreadingFilterContext,
+} from "./proofreading-query-semantics";
 import { AppError } from "../error";
 import type { TextPreserveRule } from "../text/text-preserve-rules";
 import type { TextProcessingConfig } from "../text/text-processing";
@@ -51,15 +62,7 @@ import {
 import { normalize_item_name_field } from "../../domain/item";
 import { read_item_source_text_parts, read_item_translation_text_parts } from "../item-text";
 
-export type { ProofreadingItemRecord } from "./proofreading-types";
-
-type ProofreadingRevisions = {
-  files: number;
-  items: number;
-  quality: number;
-  proofreading: number;
-  pdf?: number;
-};
+export type { ProofreadingItemRecord, ProofreadingRevisions } from "./proofreading-types";
 
 // 全量同步输入包含项目分段 revision、质量规则快照和完整文本处理配置。
 export type ProofreadingSyncInput = {
@@ -71,17 +74,14 @@ export type ProofreadingSyncInput = {
   processingConfig: TextProcessingConfig;
 };
 
+export type ProofreadingSyncHeader = Omit<ProofreadingSyncInput, "upsertItems">;
+
 export type ProofreadingEvaluatedSlice = {
   evaluations: { item_id: number; evaluation: ProofreadingEvaluation }[]; // 请求身份与配置由调用方保留的输入快照拥有。
 };
 
-// 已评估同步输入由 worker 结果和主线程质量快照组合而成。
-type ProofreadingEvaluatedSyncInput = ProofreadingSyncInput & {
-  evaluations: ProofreadingEvaluatedSlice["evaluations"];
-};
-
 // 增量输入只携带变化 item，质量规则和文本处理配置沿用已同步状态。
-type ProofreadingDeltaInput = {
+export type ProofreadingDeltaInput = {
   projectId: string;
   revisions: ProofreadingRevisions;
   upsertItems: ProofreadingItemRecord[];
@@ -183,7 +183,7 @@ type ProofreadingReaderState = {
   sample_rule_cache: Map<string, TextPreserveRule>;
   page_by_id: Map<string, PDFPageRecord>;
   files: ProofreadingFile[];
-  item_by_id: Map<string, ProofreadingEvaluatedItem>;
+  item_by_id: Map<string, ProofreadingEvaluatedRecord>; // 正文不常驻，只有定位、状态和评估事实。
   file_order: Map<string, number>; // 文件排列位置只由文件索引拥有。
   natural_row_ids: string[] | null; // 列表、警告查询与上下文共用自然顺序，变化后按需重建。
   outcome_count_by_code: Map<string, number>; // 全部状态用于筛选面板的可选结果。
@@ -200,15 +200,6 @@ type ProofreadingListViewCache = {
   ordered_row_ids: string[];
   // 让恢复滚动按 row id O(1) 定位，不需要把完整视图传回渲染进程。
   row_index_by_id: Map<string, number>;
-};
-
-// 单次筛选查询的预编译上下文，避免在每个 item 上重复构造 Set
-type ProofreadingFilterContext = {
-  outcome_set: Set<string> | null; // null 表示当前查询忽略翻译结果维度
-  files: Map<string, Set<string | null>> | null; // null 表示默认全选；空 Map 表示显式空集。
-  glossary_filter_enabled: boolean; // false 表示当前查询忽略术语维度
-  glossary_entry_id_set: Set<string>; // 术语缺失筛选直接使用稳定条目身份
-  include_without_glossary_miss: boolean; // 是否保留没有术语缺失的条目
 };
 
 // 单次搜索查询的预编译上下文，普通文本走包含匹配，正则只编译一次
@@ -233,103 +224,7 @@ type ResolvedProofreadingRows = {
   invalid_regex_message: string | null;
 };
 
-const PROOFREADING_DEFAULT_WINDOW_COUNT = 160; // 默认窗口大小控制每次返回量，防止大项目一次复制全量行
 const PROOFREADING_CONTEXT_RADIUS = 10; // 上下文条数由 reader 统一拥有，前后分别计算上限
-
-/**
- * 字符串去重保持首次出现顺序，供筛选项使用
- */
-function unique_strings(values: string[]): string[] {
-  return [...new Set(values)];
-}
-
-/**
- * 外部筛选输入可能不完整，必须和默认筛选合并后再参与计算
- */
-function normalize_runtime_filter_options(args: {
-  filters: Partial<ProofreadingFilterOptions> | undefined;
-  defaultFilters: ProofreadingFilterOptions;
-}): ProofreadingFilterOptions {
-  const filters = args.filters;
-  const has_outcomes = Array.isArray(filters?.outcomes);
-  const has_glossary_entry_ids = Array.isArray(filters?.glossary_entry_ids);
-  const has_include_without_glossary_miss =
-    typeof filters?.include_without_glossary_miss === "boolean";
-
-  const glossary_entry_ids = has_glossary_entry_ids
-    ? unique_strings((filters?.glossary_entry_ids ?? []).map((value) => String(value)))
-    : [];
-
-  return {
-    outcomes: has_outcomes
-      ? unique_strings((filters?.outcomes ?? []).map((value) => String(value)))
-      : [...args.defaultFilters.outcomes],
-    files: clone_proofreading_file_selection(filters?.files ?? args.defaultFilters.files),
-    glossary_entry_ids: has_glossary_entry_ids
-      ? glossary_entry_ids
-      : [...args.defaultFilters.glossary_entry_ids],
-    include_without_glossary_miss: has_include_without_glossary_miss
-      ? Boolean(filters?.include_without_glossary_miss)
-      : args.defaultFilters.include_without_glossary_miss,
-  };
-}
-
-/**
- * 术语 miss 只看字段级落实结果。
- */
-function item_has_glossary_miss(item: ProofreadingEvaluatedItem): boolean {
-  return item.glossary_applications.some((application) =>
-    application.fields.some((field) => !field.applied),
-  );
-}
-
-/**
- * 将可选校对筛选值编译成单次查询上下文，大列表过滤时直接复用集合
- */
-function create_proofreading_filter_context(args: {
-  filters: Partial<ProofreadingFilterOptions>;
-}): ProofreadingFilterContext {
-  const glossary_filter_enabled =
-    args.filters.glossary_entry_ids !== undefined ||
-    args.filters.include_without_glossary_miss !== undefined;
-
-  return {
-    outcome_set: args.filters.outcomes === undefined ? null : new Set(args.filters.outcomes),
-    files: compile_file_selection(args.filters.files),
-    glossary_filter_enabled,
-    glossary_entry_id_set: glossary_filter_enabled
-      ? new Set(args.filters.glossary_entry_ids ?? [])
-      : new Set<string>(),
-    include_without_glossary_miss: args.filters.include_without_glossary_miss ?? false,
-  };
-}
-
-/** 查询开始时编译一次，逐行匹配不拼接或序列化路径。 */
-function compile_file_selection(
-  selection: ProofreadingFileSelection | undefined,
-): Map<string, Set<string | null>> | null {
-  if (selection === undefined || selection.mode === "default") return null;
-  const files = new Map<string, Set<string | null>>();
-  for (const file of selection.values) {
-    let paths = files.get(file.file_path);
-    if (!paths) files.set(file.file_path, (paths = new Set()));
-    paths.add(file.internal_file_path);
-  }
-  return files;
-}
-
-/** 列表和筛选计数共享文件范围判断，页面归入无内部路径的叶子。 */
-function row_matches_files(
-  row: ProofreadingRowRecord,
-  files: ProofreadingFilterContext["files"],
-): boolean {
-  if (files === null) return true;
-  return (
-    files
-      .get(read_proofreading_row_file_path(row))
-      ?.has(row.kind === "item" ? row.item.internal_file_path : null) ?? false
-  );
-}
 
 /**
  * 搜索上下文统一使用共享文本规则，普通关键字不再为每个候选文本创建 RegExp
@@ -350,33 +245,6 @@ function create_proofreading_search_context(args: {
   };
 }
 
-/**
- * 术语筛选支持“无术语缺失”开关和指定 miss 术语列表两种语义
- */
-function item_matches_glossary_filter(
-  item: ProofreadingEvaluatedItem,
-  context: ProofreadingFilterContext,
-): boolean {
-  if (!context.glossary_filter_enabled) {
-    return true;
-  }
-
-  if (!item_has_glossary_miss(item)) {
-    return context.include_without_glossary_miss;
-  }
-
-  if (context.glossary_entry_id_set.size === 0) {
-    return false;
-  }
-
-  return item.glossary_applications.some((application) => {
-    return (
-      context.glossary_entry_id_set.has(application.entry_id) &&
-      application.fields.some((field) => !field.applied)
-    );
-  });
-}
-
 /** 文本与页面共同匹配文件、结果和术语条件，计数复用相同结果映射。 */
 function row_matches_filter_context(
   row: ProofreadingRowRecord,
@@ -388,43 +256,37 @@ function row_matches_filter_context(
     !resolve_proofreading_row_outcomes(row).some((outcome) => outcome_set.has(outcome))
   )
     return false;
-  if (!row_matches_files(row, context.files)) return false;
+  if (!row_matches_proofreading_files(read_proofreading_row_file_ref(row), context.files))
+    return false;
   return row.kind === "item"
-    ? item_matches_glossary_filter(row.item, context)
-    : !context.glossary_filter_enabled || context.include_without_glossary_miss;
+    ? item_matches_proofreading_glossary_filter(row.item, context)
+    : page_matches_proofreading_glossary_filter(context);
 }
 
 /**
  * 搜索范围决定比较 src、dst 还是二者任一命中；非法正则保持旧语义只提示不裁剪
  */
 function matches_proofreading_search_scope(args: {
-  item: ProofreadingEvaluatedItem;
+  text: ProofreadingItemText;
   search_context: ProofreadingSearchContext;
 }): boolean {
-  if (
-    args.search_context.matcher.keywords.length === 0 ||
-    args.search_context.matcher.invalid_regex !== null
-  ) {
-    return true;
-  }
-
   if (args.search_context.scope === "src") {
-    return read_item_source_text_parts(args.item).some((part) => {
+    return read_item_source_text_parts(args.text).some((part) => {
       return args.search_context.matcher.matches(part.text);
     });
   }
 
   if (args.search_context.scope === "dst") {
-    return read_item_translation_text_parts(args.item).some((part) => {
+    return read_item_translation_text_parts(args.text).some((part) => {
       return args.search_context.matcher.matches(part.text);
     });
   }
 
   return (
-    read_item_source_text_parts(args.item).some((part) => {
+    read_item_source_text_parts(args.text).some((part) => {
       return args.search_context.matcher.matches(part.text);
     }) ||
-    read_item_translation_text_parts(args.item).some((part) => {
+    read_item_translation_text_parts(args.text).some((part) => {
       return args.search_context.matcher.matches(part.text);
     })
   );
@@ -448,7 +310,7 @@ function increment_map_count(map: Map<string, number>, key: string, delta: numbe
  */
 function apply_counter_delta(args: {
   state: ProofreadingReaderState;
-  item: ProofreadingEvaluatedItem;
+  item: ProofreadingEvaluatedRecord;
   delta: number;
 }): void {
   for (const outcome of resolve_proofreading_outcomes(args.item)) {
@@ -476,8 +338,27 @@ function apply_counter_delta(args: {
   });
 }
 
+/** 评估输入只在本次同步内借读，常驻记录不再复制正文。 */
+export function create_proofreading_evaluated_record(
+  item: ProofreadingItemRecord,
+  evaluation: ProofreadingEvaluation,
+): ProofreadingEvaluatedRecord {
+  return {
+    item_id: item.item_id,
+    file_path: item.file_path,
+    internal_file_path: item.internal_file_path,
+    row_number: item.row_number,
+    status: item.status,
+    file_type: item.file_type,
+    source_blank: item.src.trim() === "",
+    warnings: evaluation.warnings,
+    glossary_applications: evaluation.glossary_applications,
+  };
+}
+
 /**
  * 规范行更新同步重评估警告和筛选计数，查询窗口保留原成员与顺序。
+ * 旧计数只读取上一代常驻评估事实，不回读已被源提交覆盖的旧正文。
  */
 function upsert_runtime_item_in_state(
   state: ProofreadingReaderState,
@@ -486,16 +367,16 @@ function upsert_runtime_item_in_state(
   const item_key = String(item.item_id);
   const previous = state.item_by_id.get(item_key);
   if (previous !== undefined) apply_counter_delta({ state, item: previous, delta: -1 });
-  const next: ProofreadingEvaluatedItem = {
-    ...item,
-    ...evaluateProofreadingItem({
+  const next = create_proofreading_evaluated_record(
+    item,
+    evaluateProofreadingItem({
       item,
       quality_context: state.quality_context,
       quality: state.quality,
       processingConfig: state.processingConfig,
       sample_rule_cache: state.sample_rule_cache,
     }),
-  };
+  );
   state.item_by_id.set(item_key, next);
   apply_counter_delta({ state, item: next, delta: 1 });
 }
@@ -504,25 +385,10 @@ function upsert_runtime_item_in_state(
  * 默认筛选选择分组声明的常用范围，并稳定追加运行时新增的成功检查类型。
  */
 function buildDefaultFiltersFromState(state: ProofreadingReaderState): ProofreadingFilterOptions {
-  const known_outcomes = PROOFREADING_OUTCOME_GROUPS.flatMap((group) => [...group.outcome_codes]);
-  const known_outcome_set = new Set<string>(known_outcomes);
-  const default_outcomes = PROOFREADING_OUTCOME_GROUPS.filter(
-    (group) => group.selected_by_default,
-  ).flatMap((group) => [...group.outcome_codes]);
-  const extra_outcomes = [...state.translated_outcome_count_by_code.keys()]
-    .filter((outcome) => !known_outcome_set.has(outcome))
-    .sort((left, right) => left.localeCompare(right));
-
-  const glossary_entry_ids = [...state.glossary_term_count_map.keys()].sort(
-    compare_proofreading_text,
-  );
-
-  return {
-    outcomes: [...default_outcomes, ...extra_outcomes],
-    files: { mode: "default" },
-    glossary_entry_ids,
-    include_without_glossary_miss: true,
-  };
+  return build_default_proofreading_filters({
+    translated_outcome_codes: state.translated_outcome_count_by_code.keys(),
+    glossary_entry_ids: state.glossary_term_count_map.keys(),
+  });
 }
 
 /** 行引用只指向运行态事实，不复制正文或评估数组。 */
@@ -542,20 +408,57 @@ function read_row(
   return record === undefined ? undefined : { kind: "page", row_id, record };
 }
 
+/** 源端口必须返回与当前评估修订一致的正文；缺源视为运行态不一致而不是空文本。 */
+function require_item_text(
+  state: ProofreadingReaderState,
+  text_source: ProofreadingTextSource,
+  item: ProofreadingEvaluatedRecord,
+): ProofreadingItemText {
+  const text = text_source.readItemText(item.item_id, {
+    projectId: state.projectId,
+    revisions: state.revisions,
+  });
+  if (text === null) {
+    throw new AppError("runtime.internal_invariant", {
+      diagnostic_context: { reason: "proofreading_item_text_missing", item_id: item.item_id },
+    });
+  }
+  return text;
+}
+
+/** 排序回调只拿数值身份，回到常驻记录后再向源端口取文本。 */
+function read_item_text_by_id(
+  state: ProofreadingReaderState,
+  text_source: ProofreadingTextSource,
+  item_id: number,
+): ProofreadingItemText {
+  const item = state.item_by_id.get(String(item_id));
+  if (item === undefined) {
+    throw new AppError("runtime.internal_invariant", {
+      diagnostic_context: { reason: "proofreading_item_identity_missing", item_id },
+    });
+  }
+  return require_item_text(state, text_source, item);
+}
+
 /** 自然顺序缓存只保存 ID；窗口滚动和重复查询复用同一顺序。 */
-function read_natural_row_ids(state: ProofreadingReaderState): string[] {
+function read_natural_row_ids(
+  state: ProofreadingReaderState,
+  text_source: ProofreadingTextSource,
+): string[] {
   return (state.natural_row_ids ??= sort_proofreading_rows(
     [...read_rows(state)],
     null,
     state.file_order,
+    (item_id) => read_item_text_by_id(state, text_source, item_id),
   ).map((row) => row.row_id));
 }
 
 /** 结构变化时一次遍历生成候选和计数，Map 保留内部文件的自然顺序。 */
-function refresh_files(state: ProofreadingReaderState): void {
+function refresh_files(state: ProofreadingReaderState, text_source: ProofreadingTextSource): void {
   const counts = new Map<string, Map<string | null, number>>();
   const page_counts = new Map<string, number>();
-  for (const row_id of read_natural_row_ids(state)) {
+  for (const row_id of read_natural_row_ids(state, text_source)) {
     const row = read_row(state, row_id)!;
     if (row.kind === "page") {
       increment_map_count(page_counts, row.record.file_path, 1);
@@ -594,30 +497,11 @@ function build_sync_state(state: ProofreadingReaderState): ProofreadingSyncState
 }
 
 /**
- * 虚拟窗口边界在列表运行态内收敛，调用方传入越界值时不会破坏缓存读取
- */
-function normalize_window_bounds(args: {
-  start: number | undefined;
-  count: number | undefined;
-  row_count: number;
-}): { start: number; count: number } {
-  const normalized_start = Math.min(
-    Math.max(0, Math.trunc(args.start ?? 0)),
-    Math.max(0, args.row_count),
-  );
-  const normalized_count = Math.max(0, Math.trunc(args.count ?? PROOFREADING_DEFAULT_WINDOW_COUNT));
-
-  return {
-    start: normalized_start,
-    count: normalized_count,
-  };
-}
-
-/**
  * 根据缓存 row id 切片回读当前窗口，确保排序与筛选只在构建列表视图时发生一次
  */
 function build_window_rows(args: {
   state: ProofreadingReaderState;
+  text_source: ProofreadingTextSource;
   ordered_row_ids: string[];
   start: number;
   count: number;
@@ -626,7 +510,14 @@ function build_window_rows(args: {
     .slice(args.start, args.start + args.count)
     .flatMap((row_id): ProofreadingRow[] => {
       const item = args.state.item_by_id.get(row_id);
-      if (item) return build_proofreading_visible_items([create_proofreading_client_item(item)]);
+      if (item) {
+        return build_proofreading_visible_items([
+          create_proofreading_client_item(
+            item,
+            require_item_text(args.state, args.text_source, item),
+          ),
+        ]);
+      }
       const record = args.state.page_by_id.get(row_id);
       if (!record) return [];
       const { file_path, page } = record;
@@ -669,10 +560,17 @@ function create_list_view_cache(args: {
 export function evaluateProofreadingSlice(
   input: ProofreadingSyncInput,
 ): ProofreadingEvaluatedSlice {
+  return createProofreadingEvaluator(input)(input.upsertItems);
+}
+
+/** 全量作业只编译一次规则，批次与规范行增量使用同一评估器实现。 */
+export function createProofreadingEvaluator(
+  input: Pick<ProofreadingSyncHeader, "quality" | "processingConfig">,
+) {
   const quality_context = buildProofreadingEvaluationContext(input.quality);
   const sample_rule_cache = new Map<string, TextPreserveRule>();
-  return {
-    evaluations: input.upsertItems.map((item) => ({
+  return (items: readonly ProofreadingItemRecord[]): ProofreadingEvaluatedSlice => ({
+    evaluations: items.map((item) => ({
       item_id: item.item_id,
       evaluation: evaluateProofreadingItem({
         item,
@@ -682,15 +580,11 @@ export function evaluateProofreadingSlice(
         sample_rule_cache,
       }),
     })),
-  };
+  });
 }
 
-/**
- * 主运行态从已评估分片重建唯一完整运行态，筛选统计和列表缓存仍只在这里维护。
- */
-function create_run_state_from_evaluated(
-  input: ProofreadingEvaluatedSyncInput,
-): ProofreadingReaderState {
+/** 初始化未发布状态，计数与完整索引随后由 builder 逐批填充。 */
+function create_empty_run_state(input: ProofreadingSyncHeader): ProofreadingReaderState {
   const state: ProofreadingReaderState = {
     projectId: input.projectId,
     revisions: { ...input.revisions },
@@ -710,39 +604,30 @@ function create_run_state_from_evaluated(
     glossary_term_count_map: new Map(),
     defaultFilters: create_empty_proofreading_filter_options(),
   };
-  const evaluations = new Map(
-    input.evaluations.map(({ item_id, evaluation }) => [item_id, evaluation]),
-  );
-  for (const item of input.upsertItems) {
-    const evaluation = evaluations.get(item.item_id);
-    if (evaluation === undefined)
-      throw new AppError("runtime.internal_invariant", {
-        diagnostic_context: { reason: "proofreading_evaluation_missing", item_id: item.item_id },
-      });
-    const evaluated: ProofreadingEvaluatedItem = { ...item, ...evaluation };
-    state.item_by_id.set(String(item.item_id), evaluated);
-    apply_counter_delta({ state, item: evaluated, delta: 1 });
-  }
-  state.defaultFilters = buildDefaultFiltersFromState(state);
   return state;
 }
 
 /** 共享校对筛选、搜索与排序核心，不读写 GUI 列表视图状态。 */
 function resolve_proofreading_rows(
   state: ProofreadingReaderState,
+  text_source: ProofreadingTextSource,
   query: ProofreadingRowsReadQuery,
 ): ResolvedProofreadingRows {
   const context = create_proofreading_filter_context({ filters: query.filters });
   const search = create_proofreading_search_context(query);
+  const search_active = search.matcher.keywords.length > 0 && search.matcher.invalid_regex === null;
   const rows: ProofreadingRowRecord[] = [];
-  for (const row_id of read_natural_row_ids(state)) {
+  for (const row_id of read_natural_row_ids(state, text_source)) {
     const row = read_row(state, row_id);
     if (row === undefined || !row_matches_filter_context(row, context)) continue;
     const matches =
       row.kind === "item"
-        ? matches_proofreading_search_scope({ item: row.item, search_context: search })
-        : search.matcher.keywords.length === 0 ||
-          search.matcher.invalid_regex !== null ||
+        ? !search_active ||
+          matches_proofreading_search_scope({
+            text: require_item_text(state, text_source, row.item),
+            search_context: search,
+          })
+        : !search_active ||
           (search.scope !== "src" &&
             row.record.page.translation?.kind === "translate" &&
             search.matcher.matches(row.record.page.translation.markdown));
@@ -752,20 +637,96 @@ function resolve_proofreading_rows(
     rows:
       query.sort_state === null
         ? rows
-        : sort_proofreading_rows(rows, query.sort_state, state.file_order),
+        : sort_proofreading_rows(rows, query.sort_state, state.file_order, (item_id) =>
+            read_item_text_by_id(state, text_source, item_id),
+          ),
     invalid_regex_message: search.matcher.invalid_regex?.message ?? null,
   };
 }
 
 /**
  * 创建校对运行态实例，集中管理评估事实、GUI 列表缓存和筛选面板数据。
+ * 正文只经同步窄源端口读取，reader 不持有第二份完整正文。
  */
-export function createProofreadingReader() {
+export function createProofreadingReader(options: {
+  readonly text_source: ProofreadingTextSource;
+}) {
+  const text_source = options.text_source;
   let state: ProofreadingReaderState | null = null; // 当前项目的完整运行态，dispose 或跨项目同步前不得泄露给渲染层
   let list_view_cache: ProofreadingListViewCache | null = null; // 最近一次列表视图的排序结果缓存，窗口滚动只读取 id 切片
   let next_list_view_id = 0; // 序号跨重新同步递增，同一读取器内的旧窗口身份不会复用。
 
+  /** 待发布状态不进入查询出口；句柄完成或丢弃后立即解除其整代引用。 */
+  function begin_evaluated_full(input: ProofreadingSyncHeader) {
+    if (!Number.isSafeInteger(input.total_item_count) || input.total_item_count < 0)
+      throw new AppError("runtime.internal_invariant");
+    let building: ProofreadingReaderState | null = create_empty_run_state(input);
+    const require_building = (): ProofreadingReaderState => {
+      if (building === null)
+        throw new AppError("runtime.internal_invariant", {
+          diagnostic_context: { reason: "proofreading_builder_closed" },
+        });
+      return building;
+    };
+    return {
+      append(items: readonly ProofreadingItemRecord[], slice: ProofreadingEvaluatedSlice): void {
+        const next = require_building();
+        const evaluations = new Map(
+          slice.evaluations.map(({ item_id, evaluation }) => [item_id, evaluation]),
+        );
+        if (evaluations.size !== slice.evaluations.length || evaluations.size !== items.length)
+          throw new AppError("runtime.internal_invariant", {
+            diagnostic_context: { reason: "proofreading_batch_mismatch" },
+          });
+        for (const item of items) {
+          const evaluation = evaluations.get(item.item_id);
+          if (
+            evaluation === undefined ||
+            next.item_by_id.has(String(item.item_id)) ||
+            !Number.isSafeInteger(item.item_id) ||
+            item.item_id < 1 ||
+            next.item_by_id.size >= next.total_item_count
+          )
+            throw new AppError("runtime.internal_invariant", {
+              diagnostic_context: {
+                reason: "proofreading_batch_identity_invalid",
+                item_id: item.item_id,
+              },
+            });
+          const evaluated = create_proofreading_evaluated_record(item, evaluation);
+          next.item_by_id.set(String(item.item_id), evaluated);
+          apply_counter_delta({ state: next, item: evaluated, delta: 1 });
+        }
+      },
+      commit(): ProofreadingSyncState {
+        const next = require_building();
+        if (next.item_by_id.size !== next.total_item_count)
+          throw new AppError("runtime.internal_invariant", {
+            diagnostic_context: { reason: "proofreading_item_count_mismatch" },
+          });
+        next.defaultFilters = buildDefaultFiltersFromState(next);
+        // 文本评估重建不改变文件与 PDF 事实，只在完整候选验证成功后切换公开状态。
+        if (state?.projectId === next.projectId) {
+          next.file_entries = state.file_entries;
+          next.file_order = state.file_order;
+          next.page_by_id = state.page_by_id;
+          next.revisions.files = state.revisions.files;
+          if (state.revisions.pdf !== undefined) next.revisions.pdf = state.revisions.pdf;
+          refresh_files(next, text_source);
+        }
+        state = next;
+        building = null;
+        list_view_cache = null;
+        return build_sync_state(next);
+      },
+      dispose(): void {
+        building = null;
+      },
+    };
+  }
+
   return {
+    begin_evaluated_full,
     /** 文件修订只更新排列和候选，旧视图失效后由调用方重新查询。 */
     sync_files(
       files: readonly { rel_path: string; file_type: string }[],
@@ -779,7 +740,7 @@ export function createProofreadingReader() {
       state.file_order = new Map(state.file_entries.map((file, index) => [file.file_path, index]));
       state.revisions = { ...state.revisions, files: revision };
       state.natural_row_ids = null;
-      refresh_files(state);
+      refresh_files(state, text_source);
       list_view_cache = null;
       return build_sync_state(state);
     },
@@ -817,29 +778,6 @@ export function createProofreadingReader() {
             (id) => !deleted_page_ids.has(id),
           ),
         });
-      return build_sync_state(state);
-    },
-    /**
-     * 合并已评估分片并重建完整运行态，最终索引仍由主 reader 持有。
-     */
-    sync_evaluated_full(input: ProofreadingEvaluatedSyncInput): ProofreadingSyncState {
-      const previous = state;
-      state = create_run_state_from_evaluated(input);
-      // 文本评估重建不改变同一工程的文件与页面事实，其修订由独立同步入口推进。
-      if (previous?.projectId === input.projectId) {
-        state.file_entries = previous.file_entries;
-        state.file_order = previous.file_order;
-        state.page_by_id = previous.page_by_id;
-        state.revisions = {
-          items: state.revisions.items,
-          quality: state.revisions.quality,
-          proofreading: state.revisions.proofreading,
-          files: previous.revisions.files,
-          ...(previous.revisions.pdf === undefined ? {} : { pdf: previous.revisions.pdf }),
-        };
-        refresh_files(state);
-      }
-      list_view_cache = null;
       return build_sync_state(state);
     },
     /**
@@ -889,11 +827,11 @@ export function createProofreadingReader() {
         return create_empty_proofreading_list_view();
       }
 
-      const filters = normalize_runtime_filter_options({
+      const filters = normalize_proofreading_filter_options({
         filters: query.filters,
         defaultFilters: state.defaultFilters,
       });
-      const resolved = resolve_proofreading_rows(state, {
+      const resolved = resolve_proofreading_rows(state, text_source, {
         filters,
         keywords: [query.keyword],
         is_regex: query.is_regex,
@@ -914,7 +852,7 @@ export function createProofreadingReader() {
         query.window_anchor === undefined
           ? undefined
           : list_view_cache.row_index_by_id.get(query.window_anchor.row_id);
-      const window_bounds = normalize_window_bounds({
+      const window_bounds = normalize_proofreading_window_bounds({
         start: anchor_index === undefined ? query.window_start : anchor_index - anchor_offset,
         count: query.window_count,
         row_count: ordered_row_ids.length,
@@ -928,6 +866,7 @@ export function createProofreadingReader() {
         window_start: window_bounds.start,
         window_rows: build_window_rows({
           state,
+          text_source,
           ordered_row_ids,
           start: window_bounds.start,
           count: window_bounds.count,
@@ -947,7 +886,7 @@ export function createProofreadingReader() {
           ? query.warning_types
           : [];
       const outer_paths = query.file_paths === undefined ? null : new Set(query.file_paths);
-      const resolved = resolve_proofreading_rows(state, {
+      const resolved = resolve_proofreading_rows(state, text_source, {
         filters: {
           outcomes: warning_outcomes,
           files:
@@ -964,8 +903,9 @@ export function createProofreadingReader() {
         case_sensitive: false,
         sort_state: null,
       });
+      const current_state = state; // 闭包内保持非空窄化。
       const items = resolved.rows.flatMap((row) => (row.kind === "item" ? [row.item] : []));
-      const bounds = normalize_window_bounds({
+      const bounds = normalize_proofreading_window_bounds({
         start: query.offset,
         count: query.limit,
         row_count: items.length,
@@ -974,7 +914,12 @@ export function createProofreadingReader() {
         total_item_count: items.length,
         items: items
           .slice(bounds.start, bounds.start + bounds.count)
-          .map(create_proofreading_client_item),
+          .map((item) =>
+            create_proofreading_client_item(
+              item,
+              require_item_text(current_state, text_source, item),
+            ),
+          ),
       };
     },
     /** 汇总当前成功译文的真实 warning，不创建 GUI 列表视图。 */
@@ -982,12 +927,7 @@ export function createProofreadingReader() {
       if (state === null) {
         return { total_count: 0, entries: [] };
       }
-      const counts = state.translated_outcome_count_by_code;
-      const entries = PROOFREADING_WARNING_CODES.flatMap((code) => {
-        const count = counts.get(code) ?? 0;
-        return count === 0 ? [] : [{ code, count }];
-      });
-      return { total_count: entries.reduce((sum, entry) => sum + entry.count, 0), entries };
+      return build_proofreading_warning_summary_from_counts(state.translated_outcome_count_by_code);
     },
     /**
      * 失效视图返回空 view_id，空结果视图也能明确识别失效并重新查询
@@ -1007,7 +947,7 @@ export function createProofreadingReader() {
         };
       }
 
-      const window_bounds = normalize_window_bounds({
+      const window_bounds = normalize_proofreading_window_bounds({
         start: query.start,
         count: query.count,
         row_count: list_view_cache.ordered_row_ids.length,
@@ -1018,6 +958,7 @@ export function createProofreadingReader() {
         row_count: list_view_cache.ordered_row_ids.length,
         rows: build_window_rows({
           state,
+          text_source,
           ordered_row_ids: list_view_cache.ordered_row_ids,
           start: window_bounds.start,
           count: window_bounds.count,
@@ -1037,7 +978,7 @@ export function createProofreadingReader() {
         return [];
       }
 
-      const window_bounds = normalize_window_bounds({
+      const window_bounds = normalize_proofreading_window_bounds({
         start: query.start,
         count: query.count,
         row_count: list_view_cache.ordered_row_ids.length,
@@ -1073,7 +1014,14 @@ export function createProofreadingReader() {
       const current_state = state;
       return query.row_ids.flatMap((row_id) => {
         const item = current_state.item_by_id.get(row_id);
-        return item === undefined ? [] : [create_proofreading_client_item(item)];
+        return item === undefined
+          ? []
+          : [
+              create_proofreading_client_item(
+                item,
+                require_item_text(current_state, text_source, item),
+              ),
+            ];
       });
     },
     /**
@@ -1085,7 +1033,7 @@ export function createProofreadingReader() {
       }
 
       const current_state = state;
-      const natural_row_ids = read_natural_row_ids(current_state);
+      const natural_row_ids = read_natural_row_ids(current_state, text_source);
       const target_index = natural_row_ids.indexOf(query.row_id);
       const target_item = current_state.item_by_id.get(query.row_id);
       if (target_index < 0 || target_item === undefined) {
@@ -1108,7 +1056,7 @@ export function createProofreadingReader() {
           if (item.file_path !== target_item.file_path) {
             break;
           }
-          if (item.src.trim() === "") {
+          if (item.source_blank) {
             continue;
           }
 
@@ -1126,14 +1074,15 @@ export function createProofreadingReader() {
         if (item === undefined) {
           return [];
         }
+        const text = require_item_text(current_state, text_source, item);
         return [
           {
             row_id: String(item.item_id),
             row_number: item.row_number,
-            src: item.src,
-            dst: item.dst,
-            name_src: normalize_item_name_field(item.name_src),
-            name_dst: normalize_item_name_field(item.name_dst),
+            src: text.src,
+            dst: text.dst,
+            name_src: normalize_item_name_field(text.name_src),
+            name_dst: normalize_item_name_field(text.name_dst),
           },
         ];
       });
@@ -1146,7 +1095,7 @@ export function createProofreadingReader() {
         return create_empty_proofreading_filter_panel_state();
       }
 
-      const filters = normalize_runtime_filter_options({
+      const filters = normalize_proofreading_filter_options({
         filters: query.filters,
         defaultFilters: state.defaultFilters,
       });
@@ -1156,7 +1105,10 @@ export function createProofreadingReader() {
       let without_glossary_miss_count = 0;
       for (const row of read_rows(state)) {
         const outcomes = resolve_proofreading_row_outcomes(row);
-        const file_matches = row_matches_files(row, context.files);
+        const file_matches = row_matches_proofreading_files(
+          read_proofreading_row_file_ref(row),
+          context.files,
+        );
         const outcome_set = context.outcome_set;
         const outcome_matches =
           outcome_set === null || outcomes.some((value) => outcome_set.has(value));
@@ -1171,7 +1123,7 @@ export function createProofreadingReader() {
           continue;
         }
         const item = row.item;
-        if (!item_has_glossary_miss(item)) without_glossary_miss_count++;
+        if (!item_has_proofreading_glossary_miss(item)) without_glossary_miss_count++;
         if (!item.warnings.some((warning) => warning.code === "GLOSSARY")) continue;
         for (const application of item.glossary_applications) {
           if (application.fields.every((field) => field.applied)) continue;
@@ -1184,22 +1136,12 @@ export function createProofreadingReader() {
           });
         }
       }
-      const known_outcomes = PROOFREADING_OUTCOME_GROUPS.flatMap((group) => [
-        ...group.outcome_codes,
-      ]);
-      const known_set = new Set<string>(known_outcomes);
-      // 扩展选项来自当前文本结果，查询条件本身不创建面板选项。
-      const extra_outcomes = [...state.outcome_count_by_code.keys()]
-        .filter((value) => !known_set.has(value))
-        .sort((left, right) => left.localeCompare(right));
-      return {
-        available_outcomes: [...known_outcomes, ...extra_outcomes],
+      return finalize_proofreading_filter_panel({
         outcome_count_by_code,
-        glossary_term_entries: [...terms.values()].sort(
-          (left, right) => right.count - left.count || left.entry_id.localeCompare(right.entry_id),
-        ),
+        terms: terms.values(),
         without_glossary_miss_count,
-      };
+        global_outcome_codes: state.outcome_count_by_code.keys(),
+      });
     },
     /**
      * 只释放身份完全一致的项目缓存；禁止用空项目身份清理全局状态。

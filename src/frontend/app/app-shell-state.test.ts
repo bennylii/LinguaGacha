@@ -6,16 +6,18 @@ import {
   is_update_dialog_open,
   is_update_dialog_submitting,
   read_update_release,
+  resolve_create_project_action,
   resolve_disabled_route_ids,
   resolve_project_route_after_snapshot,
   resolve_route_selection,
-  resolve_update_confirm_label,
+  resolve_update_action_label,
   type UpdateDialogState,
 } from "@frontend/app/app-shell-state";
 
 const release: GithubReleaseUpdate = {
   latest_version: "1.2.4",
   release_url: "https://github.com/neavo/LinguaGacha/releases/tag/v1.2.4",
+  release_notes: "",
   windows_zip_urls: { x64: "https://example.com/update.zip" },
 };
 const t = (key: string): string => key;
@@ -27,18 +29,18 @@ describe("App 更新弹窗状态", () => {
     submitting: boolean;
     label: string;
   }>([
-    { state: { phase: "idle" }, open: false, submitting: false, label: "app.action.confirm" },
+    { state: { phase: "idle" }, open: false, submitting: false, label: "app.update.action" },
     {
       state: { phase: "available", release, zip_path: null },
       open: false,
       submitting: false,
-      label: "app.action.confirm",
+      label: "app.update.action",
     },
     {
       state: { phase: "confirming", release },
       open: true,
       submitting: false,
-      label: "app.action.confirm",
+      label: "app.update.action",
     },
     {
       state: { phase: "downloading", release, progress_percent: 45.678 },
@@ -61,13 +63,36 @@ describe("App 更新弹窗状态", () => {
   ])("按 $state.phase 阶段解析可见性、提交态和按钮", ({ state, open, submitting, label }) => {
     expect(is_update_dialog_open(state)).toBe(open);
     expect(is_update_dialog_submitting(state)).toBe(submitting);
-    expect(resolve_update_confirm_label(state, t)).toBe(label);
+    expect(resolve_update_action_label(state, t)).toBe(label);
     expect(read_update_release(state)).toBe(state.phase === "idle" ? null : release);
   });
 
   it("下载进度限制在 0..100", () => {
     expect(format_update_progress_label(-1)).toBe("0.00%");
     expect(format_update_progress_label(101)).toBe("100.00%");
+  });
+});
+
+describe("新建工程入口", () => {
+  it("空窗口且运行空闲时在当前窗口进入工程主页", () => {
+    expect(resolve_create_project_action({ project_loaded: false, runtime_owner: null })).toBe(
+      "navigate",
+    );
+  });
+
+  it.each(["agent", "batch_translation", "model_test", "remote_workspace"] as const)(
+    "运行占用为 %s 时改开新窗口，避免当前工程和任务被打断",
+    (owner) => {
+      expect(resolve_create_project_action({ project_loaded: false, runtime_owner: owner })).toBe(
+        "new_window",
+      );
+    },
+  );
+
+  it("已加载工程时始终改开新窗口", () => {
+    expect(resolve_create_project_action({ project_loaded: true, runtime_owner: null })).toBe(
+      "new_window",
+    );
   });
 });
 

@@ -1,6 +1,6 @@
 import type { PDFSummary } from "../../shared/pdf";
 import { AppError } from "../../shared/error";
-import type { AppSettingService } from "../app/app-setting-service";
+import { normalize_item_name_field } from "../../domain/item";
 import type { ProjectDatabase } from "../database/database-operations";
 import type { LogManager } from "../log/log-manager";
 import {
@@ -12,19 +12,25 @@ import type { ProjectCommittedChange } from "../project/project-committed-change
 import type { ComputeWorkerClient } from "../worker/compute-worker-client";
 import { type QualityRuleBlock } from "../../shared/quality/quality-rule-state";
 import { create_empty_project_prompts, type ProjectPrompts } from "../../domain/prompt";
-import { createProofreadingReader } from "../../shared/proofreading/proofreading-reader";
+import {
+  DEFAULT_PROJECT_LANGUAGE_SETTINGS,
+  type ProjectLanguageSettings,
+} from "../../domain/project-settings";
+import type { ProofreadingTextSource } from "../../shared/proofreading/proofreading-types";
 import type { ProjectDataSectionRevisions } from "../../shared/project-event";
 import type { CacheFreshness, CacheReadPort, CacheSnapshot } from "./cache-types";
 import { FileCache } from "./file-cache";
 import { ItemCache } from "./item-cache";
 import { ProofreadingCache } from "./proofreading-cache";
 import { QualityRuleStatisticsCache } from "./quality-rule-statistics-cache";
+import { ProofreadingQuerySession } from "../database/proofreading-query-session";
+import { default_native_fs, type NativeFs } from "../../native/native-fs";
 
 /**
- * CacheManager 内部的小型数据块缓存；只隔离顶层对象，嵌套 JSON 按不可变值使用。
+ * 数据块缓存只隔离顶层对象，嵌套 JSON 按不可变值使用。
  */
 class ProjectDataBlockCache<T extends object> {
-  private block: T; // 当前完整块；替换与清理均由此缓存拥有。
+  private block: T; // 当前块的替换与清理由本缓存拥有。
 
   /** 恢复钩子由组合根提供，每次读取先确认热缓存可用。 */
   public constructor(
@@ -75,6 +81,10 @@ export class CacheManager implements CacheReadPort {
     () => this.recover_if_needed(),
     create_empty_project_prompts,
   );
+  public readonly languages = new ProjectDataBlockCache<ProjectLanguageSettings>(
+    () => this.recover_if_needed(),
+    () => DEFAULT_PROJECT_LANGUAGE_SETTINGS,
+  );
 
   public readonly proofreading: ProofreadingCache;
   public readonly qualityStatistics: QualityRuleStatisticsCache;
@@ -85,16 +95,45 @@ export class CacheManager implements CacheReadPort {
   public constructor(options: {
     database: ProjectDatabase;
     logManager: Pick<LogManager, "warning" | "error"> | null;
-    appSettingService: AppSettingService;
     workerClient: ComputeWorkerClient;
+    queryCacheRootDir?: () => string | null; // 生产组合根提供会话根；测试缺省使用内存会话。
+    nativeFs?: NativeFs;
   }) {
     this.database = options.database;
     this.log_manager = options.logManager;
+    const native_fs = options.nativeFs ?? default_native_fs;
+    const text_source: ProofreadingTextSource = {
+      // 正文只在窗口、搜索、排序和上下文组装时读取；评估修订前进后拒绝混用旧评估。
+      readItemText: (item_id, identity) => {
+        const revisions = this.readSectionRevisions();
+        if (
+          this.project_path !== identity.projectId ||
+          Number(revisions.items ?? 0) !== identity.revisions.items
+        ) {
+          throw new AppError("request.validation_failed", {
+            diagnostic_context: { reason: "stale_proofreading_text", item_id },
+          });
+        }
+        const item = this.items.readItem(item_id);
+        if (item === null) return null;
+        return {
+          src: item.src,
+          dst: item.dst,
+          name_src: normalize_item_name_field(item.name_src),
+          name_dst: normalize_item_name_field(item.name_dst),
+        };
+      },
+    };
     this.proofreading = new ProofreadingCache({
       cache: this,
-      appSettingService: options.appSettingService,
       workerClient: options.workerClient,
-      reader: createProofreadingReader(),
+      createQueryPort: () =>
+        ProofreadingQuerySession.create({
+          root_dir: options.queryCacheRootDir?.() ?? null,
+          native_fs,
+          text_source,
+          read_files: () => this.files.readFileEntries(),
+        }),
       readPages: (projectPath) => this.database.read_pdf_documents(projectPath),
     });
     this.qualityStatistics = new QualityRuleStatisticsCache({
@@ -120,6 +159,7 @@ export class CacheManager implements CacheReadPort {
     this.pdf.replace(snapshot.pdf);
     this.quality.replace(snapshot.quality);
     this.prompts.replace(snapshot.prompts);
+    this.languages.replace(snapshot.languages);
     this.qualityStatistics.clear();
     this.proofreading.clearProject();
     this.section_revisions = { ...snapshot.section_revisions };
@@ -127,7 +167,7 @@ export class CacheManager implements CacheReadPort {
   }
 
   /**
-   * 清理当前项目缓存；传入其它项目路径时忽略迟到卸载事件。
+   * 只清理当前项目，避免迟到卸载事件清除新工程缓存。
    */
   public clearProject(project_path?: string): void {
     if (
@@ -145,9 +185,17 @@ export class CacheManager implements CacheReadPort {
     this.pdf.clear();
     this.quality.clear();
     this.prompts.clear();
+    this.languages.clear();
     this.qualityStatistics.clear();
     this.proofreading.clearProject(project_path);
     this.section_revisions = {};
+  }
+
+  /**
+   * 组合根关闭时释放校对查询会话；数据库与 worker 由外层负责。
+   */
+  public async dispose(): Promise<void> {
+    await this.proofreading.dispose();
   }
 
   /**
@@ -161,6 +209,7 @@ export class CacheManager implements CacheReadPort {
       if (committed.pdf !== undefined) this.pdf.replace(committed.pdf);
       if (committed.quality !== undefined) this.quality.replace(committed.quality);
       if (committed.prompts !== undefined) this.prompts.replace(committed.prompts);
+      if (committed.languages !== undefined) this.languages.replace(committed.languages);
       // 基础事实、修订与视图失效同步切换，读取不会跨越两次提交。
       this.section_revisions = { ...committed.sectionRevisions };
       this.proofreading.applyChange(committed);
