@@ -4377,6 +4377,35 @@ describe("AgentService", () => {
     });
   }
 
+  it("校对范围包含不存在或不可校对条目时不锁死任务，修正 ID 后可重新启动并确认", async () => {
+    const { service, read_items } = await create_service();
+    read_items.mockReturnValue([review_item(1)]);
+    fake_agent_state.scripted_responses = [
+      review_tool("proofreading_progress_start", { item_ids: [1, 999] }, "review-invalid"),
+      review_tool("proofreading_progress_start", { item_ids: [1] }, "review-retry"),
+      review_tool("proofreading_progress", { action: "next" }, "review-next"),
+      review_tool("proofreading_progress_record", { item_id: 1, verdict: "keep" }, "review-record"),
+      fauxAssistantMessage("已修正并完成"),
+    ];
+    await service.send_message({ text: "校对条目 1 和 999", attachments: [] });
+    await resolve_review(service, "confirm", [1]);
+    await wait_for_idle(service);
+    expect(read_tool_output(service, "review-invalid")).toMatchObject({
+      code: "proofreading_scope_invalid",
+      item_id: 999,
+    });
+    expect(read_tool_output(service, "review-retry")).toMatchObject({
+      status: "confirmed",
+      item_ids: [1],
+    });
+    expect(read_tool_output(service, "review-record")).toMatchObject({
+      covered_count: 1,
+      remaining_count: 0,
+      stop_reason: null,
+    });
+    expect(service.get_snapshot().doing).toContain("1/1");
+  });
+
   it("校对确认默认不启用且展示全部五个 ID，拒绝后不发放、不写入、不回退判定", async () => {
     const { service, set_auto_continue_settings, read_items, workspace } = await create_service();
     const ids = Array.from({ length: 5 }, (_, i) => Number.MAX_SAFE_INTEGER - i);

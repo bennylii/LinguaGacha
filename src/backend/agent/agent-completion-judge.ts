@@ -60,7 +60,8 @@ export function parse_agent_completion_verdict(text: string, answer = ""): Agent
   const [verdict, reason, ...extra] = text
     .trim()
     .split("\n")
-    .map((line) => line.trim());
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
   const matched = JUDGE_VERDICT_PATTERN.exec(verdict ?? "");
   if (matched === null || !reason || extra.length > 0 || /^VERDICT\s*[:：]/iu.test(reason)) {
     return { completed: null, reason: "判定结论缺少唯一结论行或依据。" };

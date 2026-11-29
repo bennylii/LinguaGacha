@@ -42,6 +42,20 @@ describe("parse_agent_completion_verdict", () => {
     expect(parse_agent_completion_verdict("Verdict: Done\n已完成。").completed).toBe(true);
   });
 
+  it("结论行与依据行之间有空行时仍可解析，多余内容仍拒绝", () => {
+    expect(
+      parse_agent_completion_verdict("VERDICT: CONTINUE\n\n还有 3 条。", "本轮后还有 3 条。"),
+    ).toEqual({ completed: false, reason: "还有 3 条。" });
+    expect(parse_agent_completion_verdict("VERDICT: DONE\r\n\r\n全部 12 条已处理完。")).toEqual({
+      completed: true,
+      reason: "全部 12 条已处理完。",
+    });
+    expect(
+      parse_agent_completion_verdict("VERDICT: CONTINUE\n\n还有 3 条。\n\n附加说明", "还有 3 条。")
+        .completed,
+    ).toBeNull();
+  });
+
   it.each([
     "VERDICT: CONTINUE",
     "VERDICT: CONTINUE\n还有 3 条。\nVERDICT: DONE",

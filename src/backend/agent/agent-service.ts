@@ -2277,6 +2277,18 @@ export class AgentService {
     )
       throw new AgentToolError({ code: "proofreading_scope_invalid" });
     const progress = new AgentProofreadingProgress(ids);
+    const rows = await this.database.get_items_by_ids(project, [...progress.ids]);
+    signal?.throwIfAborted();
+    if (
+      this.chat !== chat ||
+      this.execution !== execution ||
+      chat.state.activeConversationId !== branch ||
+      this.session_state.revision !== projectRevision ||
+      this.bound_proofreading(chat, execution) !== null
+    )
+      throw new AppErrors.AppError("runtime.cancelled");
+    progress.freeze(rows);
+    // 范围校验通过后才绑定任务，避免非法或缺失条目在弹窗前把整条任务链锁死。
     const review: ProofreadingBinding = {
       chat,
       branch,
@@ -2289,13 +2301,6 @@ export class AgentService {
       notice: null,
     };
     this.proofreading = review;
-    try {
-      progress.freeze(await this.database.get_items_by_ids(project, [...progress.ids]));
-    } catch (error) {
-      progress.stop("drift");
-      throw error;
-    }
-    this.require_proofreading(signal, true);
     const locale = resolve_app_locale(this.settings.read_setting()["app_language"]);
     const decision = await this.decisions
       .wait_for_question(

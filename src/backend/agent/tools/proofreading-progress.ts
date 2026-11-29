@@ -44,7 +44,7 @@ export function create_agent_proofreading_progress_tool(port: {
     define_agent_tool({
       name: PROOFREADING_PROGRESS_TOOL,
       description:
-        "读取已确认的校对任务。next 发一个条目；status 只读。exhausted 只能报未决，confirm_change 表示已写入，须结算而不是重写。covered 只表示覆盖完成，仍须给用户交付报告。",
+        "读取已确认的校对任务。next 发一个条目，未结算时重复调用 next 会消耗尝试（最多 2 次）；只读查询请用 status，不消耗尝试。exhausted 只能报未决，confirm_change 表示已写入，须结算而不是重写。covered 只表示覆盖完成，仍须给用户交付报告。",
       executionMode: "sequential",
       parameters: Type.Object(
         { action: Type.Union([Type.Literal("next"), Type.Literal("status")]) },
