@@ -383,6 +383,25 @@ describe("RemoteAuthService login", () => {
     });
   });
 
+  it.each(["https://evil.example", "javascript:alert(1)", "not-a-url", 123, null])(
+    "登录拒绝白名单外或非法 origin（%s）且不拉起宿主窗口",
+    async (origin) => {
+      const auth_host = vi.fn(async (): Promise<RemoteAuthHostResult> => ({
+        status: "succeeded",
+        token: "t.a.b",
+        cookie: "",
+      }));
+      const { service } = create_service({ auth_host });
+
+      await expect(service.login({ origin })).rejects.toMatchObject({
+        code: "request.validation_failed",
+        public_details: { field: "origin" },
+      });
+      expect(auth_host).not.toHaveBeenCalled();
+      expect(service.snapshot().login).toEqual({ status: "idle", origin: null, started_at: null });
+    },
+  );
+
   it("取消登录以 cancelled 终态结算且不落盘凭据", async () => {
     const auth_host = vi.fn(
       async (_operation: unknown, signal?: AbortSignal): Promise<RemoteAuthHostResult> =>

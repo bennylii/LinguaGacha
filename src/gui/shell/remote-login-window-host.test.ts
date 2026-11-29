@@ -58,7 +58,16 @@ const partition_session = {
   setProxy: vi.fn(async () => {}),
   closeAllConnections: vi.fn(async () => {}),
   cookies: {
-    get: vi.fn(async () => [] as Array<{ name: string; value: string; domain: string }>),
+    get: vi.fn(
+      async () =>
+        [] as Array<{
+          name: string;
+          value: string;
+          domain: string;
+          path?: string;
+          secure?: boolean;
+        }>,
+    ),
   },
 };
 
@@ -125,8 +134,10 @@ describe("远程登录窗口宿主", () => {
   it("打开站点入口并在轮询 auth 域成功后结算 token 与站点 Cookie", async () => {
     partition_session.fetch.mockResolvedValue(token_response(valid_token));
     partition_session.cookies.get.mockResolvedValue([
-      { name: "session", value: "abc", domain: "n.novelia.cc" },
-      { name: "other", value: "x", domain: "evil.example" },
+      { name: "session", value: "abc", domain: "n.novelia.cc", path: "/", secure: true },
+      { name: "parent", value: "p", domain: ".novelia.cc", path: "/" },
+      { name: "scoped", value: "sub", domain: "n.novelia.cc", path: "/other" },
+      { name: "other", value: "x", domain: "evil.example", path: "/" },
     ]);
     const host = await open_host();
 
@@ -141,9 +152,32 @@ describe("远程登录窗口宿主", () => {
       redirect: "manual",
       signal: expect.any(AbortSignal),
     });
-    expect(result).toEqual({ status: "succeeded", token: valid_token, cookie: "session=abc" });
+    expect(partition_session.cookies.get).toHaveBeenCalledWith({ url: "https://n.novelia.cc/" });
+    expect(result).toEqual({
+      status: "succeeded",
+      token: valid_token,
+      cookie: "session=abc; parent=p",
+    });
     expect(created_windows[0]?.destroyed).toBe(true);
     expect(created_windows[0]?.visible).toBe(true);
+  });
+
+  it("非 HTTPS 站点不采集 Secure Cookie", async () => {
+    partition_session.fetch.mockResolvedValue(token_response(valid_token));
+    partition_session.cookies.get.mockResolvedValue([
+      { name: "plain", value: "1", domain: "n.novelia.cc", path: "/", secure: false },
+      { name: "secret", value: "2", domain: "n.novelia.cc", path: "/", secure: true },
+    ]);
+    const host = await open_host();
+
+    const result = await host({
+      ...REFRESH,
+      origin: "http://n.novelia.cc",
+      url: "http://auth.novelia.cc/api/v1/auth/refresh?app=n",
+    });
+
+    expect(partition_session.cookies.get).toHaveBeenCalledWith({ url: "http://n.novelia.cc/" });
+    expect(result).toEqual({ status: "succeeded", token: valid_token, cookie: "plain=1" });
   });
 
   it("页面加载完成前就显示窗口，避免登录入口长时间不可见", async () => {

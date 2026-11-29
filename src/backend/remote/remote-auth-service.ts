@@ -136,7 +136,7 @@ export class RemoteAuthService {
 
   /** 手动粘贴支持 token、Cookie 串与旧版 localStorage JSON。 */
   public import(body: JsonRecord): RemoteAuthSnapshot {
-    const origin = read_origin(body["origin"]) ?? DEFAULT_NOVELIA_ORIGIN;
+    const origin = read_origin(body["origin"]);
     const token = body["token"];
     if (typeof token !== "string" || token.trim() === "") {
       throw new AppError("request.validation_failed", { public_details: { field: "token" } });
@@ -169,7 +169,7 @@ export class RemoteAuthService {
    * 成功才落盘凭据；取消、超时和不可用作为本轮结果保留在快照中。
    */
   public async login(body: JsonRecord): Promise<RemoteAuthSnapshot> {
-    const origin = read_origin(body["origin"]) ?? DEFAULT_NOVELIA_ORIGIN;
+    const origin = read_origin(body["origin"]);
     if (this.auth_host === null) {
       throw new AppError("remote.window_unsupported", {
         public_details: { reason: "login_window_unavailable" },
@@ -202,8 +202,7 @@ export class RemoteAuthService {
     let terminal_status: RemoteLoginStatus = "unavailable";
     try {
       // 登录窗口也会 POST 续期端点；等同站点已发出的续期结算，不与登录轮询争用会话。
-      const normalized = normalize_novel_origin(origin);
-      const pending = normalized === null ? undefined : this.pending_refreshes.get(normalized);
+      const pending = this.pending_refreshes.get(origin);
       if (pending !== undefined) await pending.catch(() => false);
       controller.signal.throwIfAborted();
       const proxy = this.settings.read_network_proxy_policy();
@@ -419,9 +418,17 @@ export class RemoteAuthService {
   }
 }
 
-function read_origin(value: JsonValue | undefined): string | null {
-  if (typeof value !== "string" || value.trim() === "") return null;
-  return value.trim();
+function read_origin(value: JsonValue | undefined): string {
+  if (value === undefined) return DEFAULT_NOVELIA_ORIGIN;
+  if (typeof value !== "string") {
+    throw new AppError("request.validation_failed", { public_details: { field: "origin" } });
+  }
+  if (value.trim() === "") return DEFAULT_NOVELIA_ORIGIN;
+  const normalized = normalize_novel_origin(value);
+  if (normalized === null) {
+    throw new AppError("request.validation_failed", { public_details: { field: "origin" } });
+  }
+  return normalized;
 }
 
 function read_clear_scope(body: JsonRecord): NoveliaCredentialClearScope {
@@ -450,12 +457,16 @@ function read_source(value: JsonValue | undefined): NoveliaCredentialSource | nu
  * 会话 Cookie 由站点登录流程写入 auth 域。窗口因此打开站点入口。
  */
 function build_login_window_url(origin: string, theme: "dark" | "light"): string {
-  const site_origin = new URL(origin).origin;
+  const site_origin = normalize_novel_origin(origin);
+  if (site_origin === null) {
+    throw new AppError("remote.invalid_url", { public_details: { origin } });
+  }
   return `${site_origin}/?app=n&theme=${theme}`;
 }
 
 function build_auth_refresh_url(origin: string): string {
-  const auth_origin = derive_novelia_auth_origin(origin);
+  const site_origin = normalize_novel_origin(origin);
+  const auth_origin = site_origin === null ? null : derive_novelia_auth_origin(site_origin);
   if (auth_origin === null) {
     throw new AppError("remote.invalid_url", { public_details: { origin } });
   }

@@ -279,6 +279,70 @@ describe("NoveliaClient 网页小说", () => {
     });
   });
 
+  it("跨白名单主机重定向不发送原站凭据且不误标原站令牌无效，同源跳转保留凭据", async () => {
+    const same_origin = create_client(
+      (url) => {
+        if (url.pathname === "/api/novel/kakuyomu/123") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "/api/novel/redirected" },
+          });
+        }
+        return json(WEB_METADATA);
+      },
+      "origin-token",
+      "session=abc",
+    );
+    await same_origin.client.read_metadata(WEB_REF);
+    expect(new Headers(same_origin.requests[1]?.init.headers).get("authorization")).toBe(
+      "Bearer origin-token",
+    );
+    expect(new Headers(same_origin.requests[1]?.init.headers).get("cookie")).toBe("session=abc");
+
+    const cross_origin = create_client(
+      (url) => {
+        if (url.hostname === "n.novelia.cc") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://books.fishhawk.top/api/novel/kakuyomu/123" },
+          });
+        }
+        return new Response(null, {
+          status: 401,
+          headers: { "WWW-Authenticate": 'Bearer error="invalid_token"' },
+        });
+      },
+      "origin-token",
+      "session=abc",
+    );
+    const failure = await cross_origin.client
+      .read_metadata(WEB_REF)
+      .catch((error: unknown) => error);
+    expect(cross_origin.requests).toHaveLength(2);
+    expect(new Headers(cross_origin.requests[1]?.init.headers).get("authorization")).toBeNull();
+    expect(new Headers(cross_origin.requests[1]?.init.headers).get("cookie")).toBeNull();
+    expect(failure).toMatchObject({ code: "remote.auth_missing", public_details: { status: 401 } });
+    expect(failure instanceof AppError ? failure.public_details.reason : null).toBeUndefined();
+  });
+
+  it("拒绝从 HTTPS 协议降级重定向到 HTTP 且不发出明文凭据请求", async () => {
+    const { client, requests } = create_client(
+      () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: "http://n.novelia.cc/api/novel/kakuyomu/123" },
+        }),
+      "origin-token",
+      "session=abc",
+    );
+
+    await expect(client.read_metadata(WEB_REF)).rejects.toMatchObject({
+      code: "remote.fetch_failed",
+      message: "The novel site redirected from HTTPS to an insecure protocol.",
+    });
+    expect(requests).toHaveLength(1);
+  });
+
   it("认证失败区分有无 token", async () => {
     const with_token = create_client(() => json({}, 401), "secret");
     await expect(with_token.client.read_metadata(WEB_REF)).rejects.toMatchObject({

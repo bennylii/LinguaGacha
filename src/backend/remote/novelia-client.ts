@@ -853,18 +853,27 @@ export class NoveliaClient {
         public_details: { origin: ref.origin },
       });
     }
-    let url = new URL(path, ref.origin);
-    const headers = new Headers({
-      accept: "application/json, text/plain, */*",
-    });
-    if (credential !== null) {
-      headers.set("authorization", `Bearer ${credential.token}`);
-      // 站点部分接口在浏览器内依赖同源 Cookie；登录会话已按目标域采集，直接原样携带。
-      if (credential.cookie.trim() !== "") headers.set("cookie", credential.cookie.trim());
-    }
-    if (body !== undefined) headers.set("content-type", "application/json");
+    const initial_url = new URL(path, ref.origin);
+    let url = initial_url;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
       assert_allowed_url(url);
+      if (initial_url.protocol === "https:" && url.protocol !== "https:") {
+        throw new AppError("remote.fetch_failed", {
+          message: "The novel site redirected from HTTPS to an insecure protocol.",
+          public_details: { origin: url.origin, path },
+        });
+      }
+      // 仅向原目标 origin 附带凭据；跨白名单主机重定向不发送原站 token 与 Cookie。
+      const same_origin = url.origin === initial_url.origin;
+      const headers = new Headers({
+        accept: "application/json, text/plain, */*",
+      });
+      if (credential !== null && same_origin) {
+        headers.set("authorization", `Bearer ${credential.token}`);
+        // 站点部分接口在浏览器内依赖同源 Cookie；登录会话已按目标域采集，直接原样携带。
+        if (credential.cookie.trim() !== "") headers.set("cookie", credential.cookie.trim());
+      }
+      if (body !== undefined) headers.set("content-type", "application/json");
       let response: Response;
       try {
         response = await this.http.fetch(url, {
@@ -882,7 +891,7 @@ export class NoveliaClient {
         });
       }
       if (!REDIRECT_STATUSES.has(response.status)) {
-        this.assert_response_ok(response, credential !== null, path);
+        this.assert_response_ok(response, credential !== null && same_origin, path);
         return response;
       }
       const location = response.headers.get("location");

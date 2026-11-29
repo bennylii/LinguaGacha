@@ -119,7 +119,7 @@ export function create_remote_login_window_host(): RemoteAuthHost & {
             };
           }
           progress.stage = "cookie_read";
-          const cookie = await collect_site_cookies(browser_session, new URL(origin).host);
+          const cookie = await collect_site_cookies(browser_session, origin);
           request_signal.throwIfAborted();
           return { status: "succeeded", token, cookie };
         })(),
@@ -303,17 +303,22 @@ function read_chromium_error(error: unknown): number | string | undefined {
   return undefined;
 }
 
-/** 只交付浏览器会发送给目标 host 的 Cookie（本域与父域），序列化为 Cookie 头。 */
+/** 只交付浏览器会发送给目标站点根路径的 Cookie，按 URL 过滤域名、Path 与 Secure。 */
 async function collect_site_cookies(
   browser_session: ReturnType<typeof session.fromPartition>,
-  host: string,
+  origin: string,
 ): Promise<string> {
-  const target = host.toLowerCase().replace(/\.$/u, "");
-  const cookies = await browser_session.cookies.get({});
+  const target_url = new URL("/", origin);
+  const target_host = target_url.hostname.toLowerCase().replace(/\.$/u, "");
+  const is_https = target_url.protocol === "https:";
+  const cookies = await browser_session.cookies.get({ url: target_url.toString() });
   return cookies
     .filter((cookie) => {
+      if (cookie.secure === true && !is_https) return false;
+      const cookie_path = cookie.path ?? "/";
+      if (cookie_path !== "" && cookie_path !== "/") return false;
       const domain = (cookie.domain ?? "").toLowerCase().replace(/^\./u, "");
-      return domain === target || target.endsWith(`.${domain}`);
+      return domain === target_host || target_host.endsWith(`.${domain}`);
     })
     .map((cookie) => `${cookie.name}=${cookie.value}`)
     .join("; ");
