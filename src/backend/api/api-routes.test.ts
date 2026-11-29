@@ -292,6 +292,18 @@ describe("register_api_routes", () => {
     expect(fixture.bind_source).toHaveBeenCalledTimes(1);
   });
 
+  it("凭据清除路由等待登录取消后的认证快照", async () => {
+    const fixture = create_route_fixture();
+    const auth = { origins: [], login: { status: "cancelled" } };
+    const completed = Promise.withResolvers<typeof auth>();
+    fixture.clear_credentials.mockReturnValueOnce(completed.promise);
+    const request = { scope: "origin", origin: "https://n.novelia.cc" };
+    const response = read_post_handler(fixture.post_json, "/api/remote/auth/clear")(request);
+    expect(fixture.clear_credentials).toHaveBeenCalledExactlyOnceWith(request);
+    completed.resolve(auth);
+    await expect(response).resolves.toEqual({ auth });
+  });
+
   it("设置更新只调用组合根提供的受保护写入口", () => {
     const fixture = create_route_fixture();
 
@@ -380,6 +392,7 @@ function create_route_fixture() {
     asset_present: false,
     snapshot_present: false,
   }));
+  const clear_credentials = vi.fn();
   const agent = {
     get_snapshot: vi.fn(() => ({
       revision: 0,
@@ -415,7 +428,7 @@ function create_route_fixture() {
     },
     remote: {
       sources: { bind_existing: bind_source },
-      auth: {},
+      auth: { clear: clear_credentials },
       workspace: {},
       chapters: {},
     },
@@ -478,6 +491,7 @@ function create_route_fixture() {
     source_file_summary,
     summarize_source_files,
     bind_source,
+    clear_credentials,
     start_task,
     stop,
     update_settings,

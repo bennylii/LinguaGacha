@@ -3,7 +3,10 @@ import path from "node:path";
 
 import type { JsonRecord, JsonValue } from "../../domain/json";
 import type { ItemNameField, ItemStatus } from "../../domain/item";
-import { read_project_language_settings } from "../../domain/project-settings";
+import {
+  read_project_language_settings,
+  type ProjectLanguageSettings,
+} from "../../domain/project-settings";
 import { NativeFs, default_native_fs } from "../../native/native-fs";
 import { AppError } from "../../shared/error/app-error";
 import type { ProjectWriteResult } from "../../shared/project-event";
@@ -23,7 +26,7 @@ import type {
   RemoteSourceBindRequest,
 } from "../project/project-content-service";
 import type { ProjectFileLock } from "../project/project-file-lock";
-import type { ProjectSessionState } from "../project/project-session-state";
+import type { LoadedProjectIdentity, ProjectSessionState } from "../project/project-session-state";
 import { call_with_credential_refresh } from "./credential-refresh";
 import { NoveliaClient, type RemoteNovelMetadata } from "./novelia-client";
 import { build_epub_remote_source, read_epub_remote_source } from "./epub-remote-source";
@@ -45,6 +48,7 @@ import {
   type RemoteRowPlan,
 } from "./novelia-source";
 import {
+  assert_remote_sync_context,
   build_remote_source_binding,
   read_remote_epub_map,
   read_remote_source_binding,
@@ -203,11 +207,15 @@ export interface RemoteSyncApplyResult {
   skipped_chapters: string[];
 }
 
-interface SyncStash {
-  id: string;
-  project_path: string;
+interface SyncPreviewContext {
+  project: LoadedProjectIdentity;
   binding: RemoteSourceBinding;
+  target_language: ProjectLanguageSettings["target_language"];
   ref: RemoteNovelRef;
+}
+
+interface SyncStash extends SyncPreviewContext {
+  id: string;
   filename: string;
   next_text: string;
   plan: RemoteAlignmentPlan;
@@ -267,7 +275,7 @@ export class NovelSourceService implements RemoteNovelImportPort {
   /** 只读取元数据，不下载整本；页面用它在创建前展示作品信息。 */
   public async preview(url: string, signal?: AbortSignal): Promise<RemoteNovelPreview> {
     const ref = parse_novel_ref(url);
-    const metadata = await this.client.read_metadata(ref, signal);
+    const metadata = await this.read_remote_metadata(ref, signal);
     return build_preview(ref, metadata);
   }
 
@@ -279,13 +287,13 @@ export class NovelSourceService implements RemoteNovelImportPort {
   ): Promise<RemoteNovelImport> {
     const ref = parse_novel_ref(url);
     if (ref.kind === "wenku") {
-      const metadata = await this.client.read_metadata(ref, signal);
+      const metadata = await this.read_remote_metadata(ref, signal);
       const formats = assert_wenku_volumes_bindable(metadata);
       if (formats.includes("epub")) {
         return await this.prepare_wenku_epub_import(ref, metadata, signal, options);
       }
     }
-    const download = await this.client.download(ref, signal, options);
+    const download = await this.download_remote(ref, signal, options);
     const staged = await this.stage_text(download.filename, download.text);
     const binding = build_remote_source_binding({
       ref,
@@ -309,6 +317,24 @@ export class NovelSourceService implements RemoteNovelImportPort {
     };
   }
 
+  private async read_remote_metadata(ref: RemoteNovelRef, signal?: AbortSignal) {
+    return await call_with_credential_refresh(this.refresh_credentials, ref.origin, () =>
+      this.client.read_metadata(ref, signal),
+    );
+  }
+
+  private async download_remote(
+    ref: RemoteNovelRef,
+    signal?: AbortSignal,
+    options?: { translations?: boolean },
+  ) {
+    return await call_with_credential_refresh(this.refresh_credentials, ref.origin, () =>
+      options === undefined
+        ? this.client.download(ref, signal)
+        : this.client.download(ref, signal, options),
+    );
+  }
+
   /**
    * 文库整本导入：全部分卷还原日文并合并成一个 EPUB，站点已有中文按条目行号沿用。
    * 合并包正文成为唯一的同步基准，后续不再回落到按章 TXT 拼装。
@@ -323,6 +349,7 @@ export class NovelSourceService implements RemoteNovelImportPort {
       ref,
       metadata,
       client: this.client,
+      refresh_credentials: this.refresh_credentials,
       include_translations: options.translations === true,
       ...(signal === undefined ? {} : { signal }),
     });
@@ -450,7 +477,8 @@ export class NovelSourceService implements RemoteNovelImportPort {
    * 只有工程只有一个资产且该资产为 TXT 或 EPUB、正文与站点一致时才提交，避免把不相关的本地译文挂到远端作品上。
    */
   public async bind_existing(url: string, signal?: AbortSignal): Promise<RemoteSourceSnapshot> {
-    const project_path = this.session_state.require_loaded_project_path();
+    const project = this.session_state.require_loaded_identity();
+    const project_path = project.projectPath;
     const meta = await this.database.get_all_meta(project_path);
     if (read_remote_source_binding(meta[REMOTE_SOURCE_META_KEY]) !== null) {
       throw new AppError("remote.source_already_bound");
@@ -465,7 +493,7 @@ export class NovelSourceService implements RemoteNovelImportPort {
     const current_text = current_bytes.toString("utf8");
     const current_hash = sha256_text(current_text);
     const ref = parse_novel_ref(url);
-    const download = await this.client.download(ref, signal);
+    const download = await this.download_remote(ref, signal);
     const remote_text = download.text;
     const remote_hash = download.content_hash;
     if (current_text !== remote_text) {
@@ -507,13 +535,25 @@ export class NovelSourceService implements RemoteNovelImportPort {
           },
         });
       }
+      let snapshot_attempted = false;
       try {
-        // 快照先于绑定落盘：绑定一旦可见，后续同步就有同一版本的比较基准。
-        this.snapshots.write(project_path, binding, current_text);
-        await this.writer.bind_remote_source({ binding });
+        signal?.throwIfAborted();
+        await this.writer.bind_remote_source({
+          expectedProject: project,
+          expectedBinding: null,
+          expectedFilesRevision: get_section_revision(latest_meta, "files"),
+          binding,
+          writeSnapshot: (validated_path) => {
+            snapshot_attempted = true;
+            this.snapshots.write(validated_path, binding, current_text);
+          },
+        });
       } catch (cause) {
         // 写入已提交但通知失败时绑定仍然生效，不能删除刚写入的快照。
-        if (!(cause instanceof AppError && cause.code === "data.committed_sync_failed")) {
+        if (
+          snapshot_attempted &&
+          !(cause instanceof AppError && cause.code === "data.committed_sync_failed")
+        ) {
           try {
             this.snapshots.clear(project_path);
           } catch {
@@ -522,7 +562,7 @@ export class NovelSourceService implements RemoteNovelImportPort {
         }
         throw cause;
       }
-      return await this.read_bound_source();
+      return { binding, asset_present: true, snapshot_present: true };
     });
   }
 
@@ -536,10 +576,16 @@ export class NovelSourceService implements RemoteNovelImportPort {
     options: RemoteSourceBindOptions = {},
   ): Promise<RemoteSourceRebindResult> {
     signal?.throwIfAborted();
-    const project_path = this.session_state.require_loaded_project_path();
+    const project = this.session_state.require_loaded_identity();
+    const project_path = project.projectPath;
     const previous = await this.require_binding(project_path);
     const ref = parse_novel_ref(url);
     if (ref.url === previous.url) {
+      if (!this.session_state.matches_loaded_identity(project)) {
+        throw new AppError("remote.binding_changed", {
+          public_details: { reason: "project_changed" },
+        });
+      }
       return {
         changed: false,
         previous: { url: previous.url, title: previous.title, kind: previous.kind },
@@ -607,9 +653,7 @@ export class NovelSourceService implements RemoteNovelImportPort {
         },
       });
     }
-    const download = await call_with_credential_refresh(this.refresh_credentials, ref.origin, () =>
-      this.client.download(ref, signal),
-    );
+    const download = await this.download_remote(ref, signal);
     signal?.throwIfAborted();
     const current_bytes = await this.database.read_asset_content(project_path, asset.path);
     if (current_bytes === null) {
@@ -628,12 +672,13 @@ export class NovelSourceService implements RemoteNovelImportPort {
     });
     return await this.project_lock.run(project_path, async () => {
       signal?.throwIfAborted();
-      const latest = await this.require_binding(project_path);
-      if (!same_remote_source_identity(previous, latest)) {
+      const meta = await this.database.get_all_meta(project_path);
+      const latest = read_remote_source_binding(meta[REMOTE_SOURCE_META_KEY]);
+      if (latest === null || !same_remote_source_identity(previous, latest)) {
         throw new AppError("remote.binding_changed", {
           public_details: {
             previous_url: previous.url,
-            current_url: latest.url,
+            current_url: latest?.url ?? null,
             asset_path: previous.asset_path,
           },
         });
@@ -646,7 +691,12 @@ export class NovelSourceService implements RemoteNovelImportPort {
         });
       }
       await this.writer.bind_remote_source(
-        { binding },
+        {
+          expectedProject: project,
+          expectedBinding: previous,
+          expectedFilesRevision: get_section_revision(meta, "files"),
+          binding,
+        },
         options.under_agent === true ? { under_agent: true } : undefined,
       );
       try {
@@ -674,19 +724,24 @@ export class NovelSourceService implements RemoteNovelImportPort {
    * 预览只保留一份内存暂存，应用时必须携带同一 stash_id。
    */
   public async preview_sync(signal?: AbortSignal): Promise<RemoteSyncPreview> {
-    const project_path = this.session_state.require_loaded_project_path();
-    const binding = await this.require_binding(project_path);
-    const ref = parse_novel_ref(binding.url);
+    const project = this.session_state.require_loaded_identity();
+    const project_path = project.projectPath;
     const meta = await this.database.get_all_meta(project_path);
-    const include_translations = read_project_language_settings(meta).target_language === "ZH";
+    const binding = read_remote_source_binding(meta[REMOTE_SOURCE_META_KEY]);
+    if (binding === null) throw new AppError("remote.source_not_bound");
+    const ref = parse_novel_ref(binding.url);
+    const target_language = read_project_language_settings(meta).target_language;
+    const context = { project, binding, target_language, ref };
+    const include_translations = target_language === "ZH";
     // 文库整本 EPUB 的章节身份来自分卷，必须先按文档级计划比对，不能下载 TXT 导出。
     if (ref.kind === "wenku" && (await this.read_asset_type(project_path, binding)) === "EPUB") {
-      return await this.preview_wenku_epub_sync(project_path, binding, ref, signal);
+      return await this.preview_wenku_epub_sync(context, signal);
     }
-    const download = await this.client.download(ref, signal, {
+    const download = await this.download_remote(ref, signal, {
       translations: include_translations,
     });
     return await this.project_lock.run(project_path, async () => {
+      this.assert_sync_project(project);
       const current = await this.read_remote_context(project_path, binding);
       const snapshot = this.read_matching_snapshot(project_path, binding);
       const previous_text = snapshot?.text ?? current.text;
@@ -706,11 +761,12 @@ export class NovelSourceService implements RemoteNovelImportPort {
       });
       const created_at = Date.now();
       const id = random_id(16);
+      await this.check_sync_context(context);
+      this.assert_sync_project(project);
+      signal?.throwIfAborted();
       this.sync_stash = {
         id,
-        project_path,
-        binding,
-        ref,
+        ...context,
         filename: download.filename,
         next_text,
         plan,
@@ -754,20 +810,22 @@ export class NovelSourceService implements RemoteNovelImportPort {
    * 完整计划与“仅追加”计划同时生成，应用时按模式取用。
    */
   private async preview_wenku_epub_sync(
-    project_path: string,
-    binding: RemoteSourceBinding,
-    ref: RemoteNovelRef,
+    context: SyncPreviewContext,
     signal: AbortSignal | undefined,
   ): Promise<RemoteSyncPreview> {
-    const metadata = await this.client.read_metadata(ref, signal);
+    const { project, binding, ref } = context;
+    const project_path = project.projectPath;
+    const metadata = await this.read_remote_metadata(ref, signal);
     const pkg = await build_wenku_epub_package({
       ref,
       metadata,
       client: this.client,
+      refresh_credentials: this.refresh_credentials,
       ...(signal === undefined ? {} : { signal }),
     });
     const remote = await read_wenku_epub_remote_package(pkg, pkg.filename);
     return await this.project_lock.run(project_path, async () => {
+      this.assert_sync_project(project);
       const current = await this.read_remote_context(project_path, binding);
       if (current.asset_type !== "EPUB") {
         throw new AppError("remote.source_not_bound", {
@@ -792,11 +850,12 @@ export class NovelSourceService implements RemoteNovelImportPort {
       const { alignment } = epub_plans.full;
       const created_at = Date.now();
       const id = random_id(16);
+      await this.check_sync_context(context);
+      this.assert_sync_project(project);
+      signal?.throwIfAborted();
       this.sync_stash = {
         id,
-        project_path,
-        binding,
-        ref,
+        ...context,
         filename: binding.asset_path,
         next_text: alignment.next.text,
         plan: alignment,
@@ -827,9 +886,11 @@ export class NovelSourceService implements RemoteNovelImportPort {
   }
 
   /** 按章返回行级对照；章节索引来自预览的新文档。 */
-  public read_align_preview(body: JsonRecord): RemoteSyncAlignPreview {
+  public async read_align_preview(body: JsonRecord): Promise<RemoteSyncAlignPreview> {
     const stash = this.require_stash(require_body_string(body, "stash_id"));
     const chapter_index = require_body_integer(body, "chapter_index");
+    await this.check_sync_context(stash);
+    this.require_stash(stash.id);
     const chapter = stash.plan.chapters.find((candidate) => candidate.index === chapter_index);
     if (chapter === undefined) {
       throw new AppError("request.validation_failed", {
@@ -860,20 +921,56 @@ export class NovelSourceService implements RemoteNovelImportPort {
     const overrides = normalize_sync_overrides(body["overrides"], mode, stash.plan);
     return await this.apply_sync({
       mode,
-      stash_id,
+      stash,
       overrides,
       under_agent: options.under_agent === true,
     });
   }
 
   /** 界面提交要求运行时空闲；Agent 提交复用自身回合的写串行。 */
-  private async replace_remote_asset(
-    request: RemoteAssetReplaceRequest,
+  private async commit_sync(
+    stash: SyncStash,
+    request: Omit<
+      RemoteAssetReplaceRequest,
+      "expectedProject" | "expectedBinding" | "expectedTargetLanguage"
+    >,
     under_agent: boolean,
   ): Promise<ProjectWriteResult> {
-    return under_agent
-      ? await this.writer.replace_remote_asset(request, { under_agent: true })
-      : await this.writer.replace_remote_asset(request);
+    this.require_stash(stash.id);
+    const write_request: RemoteAssetReplaceRequest = {
+      ...request,
+      expectedProject: stash.project,
+      expectedBinding: stash.binding,
+      expectedTargetLanguage: stash.target_language,
+    };
+    let write: ProjectWriteResult;
+    try {
+      write = under_agent
+        ? await this.writer.replace_remote_asset(write_request, { under_agent: true })
+        : await this.writer.replace_remote_asset(write_request);
+    } catch (error) {
+      if (
+        error instanceof AppError &&
+        (error.code === "data.committed_sync_failed" ||
+          error.code === "remote.alignment_stale" ||
+          error.code === "data.revision_conflict" ||
+          error.code === "remote.stash_expired")
+      ) {
+        this.discard_stash(stash);
+      }
+      throw error;
+    }
+    this.discard_stash(stash);
+    try {
+      this.snapshots.write(stash.project.projectPath, request.binding, request.content);
+    } catch (cause) {
+      throw new AppError("data.committed_sync_failed", {
+        cause,
+        public_details: { committed: true, action: "write_remote_snapshot" },
+        diagnostic_context: { operation: "write_remote_snapshot_after_sync" },
+      });
+    }
+    return write;
   }
 
   /**
@@ -882,30 +979,31 @@ export class NovelSourceService implements RemoteNovelImportPort {
    */
   private async apply_sync(input: {
     mode: RemoteSyncMode;
-    stash_id: string;
+    stash: SyncStash;
     overrides: ReadonlyMap<number, RemoteAssetRowOverride>;
     under_agent: boolean;
   }): Promise<RemoteSyncApplyResult> {
-    const project_path = this.session_state.require_loaded_project_path();
-    const stash = this.require_stash(input.stash_id);
-    if (stash.project_path !== project_path) {
-      throw new AppError("remote.stash_expired", {
-        public_details: { reason: "project_changed" },
-      });
-    }
+    const { stash } = input;
+    const project_path = stash.project.projectPath;
     return await this.project_lock.run(project_path, async () => {
+      this.require_stash(stash.id);
+      const meta = await this.check_sync_context(stash);
       const current = await this.read_remote_context(project_path, stash.binding);
       if (current.hash !== stash.current_asset_hash || current.asset_hash !== stash.asset_hash) {
-        this.sync_stash = null;
+        this.discard_stash(stash);
         throw new AppError("remote.alignment_stale", {
           public_details: { reason: "asset_changed" },
         });
       }
-      const meta = await this.database.get_all_meta(project_path);
       const files_revision = get_section_revision(meta, "files");
       const items_revision = get_section_revision(meta, "items");
-      if (files_revision !== stash.files_revision || items_revision !== stash.items_revision) {
-        this.sync_stash = null;
+      if (
+        files_revision !== stash.files_revision ||
+        items_revision !== stash.items_revision ||
+        current.files_revision !== files_revision ||
+        current.items_revision !== items_revision
+      ) {
+        this.discard_stash(stash);
         throw new AppError("data.revision_conflict");
       }
       if (stash.epub_plans !== null) {
@@ -939,7 +1037,8 @@ export class NovelSourceService implements RemoteNovelImportPort {
               old_items: current.items,
             })
           : null;
-      const write = await this.replace_remote_asset(
+      const write = await this.commit_sync(
+        stash,
         {
           assetPath: binding.asset_path,
           content: applied.text,
@@ -960,17 +1059,6 @@ export class NovelSourceService implements RemoteNovelImportPort {
         },
         input.under_agent,
       );
-      try {
-        this.snapshots.write(project_path, binding, applied.text);
-      } catch (cause) {
-        this.sync_stash = null;
-        throw new AppError("data.committed_sync_failed", {
-          cause,
-          public_details: { committed: true, action: "write_remote_snapshot" },
-          diagnostic_context: { operation: "write_remote_snapshot_after_sync" },
-        });
-      }
-      this.sync_stash = null;
       return {
         mode: input.mode,
         write,
@@ -995,7 +1083,6 @@ export class NovelSourceService implements RemoteNovelImportPort {
     files_revision: number;
     items_revision: number;
   }): Promise<RemoteSyncApplyResult> {
-    const project_path = this.session_state.require_loaded_project_path();
     const plans = input.stash.epub_plans;
     if (plans === null) {
       throw new AppError("remote.stash_expired", {
@@ -1024,7 +1111,8 @@ export class NovelSourceService implements RemoteNovelImportPort {
       chapter_count: asset.map.documents.filter((document) => document.state === "active").length,
       synced_at: new Date().toISOString(),
     });
-    const write = await this.replace_remote_asset(
+    const write = await this.commit_sync(
+      input.stash,
       {
         assetPath: binding.asset_path,
         content: asset.text,
@@ -1042,17 +1130,6 @@ export class NovelSourceService implements RemoteNovelImportPort {
       },
       input.under_agent,
     );
-    try {
-      this.snapshots.write(project_path, binding, asset.text);
-    } catch (cause) {
-      this.sync_stash = null;
-      throw new AppError("data.committed_sync_failed", {
-        cause,
-        public_details: { committed: true, action: "write_remote_snapshot" },
-        diagnostic_context: { operation: "write_remote_snapshot_after_sync" },
-      });
-    }
-    this.sync_stash = null;
     return {
       mode: input.mode,
       write,
@@ -1159,12 +1236,35 @@ export class NovelSourceService implements RemoteNovelImportPort {
       });
     }
     if (Date.now() - stash.created_at > SYNC_STASH_TTL_MS) {
-      this.sync_stash = null;
+      this.discard_stash(stash);
       throw new AppError("remote.stash_expired", {
         public_details: { reason: "expired" },
       });
     }
+    this.assert_sync_project(stash.project);
     return stash;
+  }
+
+  private discard_stash(stash: SyncStash): void {
+    if (this.sync_stash === stash) this.sync_stash = null;
+  }
+
+  private assert_sync_project(project: LoadedProjectIdentity): void {
+    if (!this.session_state.matches_loaded_identity(project)) {
+      throw new AppError("remote.stash_expired", { public_details: { reason: "project_changed" } });
+    }
+  }
+
+  private async check_sync_context(context: SyncPreviewContext): Promise<JsonRecord> {
+    const meta = await this.database.get_all_meta(context.project.projectPath);
+    try {
+      this.assert_sync_project(context.project);
+      assert_remote_sync_context(meta, context.binding, context.target_language);
+    } catch (error) {
+      if (this.sync_stash === context) this.sync_stash = null;
+      throw error;
+    }
+    return meta;
   }
 
   /**

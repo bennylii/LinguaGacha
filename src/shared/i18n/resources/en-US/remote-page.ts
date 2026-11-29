@@ -123,6 +123,8 @@ export const en_us_remote_page = {
     description:
       "Upload the local translations already completed in the project to the site's GPT workspace; chapters with unfinished lines are skipped and no model translation is called.",
     start: "Upload project translations",
+    target_language_hint:
+      "The project target language must be Simplified Chinese (ZH). Changing the setting does not convert existing translations or verify that they are in Chinese.",
     cancel: "Stop upload",
     cancel_hint: "Uploaded chapters stay on the site; unprocessed chapters are left unchanged.",
     start_failed: "Failed to start the workspace upload …",

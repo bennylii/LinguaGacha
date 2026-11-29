@@ -289,20 +289,26 @@ SDK 内置聊天模型提供离线基线，远端聊天目录作为可撤回的�
 - 文库 EPUB 的章节身份写在 meta `remote_epub_map`：`{version: 1, volumes: [{volume_id, volume_title, prefix}], documents: [{chapter_id, volume_id, source_doc_path, doc_path, title, linear, state}]}`。导入时与资产、条目在同一次创建事务落库；同步时经整本替换的 `extraMeta` 与资产一起原子更新。映射是同步与上传的唯一章节索引，缺失或损坏按 `remote.epub_map_missing` 要求重导，不做按路径猜测的静默迁移。
 - 文库 EPUB 的整本同步按文档对齐：以 `(volume_id, chapter_id)` 为主键（站点章节 id 只在卷内唯一）比较本地合并包与重新合并的远端包，只有双方都有的文档做行级对齐；远端新增文档并入包与 spine，本地多余的文档退役。退役只改 spine 的 `linear="no"` 并移出 nav/NCX，文档、条目与译文都留在资产里，所以退役期间行号与译文不丢；映射里的 `linear` 记住源卷是否线性，章节重新出现时还原并重新对齐。`add_only` 不退役也不改写既有文档，只追加新文档。映射指向的文档已不在资产或路径被复用时报 `remote.epub_document_conflict`。nav/NCX 由映射重建，因此与退役、恢复和新增保持一致。
 
-站点 API 认 `Authorization: Bearer`。用户名密码登录由应用内嵌窗口打开站点入口完成（登录表单是站点自身的「登录/注册」对话框，auth 域只承担注册与会话续期）。登录宿主显式接收站点入口与续期地址：入口是 `https://<站点域>/?app=n&theme=...`，续期地址由站点域推导到 auth 域的 `POST /api/v1/auth/refresh?app=n`；宿主轮询续期地址，不根据入口 URL 猜测续期域。成功、取消、超时与不可用都关闭窗口并只结算一次，登录快照保留 `succeeded`、`cancelled`、`timeout`、`unavailable` 终态，界面据此提示而不是一律报告成功。登录成功后按 auth 域会话 Cookie 自动续期。续期只作用于「登录」来源的凭据：调度每 15 分钟检查一次，token 签发超过 1 小时才值得刷新；站点请求收到 401 时立即强制续期并对当前请求重试一次，续期仍失败则把凭据标记为过期并等待重新登录。请求按站点前端的同源形态附带目标域 Cookie；会话 Cookie 失效需要用户重新登录，界面明确提示。桥接写入凭据后主动发布认证快照，界面无需轮询即可看到新的来源与尾号。
+站点 API 认 `Authorization: Bearer`。用户名密码登录由内嵌窗口打开站点入口完成，续期使用 auth 域的 `POST /api/v1/auth/refresh?app=n` 和该域的会话 Cookie。登录与续期使用独立的持久 Chromium 分区，不继承默认会话代理；后端每次发起宿主操作时传入当前应用代理策略。登录轮询不重叠，也不与同站点后台续期并行。续期请求以 5 秒为上界，超时中断请求。登录终态区分 `succeeded`、`cancelled`、`timeout` 与 `unavailable`。
 
-同步先下载整本并生成章、行差异。提交时重新核对 stash、当前资产哈希和工程分区修订，再以一次事务替换资产、条目和绑定；成功后更新快照，失败保持原工程。提交后的快照写入失败按 `data.committed_sync_failed` 处理，工程事实已经生效。
+只有登录来源的凭据可续期：后台每 15 分钟检查一次，签发满 1 小时才续期；同一站点的并发续期共享一次操作。业务请求只有收到 `401` 和明确的 `WWW-Authenticate: Bearer error="invalid_token"` 才强制续期，且续期成功才重试一次。普通权限拒绝不触发续期；只有 auth 续期端点的 `401` 才将对应登录凭据标记为过期，网络失败和超时不改变过期状态。续期回包必须匹配发起时的凭据记录和进程内版本，不能覆盖已清除或替换的本地凭据；这不是跨进程原子保证。桥接写入凭据后主动发布认证快照，界面无需轮询即可看到新的来源与尾号。
+
+登录轮询与主动续期使用同一个 auth 响应校验：不跟随重定向，只接受具有 `sub`、`iat`、`exp` 且未过期的紧凑 JWT。这里只检查结构与时间，签名及业务权限仍由站点判断。异常回包不改凭据；诊断只写入本地 `remote-auth` 日志，包括失败阶段、可用的 HTTP/Chromium 错误码、站点 origin 和代理模式，不记录原始异常、重定向地址或凭据。
+
+`POST /api/remote/auth/clear` 要求明确范围：单站使用 `{ "scope": "origin", "origin": "https://n.novelia.cc" }`，只接受支持的站点地址，不接受作品链接；全部使用 `{ "scope": "all" }`，不带地址。缺少范围、空地址或混用两种范围都不删除凭据。成功清除后取消本进程中同范围的手动登录；保存前复核取消信号，即使宿主迟到回包也不会重新写入。此操作只清除本地凭据，不登出站点、不清除 Chromium 分区 Cookie，也不撤销远端会话或阻止之后的新登录和桥接导入。
+
+同步、补绑定和换源在异步准备前捕获工程路径及会话世代，在现有工程写租约内核对；即使重新打开同一路径，旧操作也不能写入新会话。同步预览还绑定作品身份与目标语言：工程会话不符返回 `remote.stash_expired`，作品或目标语言变更返回 `remote.alignment_stale`，需重新预览。提交仍核对资产哈希及文件、条目修订；先以一次事务替换资产、条目和绑定，再更新同一工程的快照。若事务已提交而快照失败，返回 `data.committed_sync_failed`，已提交事实保留，旧预览不能重放。这是进程内会话约束，不新增跨进程工程租约。
 
 已存在的本地工程可以在远程页补绑定小说地址（`POST /api/remote/source/bind`）：
 
 - 可绑定条件：工程当前未绑定；资产列表恰好只有一个资产，且该资产的 `file_type` 为 `TXT`；站点全文与该资产正文完全一致。
 - 拒绝条件：无资产、多资产、其他格式、资产内容缺失、下载期间资产路径或文本变化、站点文本不一致、已绑定。EPUB 只能整本导入，补绑定无法证明其分卷与章节契约，按 `epub_requires_import` 拒绝；PDF、额外资产或混合资产直接拒绝，不留下部分绑定。
-- 写入与修订：先写同步快照，再写 `remote_source`；普通失败清理未提交快照，`data.committed_sync_failed` 保留已提交绑定。绑定只推进 project 修订，不替换资产、条目、译文或 `translation_extras`，也不改变文件和条目修订。
+- 写入与修订：在写租约中确认工程会话、无绑定及文件修订后，先写同步快照，再写 `remote_source`；普通失败清理本次未提交快照，`data.committed_sync_failed` 不删除已提交绑定对应的快照。绑定只推进 project 修订，不替换资产、条目、译文或 `translation_extras`，也不改变文件和条目修订。
 - 同步时机：绑定不自动跟随上游；上游变化在下一次预览同步时才进入差异。
 
 拒绝原因通过 `remote.source_not_bindable` 的 `reason` 返回：`no_assets`、`multiple_assets`、`asset_not_supported`、`epub_requires_import`、`asset_missing`、`asset_changed`；文本不一致使用 `remote.source_mismatch`。
 
-已绑定的网页小说可以由 Agent 通过 `novel_source_rebind` 换到同一站点的另一个作品页，不新增 API 路由。换源只更新绑定身份，保留原 `asset_path`、资产、条目和本地译文；未绑定工程不自动补绑定，文库作品没有多渠道，EPUB 资产必须按新地址重新导入，分别返回 `remote.source_not_bound` 或 `remote.rebind_unsupported`。新旧作品的章节数量必须一致，章节继续按站点目录顺序对应；数量不一致返回 `remote.chapter_structure_mismatch`，标题只进入回执；同 URL 直接返回 `changed: false` 且不触网。新作品全文与本地资产的 `remote_text_lines_match` 结果作为 `text_matches` 回执，只提示后续是否需要同步，不阻止换源。写入绑定前在工程锁内复查原绑定身份，成功后清除旧同步快照；目录读取与下载均经过凭据续期。
+已绑定的网页小说可以由 Agent 通过 `novel_source_rebind` 换到同一站点的另一个作品页，不新增 API 路由。换源只更新绑定身份，保留原 `asset_path`、资产、条目和本地译文；未绑定工程不自动补绑定，文库作品没有多渠道，EPUB 资产必须按新地址重新导入，分别返回 `remote.source_not_bound` 或 `remote.rebind_unsupported`。新旧作品的章节数量必须一致，章节继续按站点目录顺序对应；数量不一致返回 `remote.chapter_structure_mismatch`，标题只进入回执；同 URL 直接返回 `changed: false` 且不触网。新作品全文与本地资产的 `remote_text_lines_match` 结果作为 `text_matches` 回执，只提示后续是否需要同步，不阻止换源。写入绑定前在既有 Agent 写租约内复查工程会话及原绑定身份；会话已切换时，补绑定与换源均返回 `remote.binding_changed`，不写绑定或快照。换源成功后清除同一工程的旧快照；目录读取与下载均经过凭据续期。
 
 Agent 的 `novel_chapter_upload` 与 `novel_chapter_line_upload` 以单章为单位提交站点译文，不保留跨章进度，也不自动补传下一章。整章上传要求提交文本按工程 TXT 口径切行后与站点 `paragraph_jp` 等长；不等长返回 `remote.chapter_paragraph_mismatch`，不提交。站点原文非空而行译文为空、纯空白或包含站点缺失标记时返回 `remote.chapter_paragraph_empty`；与站点旧译完全相同时返回 `unchanged: true`。按行补传只替换目标行，其他行必须使用站点旧译，旧译缺失、长度不一致或目标行之外的必填行没有旧译时返回 `remote.chapter_line_context_missing`。两个上传工具对网页小说首次读取使用 `sync: true`，文库使用 `sync: false`，写入前重新读取绑定与章节任务；等待期间绑定或原文变化分别返回 `remote.binding_changed` 与 `remote.chapter_changed`。站点写入与术语表变化重试由批量上传和 Agent 上传共用的辅助函数负责。
 
@@ -310,11 +316,14 @@ Agent 的 `novel_chapter_upload` 与 `novel_chapter_line_upload` 以单章为单
 
 - 未变化行保留原条目 id、译文、名称与状态；仅排版差异同样继承，已有旧译且相似度达到 `0.6` 的改写行保留旧译但标记复核，低于阈值重译。
 - `auto` 在 `would_lose > 20` 且 `would_lose / total > 0.05` 时要求人工处理；`add_only` 只追加新增章节并保留本地已有内容，修改和歧义章节跳过并报告；`manual` 的逐行覆盖必须匹配 `{row, src_hash}`。自动与手动按新版全文重建资产：TXT 上游删除的章节会从工程移除；EPUB 只删除正文块并保留原文档与资源，整章删除后保留空 XHTML。仅追加不会删除本地章节。
+- 页面提交 `add_only` 时省略 `overrides`，仅在当前预览保留已有行级选择以供切回手动。后端仍拒绝 `add_only` 携带非空覆盖。
 - 原文行只来自资产字节：条目是解析产物，工程没有独立的插入入口。远程工程里本地多出的行不参与对齐，完整同步（`auto`、`manual`）按「远端已删除」移除；缺行只能由站点补齐后重新同步吸收。
 - 章节列表与行级对照只来自本次暂存，不写入工程。
 - 旧版已绑定到普通 EPUB 的工程仍按正文块最小修改写回：未变化行保留原 DOM，修改块只替换块内文本，新增/删除行按块插入或移除，未涉及文档和资源原样保留。修改块会失去块内内联标记与 ruby；新增章节按上游位置创建新的 XHTML 文档并更新 OPF manifest/spine，固定条目（OPF 标题、nav、NCX）沿用原译文。该路径的 nav/NCX 目录不随新章节更新；文库整本走上面的映射同步。
 
 导入与同步在目标语言为简体中文时读取站点已有的 GPT 译文：网页小说使用公开的双语整本导出，文库复用章节任务返回的旧译，文库 EPUB 整本导入则从各分卷双语导出的相邻段落取译文。新建工程把站点译文写入对应条目并标记为已完成；同步时工程已有译文优先，只有工程没有译文、且该行未被人工排除或预过滤跳过时才沿用站点译文。文库 EPUB 的站点段落与工程条目单位不同，导入时按文档内非空 `<p>` 的顺序一一投影到条目行号，数量或文本对不上就跳过该文档的译文而不猜测。双语导出按独立体积预算读取，避免接近源文两倍的双语文件被源文上限误判；超过预算或下载失败仍按仅源文导入，不影响工程创建。站点 2026-10 起在导出的章节标题前插入两个空行：解析与对齐都按行内容工作，空行只是空条目（预过滤按规则跳过），旧格式快照与新格式导出对齐时这些空行按新增行吸收，不产生译文丢失。
+
+工作区上传在异步准备前捕获工程会话，取得现有 `remote_workspace` 租约后复核会话和绑定，再检查工程目标语言必须为 `ZH`（简体中文），因为站点接收的是 `paragraphsZh`。会话或绑定变化返回 `remote.binding_changed`，目标语言不符返回 `remote.workspace_target_language_unsupported`；拒绝时不访问站点、不发布上传运行中状态，并释放已取得的租约。这仅校验工程设置：改变设置不会转换旧译文，也不验证译文是否为中文。
 
 工作区上传只提交工程中状态为 `PROCESSED` 且译文非空的本地行，不调用模型补译；任一行未完成则整章跳过并记录 `local_translation_incomplete`，不提交长度不一致的数组。文库整本 EPUB 按 `(volume_id, chapter_id)` 经 `remote_epub_map` 找到对应文档，取该文档内有序的非空 body `<p>` 条目作为上传单位；译文条数必须与站点 `paragraphJp` 条数一致，否则整章跳过并记录 `local_chapter_mismatch`，绝不按位置猜测对应关系。缺少章节映射时 `start` 直接以 `remote.epub_map_missing` 拒绝。进度按章发布 `reading → uploading → uploaded/skipped/failed`，界面以已完成、跳过、失败、待处理四段展示真实推进。术语表在取任务与上传之间变化时刷新一次；跳过章节不计入失败，只有读取或上传异常才计入连续失败上限并触发停止；取消保留已上传章节。
 
@@ -328,9 +337,9 @@ Agent 通过 `novel_metadata_read` 读取绑定作品的完整站点元数据：
 
 Agent 通过 `novel_chapter_titles_update` 批量更新网页章节中文标题 `titleZh`，站点接口是 `POST /api/novel/{providerId}/{novelId}/translate-v2/gpt/metadata`，只要求登录。请求体按 `titleJp` 建立映射，目录中目标 `titleJp` 重复时返回 `remote.metadata_invalid`，不猜测要改哪一项；站点没有清空中文标题的接口，空标题返回 `remote.metadata_unsupported`。工具要求 `expected_revision`，写入前重新读取绑定与完整元数据并比对，变化分别返回 `remote.binding_changed` 或 `remote.metadata_changed`。写入成功后尽力重读并返回新 `revision`，重读失败只让 `revision` 为 `null`，不把已成功的写入报成失败。该工具只写站点，不修改日文标题、目录顺序、正文或本地工程；本地同步仍由 `novel_sync_preview` 与 `novel_sync_apply` 负责。
 
-Agent 通过 `novel_toc_order_update` 移动网页完整目录中的一个条目（章节或分隔项），站点接口是 `PUT /api/novel/{providerId}/{novelId}` 的全量元数据写入，要求 Member 且账号满 30 天。由于只能用全量 PUT，工具会重建整份目录：`createAt` 从 epoch 秒转换为 ISO-8601，`title`/`introduction` 分别取 `titleJp`/`introductionJp`，不发送 `titleZh`，由站点按 `titleJp` 合并保留译文。`type` 缺失或不属于 `连载中`、`已完结`、`短篇`，`totalCharacters` 缺失或不是非负整数时返回 `remote.metadata_invalid`，不猜默认值；重复 `titleJp` 涉及分隔项且中文标题不同时同样拒绝，避免全量 PUT 后译文塌缩。写入会设置站点 `pauseUpdate=true`，暂停该作品后续自动更新，并可能更新 `changeAt`/`updateAt` 与收藏排序。工具要求 `expected_revision`，写入前重读绑定与元数据；续期成功但重试仍返回 401/403 时归一为 `remote.metadata_forbidden`。
+Agent 通过 `novel_toc_order_update` 移动网页完整目录中的一个条目（章节或分隔项），站点接口是 `PUT /api/novel/{providerId}/{novelId}` 的全量元数据写入，要求 Member 且账号满 30 天。由于只能用全量 PUT，工具会重建整份目录：`createAt` 从 epoch 秒转换为 ISO-8601，`title`/`introduction` 分别取 `titleJp`/`introductionJp`，不发送 `titleZh`，由站点按 `titleJp` 合并保留译文。`type` 缺失或不属于 `连载中`、`已完结`、`短篇`，`totalCharacters` 缺失或不是非负整数时返回 `remote.metadata_invalid`，不猜默认值；重复 `titleJp` 涉及分隔项且中文标题不同时同样拒绝，避免全量 PUT 后译文塌缩。写入会设置站点 `pauseUpdate=true`，暂停该作品后续自动更新，并可能更新 `changeAt`/`updateAt` 与收藏排序。工具要求 `expected_revision`，写入前重读绑定与元数据。全量 PUT 的普通权限拒绝返回 `remote.metadata_forbidden`，不触发重试；明确的无效令牌挑战遵循上文续期规则。
 
-Agent 通过 `novel_volumes_update` 更新文库卷标题、中文标题与顺序，站点接口是 `PUT /api/wenku/{novelId}` 的全量元数据写入，同样要求 Member 且账号满 30 天。`volumes` 必须按目标顺序列出全部现有 `asin`；遗漏、未知或重复都在本地返回 `remote.metadata_invalid`，不能借全量 PUT 增删卷。工具只改卷 `title`/`titleZh` 与顺序，封面、`coverHires`、`publisher`、`imprint`、`publishAt` 原样保留；站点会用新顺序中第一个非空 `publisher`/`imprint` 更新顶层展示，重排可能改变页面上的出版社/文库。已上传卷文件、卷内章节顺序、`volumeJp`/`volumeZh` 与本地工程不受影响。工具要求 `expected_revision`，写入前重读比对；续期成功但重试仍返回 401/403 时归一为 `remote.metadata_forbidden`。
+Agent 通过 `novel_volumes_update` 更新文库卷标题、中文标题与顺序，站点接口是 `PUT /api/wenku/{novelId}` 的全量元数据写入，同样要求 Member 且账号满 30 天。`volumes` 必须按目标顺序列出全部现有 `asin`；遗漏、未知或重复都在本地返回 `remote.metadata_invalid`，不能借全量 PUT 增删卷。工具只改卷 `title`/`titleZh` 与顺序，封面、`coverHires`、`publisher`、`imprint`、`publishAt` 原样保留；站点会用新顺序中第一个非空 `publisher`/`imprint` 更新顶层展示，重排可能改变页面上的出版社/文库。已上传卷文件、卷内章节顺序、`volumeJp`/`volumeZh` 与本地工程不受影响。工具要求 `expected_revision`，写入前重读比对；全量 PUT 沿用网页目录写入的续期与权限判定。
 
 多进程共享 `userdata` 的写入使用原子替换，同一工程的跨进程写操作由工程锁串行化。实例清单按心跳维护，过期项经健康检查复核后清理；打开已被其它实例持有的工程时转为聚焦，避免两个进程同时写同一 `.lg`。
 

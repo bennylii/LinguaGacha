@@ -1,10 +1,11 @@
 import JSZip from "jszip";
 
+import { read_project_language_settings } from "../../domain/project-settings";
 import { AppError } from "../../shared/error/app-error";
 import type { ProjectDatabase } from "../database/database-operations";
 import { EpubAst, read_epub_extra } from "../file/epub/epub-ast";
 import type { RuntimeOperationGate, RuntimeLease } from "../runtime-operation-gate";
-import type { ProjectSessionState } from "../project/project-session-state";
+import type { LoadedProjectIdentity, ProjectSessionState } from "../project/project-session-state";
 import type { NoveliaClient, RemoteWorkspaceChapter } from "./novelia-client";
 import { call_with_credential_refresh } from "./credential-refresh";
 import { write_chapter_translation_with_retry } from "./chapter-translation-writer";
@@ -22,6 +23,7 @@ import {
   read_remote_source_binding,
   REMOTE_EPUB_MAP_META_KEY,
   REMOTE_SOURCE_META_KEY,
+  same_remote_source_identity,
   type RemoteEpubMap,
   type RemoteSourceBinding,
 } from "./remote-source";
@@ -80,7 +82,6 @@ interface AssetItem {
 }
 
 interface RunningSubmission {
-  lease: RuntimeLease;
   controller: AbortController;
   completion: Promise<void>;
 }
@@ -97,7 +98,9 @@ export class RemoteWorkspaceSubmissionService {
   private readonly refresh_credentials: ((origin: string) => Promise<boolean>) | null;
   private readonly listeners = new Set<(snapshot: RemoteWorkspaceSnapshot) => void>();
   private snapshot: RemoteWorkspaceSnapshot = create_idle_snapshot();
+  private starting: Promise<RemoteWorkspaceSnapshot> | null = null;
   private running: RunningSubmission | null = null;
+  private disposed = false;
 
   public constructor(options: RemoteWorkspaceSubmissionServiceOptions) {
     this.database = options.database;
@@ -116,31 +119,82 @@ export class RemoteWorkspaceSubmissionService {
     return () => this.listeners.delete(listener);
   }
 
-  /** 启动前先确认绑定；实际工作区读取与上传在后台执行。 */
+  /** 捕获发起时的会话与作品；校验通过后才在后台读取工作区并上传。 */
   public async start(): Promise<RemoteWorkspaceSnapshot> {
-    if (this.running !== null) throw new AppError("runtime.busy");
-    const project_path = this.session_state.require_loaded_project_path();
-    const meta = await this.database.get_all_meta(project_path);
-    const binding = read_remote_source_binding(meta[REMOTE_SOURCE_META_KEY]);
-    if (binding === null) throw new AppError("remote.source_not_bound");
-    const assets = await this.database.get_all_asset_records(project_path);
-    const asset = assets.find((candidate) => candidate.path === binding.asset_path);
-    if (asset === undefined) {
-      throw new AppError("remote.source_not_bound", {
-        public_details: { reason: "asset_missing", asset_path: binding.asset_path },
-      });
+    if (this.disposed) throw new AppError("runtime.disposed");
+    if (this.starting !== null || this.running !== null) throw new AppError("runtime.busy");
+    const project = this.session_state.require_loaded_identity();
+    const starting = this.prepare_submission(project);
+    this.starting = starting;
+    try {
+      return await starting;
+    } finally {
+      this.starting = null;
     }
-    // 文库整本 EPUB 依赖导入时落库的章节映射；缺失说明工程来自旧流程，需重新导入。
-    if (
-      asset.file_type === "EPUB" &&
-      read_remote_epub_map(meta[REMOTE_EPUB_MAP_META_KEY]) === null
-    ) {
-      throw new AppError("remote.epub_map_missing", {
-        public_details: { asset_path: binding.asset_path },
-      });
-    }
-    if (this.running !== null) throw new AppError("runtime.busy");
+  }
+
+  private async prepare_submission(
+    project: LoadedProjectIdentity,
+  ): Promise<RemoteWorkspaceSnapshot> {
+    const project_path = project.projectPath;
+    const before = await this.database.get_all_meta(project_path);
+    const expected_binding = read_remote_source_binding(before[REMOTE_SOURCE_META_KEY]);
+    if (this.disposed) throw new AppError("runtime.disposed");
+    if (expected_binding === null) throw new AppError("remote.source_not_bound");
+
     const lease = this.runtime_gate.begin_runtime("remote_workspace");
+    try {
+      this.assert_start_project(project);
+      // 生命周期、工程设置和绑定写入与此租约互斥；不使用租约外读到的绑定或语言启动。
+      const meta = await this.database.get_all_meta(project_path);
+      const binding = read_remote_source_binding(meta[REMOTE_SOURCE_META_KEY]);
+      if (binding === null || !same_remote_source_identity(expected_binding, binding)) {
+        throw new AppError("remote.binding_changed");
+      }
+      const { target_language } = read_project_language_settings(meta);
+      if (target_language !== "ZH") {
+        throw new AppError("remote.workspace_target_language_unsupported", {
+          public_details: { target_language },
+        });
+      }
+      const assets = await this.database.get_all_asset_records(project_path);
+      const asset = assets.find((candidate) => candidate.path === binding.asset_path);
+      if (asset === undefined) {
+        throw new AppError("remote.source_not_bound", {
+          public_details: { reason: "asset_missing", asset_path: binding.asset_path },
+        });
+      }
+      // 文库整本 EPUB 依赖导入时落库的章节映射；旧工程需重新导入。
+      const epub_map =
+        asset.file_type === "EPUB" ? read_remote_epub_map(meta[REMOTE_EPUB_MAP_META_KEY]) : null;
+      if (asset.file_type === "EPUB" && epub_map === null) {
+        throw new AppError("remote.epub_map_missing", {
+          public_details: { asset_path: binding.asset_path },
+        });
+      }
+      this.assert_start_project(project);
+      return this.launch_submission(project_path, binding, epub_map, lease);
+    } catch (error) {
+      this.runtime_gate.finish_runtime(lease);
+      throw error;
+    }
+  }
+
+  private assert_start_project(project: LoadedProjectIdentity): void {
+    if (this.disposed) throw new AppError("runtime.disposed");
+    if (!this.session_state.matches_loaded_identity(project)) {
+      throw new AppError("remote.binding_changed", {
+        public_details: { reason: "project_session_changed" },
+      });
+    }
+  }
+
+  private launch_submission(
+    project_path: string,
+    binding: RemoteSourceBinding,
+    epub_map: RemoteEpubMap | null,
+    lease: RuntimeLease,
+  ): RemoteWorkspaceSnapshot {
     const controller = new AbortController();
     this.snapshot = {
       ...create_idle_snapshot(),
@@ -148,7 +202,7 @@ export class RemoteWorkspaceSubmissionService {
       started_at: new Date().toISOString(),
     };
     this.publish();
-    const completion = this.execute(project_path, binding, controller.signal)
+    const completion = this.execute(project_path, binding, epub_map, controller.signal)
       .catch((error: unknown) => {
         this.snapshot = {
           ...this.snapshot,
@@ -162,7 +216,7 @@ export class RemoteWorkspaceSubmissionService {
         this.runtime_gate.finish_runtime(lease);
         this.publish();
       });
-    this.running = { lease, controller, completion };
+    this.running = { controller, completion };
     return this.get_snapshot();
   }
 
@@ -176,7 +230,10 @@ export class RemoteWorkspaceSubmissionService {
 
   /** 关闭时取消并等待收尾，上传已完成的章节保留在站点。 */
   public async dispose(): Promise<void> {
+    this.disposed = true;
     await this.cancel();
+    // 启动请求自行报告其结果；关闭只需等尚未发布的准备阶段释放租约。
+    if (this.starting !== null) await Promise.allSettled([this.starting]);
   }
 
   /**
@@ -251,20 +308,13 @@ export class RemoteWorkspaceSubmissionService {
   private async execute(
     project_path: string,
     binding: RemoteSourceBinding,
+    epub_map: RemoteEpubMap | null,
     signal: AbortSignal,
   ): Promise<void> {
     const ref = parse_novel_url(binding.url);
-    const workspace = await this.client.read_workspace(ref, signal);
-    const meta = await this.database.get_all_meta(project_path);
-    const assets = await this.database.get_all_asset_records(project_path);
-    const asset = assets.find((candidate) => candidate.path === binding.asset_path);
-    const epub_map =
-      asset?.file_type === "EPUB" ? read_remote_epub_map(meta[REMOTE_EPUB_MAP_META_KEY]) : null;
-    if (asset?.file_type === "EPUB" && epub_map === null) {
-      throw new AppError("remote.epub_map_missing", {
-        public_details: { asset_path: binding.asset_path },
-      });
-    }
+    const workspace = await call_with_credential_refresh(this.refresh_credentials, ref.origin, () =>
+      this.client.read_workspace(ref, signal),
+    );
     const asset_items = await this.read_asset_items(project_path, binding.asset_path);
     const epub_paragraphs =
       epub_map === null

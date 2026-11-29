@@ -77,7 +77,11 @@ describe("write_chapter_translation_with_retry", () => {
   it("凭据拒绝时续期后重试，不进入术语表刷新", async () => {
     const write_chapter_translation = vi
       .fn()
-      .mockRejectedValueOnce(new AppError("remote.auth_rejected"))
+      .mockRejectedValueOnce(
+        new AppError("remote.auth_rejected", {
+          public_details: { status: 401, reason: "invalid_token" },
+        }),
+      )
       .mockResolvedValueOnce(undefined);
     const read_chapter_task = vi.fn();
     const refresh_credentials = vi.fn(async () => true);
@@ -101,7 +105,9 @@ describe("write_chapter_translation_with_retry", () => {
   });
 
   it("凭据续期失败时保留认证拒绝错误且不刷新术语表", async () => {
-    const original = new AppError("remote.auth_rejected");
+    const original = new AppError("remote.auth_rejected", {
+      public_details: { status: 401, reason: "invalid_token" },
+    });
     const write_chapter_translation = vi.fn().mockRejectedValue(original);
     const read_chapter_task = vi.fn();
     const refresh_credentials = vi.fn(async () => false);

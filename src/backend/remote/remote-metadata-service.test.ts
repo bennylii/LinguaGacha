@@ -455,7 +455,9 @@ describe("RemoteMetadataService", () => {
     const fixture = create_service({ refresh_result: true });
     const initial = await fixture.service.read_metadata();
     fixture.write_titles.mockRejectedValueOnce(
-      new AppError("remote.auth_rejected", { public_details: { status: 401 } }),
+      new AppError("remote.auth_rejected", {
+        public_details: { status: 401, reason: "invalid_token" },
+      }),
     );
 
     const result = await fixture.service.update_chapter_titles({
@@ -472,7 +474,9 @@ describe("RemoteMetadataService", () => {
     const fixture = create_service({ refresh_result: true });
     const initial = await fixture.service.read_metadata();
     fixture.write_titles.mockRejectedValue(
-      new AppError("remote.auth_rejected", { public_details: { status: 401 } }),
+      new AppError("remote.auth_rejected", {
+        public_details: { status: 401, reason: "invalid_token" },
+      }),
     );
 
     await expect(
@@ -647,7 +651,9 @@ describe("RemoteMetadataService", () => {
     const fixture = create_service({ refresh_result: true });
     const initial = await fixture.service.read_metadata();
     fixture.write_web.mockRejectedValueOnce(
-      new AppError("remote.auth_rejected", { public_details: { status: 401 } }),
+      new AppError("remote.auth_rejected", {
+        public_details: { status: 401, reason: "invalid_token" },
+      }),
     );
 
     const result = await fixture.service.update_toc_order({
@@ -664,9 +670,15 @@ describe("RemoteMetadataService", () => {
   it("网页全量 PUT 续期后仍被拒绝时映射为权限错误", async () => {
     const fixture = create_service({ refresh_result: true });
     const initial = await fixture.service.read_metadata();
-    fixture.write_web.mockRejectedValue(
-      new AppError("remote.auth_rejected", { public_details: { status: 401 } }),
-    );
+    fixture.write_web
+      .mockRejectedValueOnce(
+        new AppError("remote.auth_rejected", {
+          public_details: { status: 401, reason: "invalid_token" },
+        }),
+      )
+      .mockRejectedValueOnce(
+        new AppError("remote.auth_rejected", { public_details: { status: 401 } }),
+      );
 
     await expect(
       fixture.service.update_toc_order({ from: 1, to: 2, expected_revision: initial.revision }),
@@ -686,7 +698,9 @@ describe("RemoteMetadataService", () => {
     const fixture = create_service({ refresh_result: false });
     const initial = await fixture.service.read_metadata();
     fixture.write_web.mockRejectedValue(
-      new AppError("remote.auth_rejected", { public_details: { status: 401 } }),
+      new AppError("remote.auth_rejected", {
+        public_details: { status: 401, reason: "invalid_token" },
+      }),
     );
 
     await expect(
@@ -841,7 +855,7 @@ describe("RemoteMetadataService", () => {
     expect(fixture.write_wenku).not.toHaveBeenCalled();
   });
 
-  it("文库全量 PUT 续期后仍被拒绝时映射为权限错误", async () => {
+  it("文库全量 PUT 的权限拒绝不触发续期或重放", async () => {
     const fixture = create_service({ binding: WENKU_BINDING, refresh_result: true });
     const initial = await fixture.service.read_metadata();
     fixture.write_wenku.mockRejectedValue(
@@ -861,7 +875,8 @@ describe("RemoteMetadataService", () => {
         status: 403,
       },
     });
-    expect(fixture.write_wenku).toHaveBeenCalledTimes(2);
+    expect(fixture.refresh).not.toHaveBeenCalled();
+    expect(fixture.write_wenku).toHaveBeenCalledOnce();
   });
 
   it("工具与来源类型不匹配时返回 metadata_unsupported", async () => {

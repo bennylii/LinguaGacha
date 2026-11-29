@@ -1,14 +1,25 @@
 import type { JsonRecord, JsonValue } from "../../domain/json";
 import { normalize_setting_snapshot } from "../../domain/setting";
 import type { AppSettingService } from "../app/app-setting-service";
+import type { LogManager } from "../log/log-manager";
 import { AppError } from "../../shared/error/app-error";
-import { derive_novelia_auth_origin, type RemoteAuthHost } from "../../shared/remote-auth-host";
+import { decode_novelia_token_payload } from "../../shared/novelia-access-token";
+import {
+  normalize_novel_origin,
+  normalize_novelia_clear_origin,
+  type NoveliaCredentialClearScope,
+} from "../../shared/novelia-origin";
+import {
+  derive_novelia_auth_origin,
+  type RemoteAuthDiagnostic,
+  type RemoteAuthHost,
+} from "../../shared/remote-auth-host";
 import type { NoveliaAuthBridge, NoveliaAuthBridgeStatus } from "./novelia-auth-bridge";
 import {
-  decode_novelia_token_payload,
   type NoveliaCredentialSource,
   type NoveliaCredentialStatus,
   type NoveliaCredentialStore,
+  type NoveliaRefreshCandidate,
 } from "./novelia-credential-store";
 
 export const DEFAULT_NOVELIA_ORIGIN = "https://n.novelia.cc";
@@ -40,9 +51,10 @@ export interface RemoteAuthSnapshot {
 export interface RemoteAuthServiceOptions {
   credentials: NoveliaCredentialStore;
   bridge: NoveliaAuthBridge;
-  settings: Pick<AppSettingService, "read_setting">;
+  settings: Pick<AppSettingService, "read_setting" | "read_network_proxy_policy">;
   /** 内嵌登录窗口与续期宿主；CLI 缺席时登录拒绝、续期停用。 */
   auth_host?: RemoteAuthHost | undefined;
+  log?: Pick<LogManager, "warning">;
 }
 
 const LOGIN_ATTEMPT_TIMEOUT_MS = 5 * 60_000;
@@ -68,15 +80,17 @@ interface LoginAttempt {
 export class RemoteAuthService {
   private readonly credentials: NoveliaCredentialStore;
   private readonly bridge: NoveliaAuthBridge;
-  private readonly settings: Pick<AppSettingService, "read_setting">;
+  private readonly settings: RemoteAuthServiceOptions["settings"];
   private readonly auth_host: RemoteAuthHost | null;
+  private readonly log: RemoteAuthServiceOptions["log"];
   private login_attempt: LoginAttempt | null = null;
   private login_state: RemoteLoginSnapshot = {
     status: "idle",
     origin: null,
     started_at: null,
   };
-  private readonly last_refresh_at = new Map<string, number>();
+  private readonly pending_refreshes = new Map<string, Promise<boolean>>();
+  private disposed = false;
   private refresh_timer: NodeJS.Timeout | null = null;
   private readonly listeners = new Set<(snapshot: RemoteAuthSnapshot) => void>();
 
@@ -91,6 +105,7 @@ export class RemoteAuthService {
     this.bridge = options.bridge;
     this.settings = options.settings;
     this.auth_host = options.auth_host ?? null;
+    this.log = options.log;
   }
 
   /** 应用启动后按设置决定是否监听；端口失败只体现在状态里。 */
@@ -134,10 +149,18 @@ export class RemoteAuthService {
     return this.publish();
   }
 
-  /** 指定 origin 时只清除该站点，否则清空全部凭据。 */
-  public clear(body: JsonRecord): RemoteAuthSnapshot {
-    const origin = read_origin(body["origin"]);
-    this.credentials.clear(origin ?? undefined);
+  /** 本地清除成功后，取消同一范围的在途登录；不登出远端或撤销站点会话。 */
+  public async clear(body: JsonRecord): Promise<RemoteAuthSnapshot> {
+    const request = read_clear_scope(body);
+    this.credentials.clear(request);
+    const attempt = this.login_attempt;
+    if (
+      attempt !== null &&
+      (request.scope === "all" || normalize_novel_origin(attempt.origin) === request.origin)
+    ) {
+      // 清除和 abort 间没有异步间隔；即使宿主已回包，登录保存前也会再次检查信号。
+      return await this.cancel_login();
+    }
     return this.publish();
   }
 
@@ -178,15 +201,36 @@ export class RemoteAuthService {
     this.publish();
     let terminal_status: RemoteLoginStatus = "unavailable";
     try {
+      // 登录窗口也会 POST 续期端点；等同站点已发出的续期结算，不与登录轮询争用会话。
+      const normalized = normalize_novel_origin(origin);
+      const pending = normalized === null ? undefined : this.pending_refreshes.get(normalized);
+      if (pending !== undefined) await pending.catch(() => false);
+      controller.signal.throwIfAborted();
+      const proxy = this.settings.read_network_proxy_policy();
       const result = await this.auth_host(
         {
           kind: "open_remote_login_window",
           url: build_login_window_url(origin, body["theme"] === "dark" ? "dark" : "light"),
           refresh_url: build_auth_refresh_url(origin),
           origin,
+          proxy,
         },
         controller.signal,
       );
+      if (
+        result.status === "unavailable" ||
+        result.status === "timeout" ||
+        (result.status === "cancelled" && controller.signal.reason === LOGIN_TIMEOUT_REASON)
+      ) {
+        this.log_host_failure(
+          "login",
+          origin,
+          proxy.mode,
+          controller.signal.reason === LOGIN_TIMEOUT_REASON ? "timeout" : result.status,
+          result.diagnostic,
+        );
+      }
+      controller.signal.throwIfAborted();
       terminal_status = result.status === "unauthorized" ? "unavailable" : result.status;
       if (result.status === "succeeded") {
         const previous = this.credentials.read_credential(origin);
@@ -197,7 +241,6 @@ export class RemoteAuthService {
           cookie: result.cookie.trim() !== "" ? result.cookie : (previous?.cookie ?? ""),
           source: "login",
         });
-        this.last_refresh_at.set(origin, Date.now());
       }
     } catch (error) {
       // 用户取消与超时都是本次尝试的终态；其余错误照常上抛。
@@ -231,42 +274,102 @@ export class RemoteAuthService {
   }
 
   /**
-   * 续期登录来源的 Bearer token。遵守 1 小时冷却，`force` 供收到 401 后立即重试。
+   * 续期登录来源的 Bearer token。遵守 1 小时冷却，`force` 只用于明确的无效令牌挑战。
    * 返回 token 是否发生了更新；会话失效时打过期标记，不删除凭据。
    */
-  public async try_refresh(origin: string, options: { force?: boolean } = {}): Promise<boolean> {
-    if (this.auth_host === null) return false;
-    const previous = this.credentials.read_credential(origin);
+  public async try_refresh(
+    raw_origin: string,
+    options: { force?: boolean } = {},
+  ): Promise<boolean> {
+    const origin = normalize_novel_origin(raw_origin);
+    const host = this.auth_host;
+    if (host === null || this.disposed || origin === null) return false;
+    if (
+      this.login_attempt !== null &&
+      normalize_novel_origin(this.login_attempt.origin) === origin
+    ) {
+      return false;
+    }
+    const pending = this.pending_refreshes.get(origin);
+    if (pending !== undefined) return await pending;
+    const previous = this.credentials.read_refresh_candidate(origin);
     const payload = previous === null ? null : decode_novelia_token_payload(previous.token);
     // 只续期登录链路的凭据；手动/桥接凭据没有续期会话。
-    if (previous === null || payload === null || !this.is_login_sourced(origin)) return false;
+    if (previous === null || payload === null) return false;
     const now_seconds = Date.now() / 1000;
     if (!options.force && now_seconds - payload.iat < REFRESH_COOLDOWN_SECONDS) return false;
-    const result = await this.auth_host({
+    // 先占住站点槽位，再调用宿主。自动扫描和 401 续期共享结果。
+    const refresh = Promise.resolve().then(async () => await this.refresh(host, previous));
+    this.pending_refreshes.set(origin, refresh);
+    try {
+      return await refresh;
+    } finally {
+      this.pending_refreshes.delete(origin);
+    }
+  }
+
+  private async refresh(host: RemoteAuthHost, previous: NoveliaRefreshCandidate): Promise<boolean> {
+    const { origin } = previous;
+    const proxy = this.settings.read_network_proxy_policy();
+    const result = await host({
       kind: "remote_auth_refresh",
       url: build_auth_refresh_url(origin),
       origin,
+      proxy,
     });
+    if (this.disposed) return false;
     if (result.status !== "succeeded") {
-      if (result.status === "unauthorized") {
-        this.credentials.mark_expired(origin, true);
+      if (result.status === "unavailable" || result.status === "timeout") {
+        this.log_host_failure("refresh", origin, proxy.mode, result.status, result.diagnostic);
+      }
+      if (
+        result.status === "unauthorized" &&
+        this.credentials.apply_refresh(previous, "unauthorized")
+      ) {
         this.publish();
       }
       return false;
     }
-    this.credentials.save_token({
-      origin,
-      raw_token: result.token,
-      cookie: result.cookie.trim() !== "" ? result.cookie : previous.cookie,
-      source: "login",
-    });
-    this.last_refresh_at.set(origin, Date.now());
+    if (
+      !this.credentials.apply_refresh(previous, {
+        raw_token: result.token,
+        cookie: result.cookie.trim() !== "" ? result.cookie : previous.cookie,
+      })
+    )
+      return false;
     this.publish();
     return true;
   }
 
+  private log_host_failure(
+    operation: "login" | "refresh",
+    origin: string,
+    proxy_mode: string,
+    status: string,
+    diagnostic?: RemoteAuthDiagnostic,
+  ): void {
+    // 只记录宿主已收口的字段；不记异常对象、原始地址或代理地址。
+    this.log?.warning("Novelia authentication did not complete.", {
+      source: "remote-auth",
+      context: {
+        operation,
+        origin: normalize_novel_origin(origin),
+        proxy_mode,
+        status,
+        ...(diagnostic !== undefined && {
+          stage: diagnostic.stage,
+          ...(diagnostic.http_status !== undefined && { http_status: diagnostic.http_status }),
+          ...(diagnostic.chromium_error !== undefined && {
+            chromium_error: diagnostic.chromium_error,
+          }),
+        }),
+      },
+    });
+  }
+
   /** 关闭时停止续期与监听；凭据文件保留，重新启用后立即可用。 */
   public async dispose(): Promise<void> {
+    this.disposed = true;
     if (this.refresh_timer !== null) {
       clearInterval(this.refresh_timer);
       this.refresh_timer = null;
@@ -289,10 +392,6 @@ export class RemoteAuthService {
       if (status.source !== "login" || status.expired) continue;
       await this.try_refresh(status.origin).catch(() => undefined);
     }
-  }
-
-  private is_login_sourced(origin: string): boolean {
-    return this.credentials.list().some((c) => c.origin === origin && c.source === "login");
   }
 
   /** 读取快照不发布；只有实际状态变化才经 publish 推送给订阅者。 */
@@ -323,6 +422,23 @@ export class RemoteAuthService {
 function read_origin(value: JsonValue | undefined): string | null {
   if (typeof value !== "string" || value.trim() === "") return null;
   return value.trim();
+}
+
+function read_clear_scope(body: JsonRecord): NoveliaCredentialClearScope {
+  const scope = body["scope"];
+  const keys = Object.keys(body);
+  if (scope === "origin") {
+    const value = body["origin"];
+    const origin = typeof value === "string" ? normalize_novelia_clear_origin(value) : null;
+    if (origin === null) {
+      throw new AppError("request.validation_failed", { public_details: { field: "origin" } });
+    }
+    if (keys.length === 2) return { scope, origin };
+  } else if (scope === "all" && keys.length === 1) {
+    return { scope };
+  }
+  // 配置里就算含空 origin 也不视为清除全部，避免模糊请求扩大范围。
+  throw new AppError("request.validation_failed", { public_details: { field: "scope" } });
 }
 
 function read_source(value: JsonValue | undefined): NoveliaCredentialSource | null {

@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { AppError, resolve_app_error_http_status } from "../../shared/error";
 import type { LogManager } from "../log/log-manager";
 import type { NoveliaCredentialStore } from "./novelia-credential-store";
-import { normalize_novel_origin } from "./novelia-source";
+import { normalize_novel_origin } from "../../shared/novelia-origin";
 
 const BRIDGE_HOST = "127.0.0.1";
 const DEFAULT_PORT_START = 7331;

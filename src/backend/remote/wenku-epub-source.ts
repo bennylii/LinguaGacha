@@ -9,6 +9,7 @@ import {
   type MergedEpubDocument,
   type MergedEpubVolume,
 } from "../file/epub/epub-merge";
+import { call_with_credential_refresh } from "./credential-refresh";
 import { read_epub_remote_source } from "./epub-remote-source";
 import type { NoveliaClient, RemoteNovelMetadata } from "./novelia-client";
 import { build_novel_filename, REMOTE_EPUB_MAX_BYTES, type RemoteNovelRef } from "./novelia-source";
@@ -88,15 +89,16 @@ export async function build_wenku_epub_package(input: {
   ref: RemoteNovelRef;
   metadata: RemoteNovelMetadata;
   client: Pick<NoveliaClient, "download_wenku_volume_epub">;
+  refresh_credentials?: ((origin: string) => Promise<boolean>) | null;
   signal?: AbortSignal;
 }): Promise<WenkuEpubPackage> {
   const volumes: Array<{ volume_id: string; volume_title: string; bytes: Uint8Array }> = [];
   let total_bytes = 0;
   for (const volume of input.metadata.volumes) {
-    const bytes = await input.client.download_wenku_volume_epub(
-      input.ref,
-      volume.volume_id,
-      input.signal,
+    const bytes = await call_with_credential_refresh(
+      input.refresh_credentials ?? null,
+      input.ref.origin,
+      () => input.client.download_wenku_volume_epub(input.ref, volume.volume_id, input.signal),
     );
     total_bytes += bytes.byteLength;
     if (total_bytes > REMOTE_EPUB_MAX_BYTES) {
@@ -156,15 +158,11 @@ export async function build_wenku_epub_import(input: {
   ref: RemoteNovelRef;
   metadata: RemoteNovelMetadata;
   client: Pick<NoveliaClient, "download_wenku_volume_epub">;
+  refresh_credentials?: ((origin: string) => Promise<boolean>) | null;
   include_translations: boolean;
   signal?: AbortSignal;
 }): Promise<WenkuEpubImport> {
-  const pkg = await build_wenku_epub_package({
-    ref: input.ref,
-    metadata: input.metadata,
-    client: input.client,
-    ...(input.signal === undefined ? {} : { signal: input.signal }),
-  });
+  const pkg = await build_wenku_epub_package(input);
   const source = await read_epub_remote_source(pkg.bytes, pkg.filename);
   const projected = project_document_translations({
     documents: pkg.documents,

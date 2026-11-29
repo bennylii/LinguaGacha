@@ -279,6 +279,7 @@ export class BackendServices {
       }),
       settings: this.app_setting_service,
       auth_host: options.remoteAuthHost,
+      log: this.logManager,
     });
     const refresh_credentials = async (origin: string): Promise<boolean> =>
       await remote_auth.try_refresh(origin, { force: true });

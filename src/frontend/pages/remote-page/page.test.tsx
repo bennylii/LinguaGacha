@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DesktopApiError } from "@frontend/app/desktop/desktop-api";
 import { LocaleProvider } from "@frontend/app/locale/locale-provider";
+import type { ProjectSnapshot } from "@frontend/app/state/desktop-state-context";
 import { RemotePage } from "@frontend/pages/remote-page/page";
 
 const { api_fetch_mock, open_event_stream_mock, push_toast_mock } = vi.hoisted(() => {
@@ -13,6 +14,12 @@ const { api_fetch_mock, open_event_stream_mock, push_toast_mock } = vi.hoisted((
     push_toast_mock: vi.fn(),
   };
 });
+
+const desktop = vi.hoisted(() => ({ project_snapshot: {} as ProjectSnapshot }));
+
+vi.mock("@frontend/app/state/use-desktop-state", () => ({
+  useDesktopState: () => desktop,
+}));
 
 vi.mock("@frontend/app/desktop/desktop-api", async () => {
   const actual = await vi.importActual<typeof import("@frontend/app/desktop/desktop-api")>(
@@ -162,6 +169,11 @@ describe("RemotePage", () => {
   };
 
   beforeEach(() => {
+    desktop.project_snapshot = {
+      path: "test.lg",
+      loaded: true,
+      languages: { source_language: "JA", target_language: "ZH" },
+    };
     event_source = {
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
@@ -223,123 +235,193 @@ describe("RemotePage", () => {
     get_listener(name)(new MessageEvent(name, { data: JSON.stringify(payload) }));
   }
 
-  it("展示绑定与凭据，并完成预览、行级对齐和应用同步", async () => {
+  it("清除当前站点必须使用有效地址，清除全部使用独立范围", async () => {
     api_fetch_mock.mockImplementation(async (path: string) => {
       if (path === "/api/remote/auth/status") return { auth: AUTH_SNAPSHOT };
+      if (path === "/api/remote/auth/clear") return { auth: { ...AUTH_SNAPSHOT, origins: [] } };
       if (path === "/api/remote/source/read") return { source: SOURCE_SNAPSHOT };
-      if (path === "/api/remote/workspace/snapshot") {
-        return { remote_workspace: WORKSPACE_SNAPSHOT };
-      }
-      if (path === "/api/remote/novel/sync/preview") return { preview: SYNC_PREVIEW };
-      if (path === "/api/remote/novel/align/preview") {
-        return {
-          preview: {
-            stash_id: "stash-1",
-            chapter: SYNC_PREVIEW.chapters[0],
-            rows: [
-              {
-                row: 10,
-                src: "新的第十行",
-                src_hash: "hash-a",
-                decision: "retranslate",
-                similarity: 0.5,
-                review: true,
-                old_src: "旧的第十行",
-                old_dst: "旧译文",
-                old_status: "PROCESSED",
-                remote_dst: null,
-              },
-              {
-                row: 11,
-                src: "第十一行",
-                src_hash: "hash-b",
-                decision: "keep",
-                similarity: 1,
-                review: false,
-                old_src: "第十一行",
-                old_dst: "第十一行译文",
-                old_status: "PROCESSED",
-                remote_dst: null,
-              },
-              {
-                row: 12,
-                src: "新增的第十二行",
-                src_hash: "hash-c",
-                decision: "retranslate",
-                similarity: 0,
-                review: false,
-                old_src: null,
-                old_dst: null,
-                old_status: null,
-                remote_dst: "站点第十二行译文",
-              },
-              {
-                row: 13,
-                src: "排除的第十三行",
-                src_hash: "hash-d",
-                decision: "preserve",
-                similarity: 1,
-                review: false,
-                old_src: "排除的第十三行",
-                old_dst: "",
-                old_status: "EXCLUDED",
-                remote_dst: "排除行不应展示的站点译文",
-              },
-            ],
-          },
-        };
-      }
-      if (path === "/api/remote/novel/sync") {
-        return { result: { skipped_chapters: [] } };
-      }
-
-      return {};
+      return { remote_workspace: WORKSPACE_SNAPSHOT };
     });
-
     const page = await mount_page();
+    const input = page.querySelector<HTMLInputElement>('input[aria-label="站点地址"]')!;
+    const current = get_button_by_text(page, "清除当前站点");
 
-    expect(page.textContent).toContain("测试小说");
-    expect(page.textContent).toContain("尾号 abcd");
-    expect(page.textContent).toContain("127.0.0.1:7331");
-    expect(page.textContent).toContain("已登录");
+    for (const invalid of [
+      "  ",
+      "https://other.invalid",
+      `${AUTH_SNAPSHOT.default_origin}/novel/example`,
+    ]) {
+      await act(async () => set_form_value(input, invalid));
+      expect(current.disabled).toBe(true);
+      await act(async () => current.click());
+    }
+    expect(api_fetch_mock.mock.calls.filter(([path]) => path === "/api/remote/auth/clear")).toEqual(
+      [],
+    );
 
-    await act(async () => {
-      get_button_by_text(page, "预览同步").click();
-    });
+    await act(async () => set_form_value(input, " https://N.NOVELIA.CC:443/ "));
+    expect(current.disabled).toBe(false);
+    await act(async () => current.click());
+    await act(async () => set_form_value(input, ""));
+    await act(async () => get_button_by_text(page, "清除全部").click());
+    expect(api_fetch_mock.mock.calls.filter(([path]) => path === "/api/remote/auth/clear")).toEqual(
+      [
+        ["/api/remote/auth/clear", { scope: "origin", origin: AUTH_SNAPSHOT.default_origin }],
+        ["/api/remote/auth/clear", { scope: "all" }],
+      ],
+    );
+  });
 
-    expect(api_fetch_mock).toHaveBeenCalledWith("/api/remote/novel/sync/preview", {});
-    expect(page.textContent).toContain("有修改");
-    expect(page.textContent).toContain("会丢失译文: 1");
-    expect(page.textContent).toContain("站点沿用: 3");
+  it.each(["auto", "add_only", "manual"] as const)(
+    "展示绑定与行级对齐，并以 %s 模式应用同步",
+    async (mode) => {
+      api_fetch_mock.mockImplementation(async (path: string) => {
+        if (path === "/api/remote/auth/status") return { auth: AUTH_SNAPSHOT };
+        if (path === "/api/remote/source/read") return { source: SOURCE_SNAPSHOT };
+        if (path === "/api/remote/workspace/snapshot") {
+          return { remote_workspace: WORKSPACE_SNAPSHOT };
+        }
+        if (path === "/api/remote/novel/sync/preview") return { preview: SYNC_PREVIEW };
+        if (path === "/api/remote/novel/align/preview") {
+          return {
+            preview: {
+              stash_id: "stash-1",
+              chapter: SYNC_PREVIEW.chapters[0],
+              rows: [
+                {
+                  row: 10,
+                  src: "新的第十行",
+                  src_hash: "hash-a",
+                  decision: "retranslate",
+                  similarity: 0.5,
+                  review: true,
+                  old_src: "旧的第十行",
+                  old_dst: "旧译文",
+                  old_status: "PROCESSED",
+                  remote_dst: null,
+                },
+                {
+                  row: 11,
+                  src: "第十一行",
+                  src_hash: "hash-b",
+                  decision: "keep",
+                  similarity: 1,
+                  review: false,
+                  old_src: "第十一行",
+                  old_dst: "第十一行译文",
+                  old_status: "PROCESSED",
+                  remote_dst: null,
+                },
+                {
+                  row: 12,
+                  src: "新增的第十二行",
+                  src_hash: "hash-c",
+                  decision: "retranslate",
+                  similarity: 0,
+                  review: false,
+                  old_src: null,
+                  old_dst: null,
+                  old_status: null,
+                  remote_dst: "站点第十二行译文",
+                },
+                {
+                  row: 13,
+                  src: "排除的第十三行",
+                  src_hash: "hash-d",
+                  decision: "preserve",
+                  similarity: 1,
+                  review: false,
+                  old_src: "排除的第十三行",
+                  old_dst: "",
+                  old_status: "EXCLUDED",
+                  remote_dst: "排除行不应展示的站点译文",
+                },
+              ],
+            },
+          };
+        }
+        if (path === "/api/remote/novel/sync") {
+          return { result: { skipped_chapters: [] } };
+        }
 
-    const chapter_button = page.querySelector<HTMLButtonElement>(".remote-page__chapter");
-    if (chapter_button === null) throw new Error("未找到章节行。");
-    await act(async () => {
-      chapter_button.click();
-    });
+        return {};
+      });
 
-    expect(api_fetch_mock).toHaveBeenCalledWith("/api/remote/novel/align/preview", {
-      stash_id: "stash-1",
-      chapter_index: 1,
-    });
-    expect(page.textContent).toContain("旧译文");
-    expect(page.textContent).toContain("站点译文");
-    expect(page.textContent).toContain("站点第十二行译文");
-    expect(page.textContent).not.toContain("排除行不应展示的站点译文");
+      const page = await mount_page();
 
-    await act(async () => {
-      get_button_by_text(page, "保留旧译").click();
-    });
-    await act(async () => {
-      get_button_by_text(page, "应用同步").click();
-    });
+      expect(page.textContent).toContain("测试小说");
+      expect(page.textContent).toContain("尾号 abcd");
+      expect(page.textContent).toContain("127.0.0.1:7331");
+      expect(page.textContent).toContain("已登录");
 
-    expect(api_fetch_mock).toHaveBeenCalledWith("/api/remote/novel/sync", {
-      mode: "auto",
-      stash_id: "stash-1",
-      overrides: [{ row: 10, src_hash: "hash-a", action: "keep" }],
-    });
-    expect(push_toast_mock).toHaveBeenCalledWith("success", expect.stringContaining("同步完成"));
+      await act(async () => {
+        get_button_by_text(page, "预览同步").click();
+      });
+
+      expect(api_fetch_mock).toHaveBeenCalledWith("/api/remote/novel/sync/preview", {});
+      expect(page.textContent).toContain("有修改");
+      expect(page.textContent).toContain("会丢失译文: 1");
+      expect(page.textContent).toContain("站点沿用: 3");
+
+      const chapter_button = page.querySelector<HTMLButtonElement>(".remote-page__chapter");
+      if (chapter_button === null) throw new Error("未找到章节行。");
+      await act(async () => {
+        chapter_button.click();
+      });
+
+      expect(api_fetch_mock).toHaveBeenCalledWith("/api/remote/novel/align/preview", {
+        stash_id: "stash-1",
+        chapter_index: 1,
+      });
+      expect(page.textContent).toContain("旧译文");
+      expect(page.textContent).toContain("站点译文");
+      expect(page.textContent).toContain("站点第十二行译文");
+      expect(page.textContent).not.toContain("排除行不应展示的站点译文");
+
+      if (mode !== "auto") {
+        await act(async () => get_button_by_text(page, "手动确认").click());
+      }
+      await act(async () => {
+        get_button_by_text(page, "保留旧译").click();
+      });
+      if (mode !== "auto") {
+        await act(async () => get_button_by_text(page, "仅追加").click());
+        expect(get_button_by_text(page, "仅追加").getAttribute("aria-pressed")).toBe("true");
+        expect(page.textContent).not.toContain("保留旧译");
+        if (mode === "manual") {
+          await act(async () => get_button_by_text(page, "手动确认").click());
+        }
+      }
+      await act(async () => {
+        get_button_by_text(page, "应用同步").click();
+      });
+
+      expect(api_fetch_mock).toHaveBeenCalledWith("/api/remote/novel/sync", {
+        mode,
+        stash_id: "stash-1",
+        ...(mode === "add_only"
+          ? {}
+          : { overrides: [{ row: 10, src_hash: "hash-a", action: "keep" }] }),
+      });
+      expect(push_toast_mock).toHaveBeenCalledWith("success", expect.stringContaining("同步完成"));
+    },
+  );
+
+  it("非简体中文目标不发上传请求，并解释设置不转换或验证已有译文", async () => {
+    desktop.project_snapshot = {
+      ...desktop.project_snapshot,
+      languages: { source_language: "JA", target_language: "ZH-HANT" },
+    };
+    const page = await mount_page();
+    const start = get_button_by_text(page, "上传工程译文");
+
+    expect(start.disabled).toBe(true);
+    expect(page.textContent).toContain("目标语言须为简体中文（ZH）");
+    expect(page.textContent).toContain("更改目标语言不会转换已有译文，也不会验证译文是否为中文");
+    await act(async () => start.click());
+    expect(api_fetch_mock.mock.calls.some(([path]) => path === "/api/remote/workspace/start")).toBe(
+      false,
+    );
   });
 
   it("未绑定工程可粘贴地址并完成安全绑定", async () => {
@@ -680,7 +762,7 @@ describe("RemotePage", () => {
     expect(page.textContent).toContain("开启桥接");
   });
 
-  it("桥接推送新凭据时只提示一次", async () => {
+  it("桥接推送新凭据时只提示一次，清除时不提示收到凭据", async () => {
     const page = await mount_page();
     const bridged = {
       ...AUTH_SNAPSHOT,
@@ -703,6 +785,12 @@ describe("RemotePage", () => {
     expect(push_toast_mock).toHaveBeenCalledTimes(1);
     expect(push_toast_mock).toHaveBeenCalledWith("success", "桥接已接收站点凭据");
     expect(page.textContent).toContain("尾号 brdg");
+
+    await act(async () =>
+      emit("remote_auth.snapshot_changed", { auth: { ...bridged, origins: [] } }),
+    );
+    expect(page.textContent).not.toContain("尾号 brdg");
+    expect(push_toast_mock).toHaveBeenCalledTimes(1);
   });
 
   it("事件流推送逐章上传进度并区分跳过与失败", async () => {

@@ -9,6 +9,8 @@ export type ProjectSessionChange = ProjectSessionSnapshot & {
   sessionRevision: number;
 };
 
+export type LoadedProjectIdentity = Readonly<Omit<ProjectSessionChange, "loaded">>;
+
 export type ProjectSessionChangeListener = (
   change: Readonly<ProjectSessionChange>,
 ) => void | Promise<void>;
@@ -24,6 +26,11 @@ export class ProjectSessionState {
   private session_revision = 0; // 每次 load/clear 都推进，订阅者据此切断旧工程运行态
 
   private readonly change_listeners = new Set<ProjectSessionChangeListener>();
+
+  /** 即使重新打开同一路径，旧会话持有的范围也不再有效。 */
+  public get revision(): number {
+    return this.session_revision;
+  }
 
   /**
    * 成功加载或新建工程后更新会话，失败响应不得改写状态。
@@ -74,6 +81,19 @@ export class ProjectSessionState {
       throw new AppErrors.AppError("project.not_loaded");
     }
     return this.project_path;
+  }
+
+  /** 跨异步准备传递路径与世代；只比较路径无法识别同路径重开。 */
+  public require_loaded_identity(): LoadedProjectIdentity {
+    return { projectPath: this.require_loaded_project_path(), sessionRevision: this.revision };
+  }
+
+  public matches_loaded_identity(expected: LoadedProjectIdentity): boolean {
+    return (
+      this.loaded &&
+      this.project_path === expected.projectPath &&
+      this.revision === expected.sessionRevision
+    );
   }
 
   /**

@@ -4,9 +4,7 @@ import type { JsonValue } from "../../domain/json";
 import type { ItemFileType, ItemNameField, ItemStatus } from "../../domain/item";
 import { split_text_lines_for_items } from "../file/shared/file-format-helpers";
 import { AppError } from "../../shared/error/app-error";
-
-/** 站点允许的域名；远端抓取和重定向都只能落在这些主机上。 */
-export const NOVELIA_HOSTS = ["n.novelia.cc", "books.fishhawk.top", "books1.fishhawk.top"] as const;
+import { normalize_novel_origin, NOVELIA_HOSTS } from "../../shared/novelia-origin";
 
 /** 单本下载大小上限，避免异常响应耗尽内存。 */
 export const REMOTE_NOVEL_MAX_BYTES = 64 * 1024 * 1024;
@@ -164,21 +162,6 @@ export interface RemoteAlignmentPlan {
   stats: RemoteAlignmentStats;
 }
 
-/** 规范化站点 origin；桥接、凭据键和请求目标共用同一白名单。 */
-export function normalize_novel_origin(raw: string): string | null {
-  let url: URL;
-  try {
-    url = new URL(raw.trim());
-  } catch {
-    return null;
-  }
-  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
-  if (url.username !== "" || url.password !== "") return null;
-  const host = url.hostname.toLowerCase().replace(/\.$/u, "");
-  if (!(NOVELIA_HOSTS as readonly string[]).includes(host)) return null;
-  return `${url.protocol}//${host}${url.port === "" ? "" : `:${url.port}`}`;
-}
-
 /** 路径段解码失败与空段都按非法地址处理，避免把 URIError 泄漏给上层。 */
 function decode_path_segment(segment: string): string {
   try {
@@ -202,7 +185,7 @@ export function parse_novel_url(raw: string): RemoteNovelRef {
     throw new Error("invalid novel url");
   }
   const host = url.hostname.toLowerCase().replace(/\.$/u, "");
-  if (!(NOVELIA_HOSTS as readonly string[]).includes(host)) {
+  if (!NOVELIA_HOSTS.includes(host)) {
     throw new Error("unsupported novel host");
   }
   // 用规范化 origin 去掉尾点与用户信息，并保留显式端口。

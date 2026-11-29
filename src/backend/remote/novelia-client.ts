@@ -1,7 +1,7 @@
 import { AppError } from "../../shared/error/app-error";
+import { NOVELIA_HOSTS } from "../../shared/novelia-origin";
 import type { NoveliaCredential } from "./novelia-credential-store";
 import {
-  NOVELIA_HOSTS,
   REMOTE_EPUB_MAX_BYTES,
   REMOTE_NOVEL_MAX_BYTES,
   REMOTE_TRANSLATIONS_MAX_BYTES,
@@ -906,8 +906,18 @@ export class NoveliaClient {
     if (response.ok) return;
     void response.body?.cancel().catch(() => undefined);
     if (response.status === 401 || response.status === 403) {
+      const invalid_token =
+        has_token &&
+        response.status === 401 &&
+        /^Bearer\s+error\s*=\s*"([\w-]+)"\s*(?:,|$)/iu.exec(
+          response.headers.get("www-authenticate") ?? "",
+        )?.[1] === "invalid_token";
       throw new AppError(has_token ? "remote.auth_rejected" : "remote.auth_missing", {
-        public_details: { status: response.status, path },
+        public_details: {
+          status: response.status,
+          path,
+          ...(invalid_token ? { reason: "invalid_token" } : {}),
+        },
       });
     }
     throw new AppError("remote.fetch_failed", {
@@ -1066,7 +1076,7 @@ function assert_allowed_url(url: URL): void {
     });
   }
   const host = url.hostname.toLowerCase().replace(/\.$/u, "");
-  if (!(NOVELIA_HOSTS as readonly string[]).includes(host)) {
+  if (!NOVELIA_HOSTS.includes(host)) {
     throw new AppError("remote.fetch_failed", {
       message: "The novel site redirected to an unsupported host.",
       public_details: { host },

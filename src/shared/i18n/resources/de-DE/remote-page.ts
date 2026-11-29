@@ -124,6 +124,8 @@ export const de_de_remote_page = {
     description:
       "Lädt die im Projekt fertiggestellten lokalen Übersetzungen in den GPT-Arbeitsbereich der Website; Kapitel mit unfertigen Zeilen werden übersprungen, es wird keine Modellübersetzung aufgerufen.",
     start: "Projektübersetzungen hochladen",
+    target_language_hint:
+      "Die Zielsprache des Projekts muss vereinfachtes Chinesisch (ZH) sein. Eine Änderung der Einstellung wandelt vorhandene Übersetzungen nicht um und prüft nicht, ob sie auf Chinesisch sind.",
     cancel: "Upload stoppen",
     cancel_hint:
       "Bereits hochgeladene Kapitel bleiben auf der Website; nicht verarbeitete Kapitel bleiben unverändert.",

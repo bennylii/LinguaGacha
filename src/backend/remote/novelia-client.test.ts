@@ -291,6 +291,27 @@ describe("NoveliaClient 网页小说", () => {
     });
   });
 
+  it.each([
+    [401, 'Bearer error="invalid_token"', "invalid_token"],
+    [401, 'bearer error="invalid_token", error_description="Expired"', "invalid_token"],
+    [401, "Bearer", undefined],
+    [401, 'Bearer error="insufficient_scope"', undefined],
+    [401, 'Digest realm="Bearer error=", error="invalid_token"', undefined],
+    [403, 'Bearer error="invalid_token"', undefined],
+  ])("只识别 401 的无效令牌挑战（%i，%s）", async (status, challenge, reason) => {
+    const { client } = create_client(
+      () =>
+        new Response(null, {
+          status,
+          headers: { "WWW-Authenticate": challenge },
+        }),
+      "fake-access-token",
+    );
+    const failure = await client.read_metadata(WEB_REF).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: "remote.auth_rejected", public_details: { status } });
+    expect(failure instanceof AppError ? failure.public_details.reason : null).toBe(reason);
+  });
+
   it("拒绝 HTML 响应与超限文件", async () => {
     const html = create_client((url) => {
       if (url.pathname.startsWith("/files-temp/")) return text("<html></html>", "text/html");

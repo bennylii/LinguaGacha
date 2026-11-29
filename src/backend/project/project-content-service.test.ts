@@ -123,6 +123,23 @@ function create_log_manager(): Pick<LogManager, "warning"> {
   };
 }
 
+/** 内容服务的整本替换在真实已绑定工程上提交。 */
+async function prepare_remote_sync(
+  database: ProjectDatabase,
+  session_state: ProjectSessionState,
+  binding: RemoteSourceBinding,
+) {
+  const expectedProject = session_state.require_loaded_identity();
+  await database.transaction(expectedProject.projectPath, (writer) => {
+    writer.set_meta(
+      expectedProject.projectPath,
+      REMOTE_SOURCE_META_KEY,
+      binding as unknown as JsonValue,
+    );
+  });
+  return { expectedProject, expectedBinding: binding, expectedTargetLanguage: "ZH" as const };
+}
+
 /** 使用真实事件适配器，修订与载荷取自本次提交。 */
 function create_test_project_change_publisher() {
   const session = new ProjectSessionState();
@@ -2452,7 +2469,7 @@ describe("ProjectContentService", () => {
   });
 
   it("整本替换保留可复用条目的 id、译文与状态并写入远程绑定", async () => {
-    const { database, service, lg_path } = await create_service();
+    const { database, service, session_state, lg_path } = await create_service();
     const source = project_path("remote-novel.txt");
     fs.writeFileSync(source, "第一行\n第二行\n第三行");
     const revisions = async (): Promise<ProjectDataSectionRevisions> =>
@@ -2563,6 +2580,7 @@ describe("ProjectContentService", () => {
       ];
 
       const result = await service.replace_remote_asset({
+        ...(await prepare_remote_sync(database, session_state, binding)),
         assetPath: "remote-novel.txt",
         content: "第一行\n第二行改\n第三行\n第四行",
         binding,
@@ -2604,7 +2622,7 @@ describe("ProjectContentService", () => {
   });
 
   it("Agent 租约内允许整本替换，界面写入仍要求运行时空闲", async () => {
-    const { database, service, runtime_gate, lg_path } = await create_service();
+    const { database, service, runtime_gate, session_state, lg_path } = await create_service();
     const asset_path = "agent-novel.txt";
     const revisions = async (): Promise<ProjectDataSectionRevisions> =>
       (
@@ -2673,30 +2691,46 @@ describe("ProjectContentService", () => {
         ]);
       });
 
+      const expected = await prepare_remote_sync(database, session_state, binding);
+      await runtime_gate.run_project_write(async () => await session_state.mark_loaded(lg_path));
+      const request = {
+        ...expected,
+        assetPath: asset_path,
+        content: "第一行\n第二行",
+        binding,
+        rows,
+        overrides: new Map(),
+        expectedSectionRevisions: await revisions(),
+      };
       const agent_lease = runtime_gate.begin_runtime("agent");
       try {
+        await expect(service.replace_remote_asset(request)).rejects.toMatchObject({
+          code: "runtime.busy",
+        });
         await expect(
-          service.replace_remote_asset({
-            assetPath: asset_path,
-            content: "第一行\n第二行",
-            binding,
-            rows,
-            overrides: new Map(),
-            expectedSectionRevisions: await revisions(),
-          }),
-        ).rejects.toThrow(expect.objectContaining({ code: "runtime.busy" }));
-
-        const result = await service.replace_remote_asset(
-          {
-            assetPath: asset_path,
-            content: "第一行\n第二行",
-            binding,
-            rows,
-            overrides: new Map(),
-            expectedSectionRevisions: await revisions(),
-          },
-          { under_agent: true },
+          service.replace_remote_asset(request, { under_agent: true }),
+        ).rejects.toMatchObject({
+          code: "remote.stash_expired",
+          public_details: { reason: "project_changed" },
+        });
+        const current_request = {
+          ...request,
+          expectedProject: session_state.require_loaded_identity(),
+        };
+        await expect(
+          service.replace_remote_asset(
+            { ...current_request, expectedTargetLanguage: "EN" },
+            { under_agent: true },
+          ),
+        ).rejects.toMatchObject({
+          code: "remote.alignment_stale",
+          public_details: { reason: "target_language_changed" },
+        });
+        expect((await database.read_asset_content(lg_path, asset_path))?.toString("utf8")).toBe(
+          "第一行",
         );
+
+        const result = await service.replace_remote_asset(current_request, { under_agent: true });
         expect(result.changes[0]).toMatchObject({ source: "remote_sync" });
       } finally {
         runtime_gate.finish_runtime(agent_lease);
@@ -2718,7 +2752,7 @@ describe("ProjectContentService", () => {
   });
 
   it("EPUB 整本替换写入二进制资产并按种子保留固定条目和正文译文", async () => {
-    const { database, service, lg_path } = await create_service();
+    const { database, service, session_state, lg_path } = await create_service();
     const asset_path = "remote-novel.epub";
     const revisions = async (): Promise<ProjectDataSectionRevisions> =>
       (
@@ -2815,6 +2849,7 @@ describe("ProjectContentService", () => {
       const asset_bytes = new Uint8Array([4, 5, 6, 7]);
 
       const result = await service.replace_remote_asset({
+        ...(await prepare_remote_sync(database, session_state, binding)),
         assetPath: asset_path,
         content: "第一行\n第二行改",
         assetBytes: asset_bytes,
@@ -2895,7 +2930,7 @@ describe("ProjectContentService", () => {
   });
 
   it("整本替换把附加 meta 与资产在同一次写入提交", async () => {
-    const { database, service, lg_path } = await create_service();
+    const { database, service, session_state, lg_path } = await create_service();
     const asset_path = "remote-novel.epub";
     const revisions = async (): Promise<ProjectDataSectionRevisions> =>
       (
@@ -2927,6 +2962,7 @@ describe("ProjectContentService", () => {
         writer.add_asset(lg_path, asset_path, new Uint8Array([1, 2, 3]), "EPUB", null);
       });
       await service.replace_remote_asset({
+        ...(await prepare_remote_sync(database, session_state, binding)),
         assetPath: asset_path,
         content: "",
         assetBytes: new Uint8Array([4, 5, 6]),
@@ -2949,7 +2985,8 @@ describe("ProjectContentService", () => {
 
   it("补绑定只写 remote_source 与 project 修订，不改资产和条目", async () => {
     const { publish_project_change } = create_test_project_change_publisher();
-    const { database, service, lg_path } = await create_service(publish_project_change);
+    const { database, service, session_state, lg_path } =
+      await create_service(publish_project_change);
     await database.transaction(lg_path, (writer) => {
       writer.add_asset(lg_path, "remote-novel.txt", Buffer.from("第一行\n第二行"), "TXT", null);
       writer.set_items(lg_path, [
@@ -2989,7 +3026,12 @@ describe("ProjectContentService", () => {
     };
 
     try {
-      const result = await service.bind_remote_source({ binding });
+      const result = await service.bind_remote_source({
+        binding,
+        expectedProject: session_state.require_loaded_identity(),
+        expectedBinding: null,
+        expectedFilesRevision: 0,
+      });
 
       expect(result).toMatchObject({
         accepted: true,
@@ -3016,7 +3058,7 @@ describe("ProjectContentService", () => {
   });
 
   it("Agent 写换源复用 Agent 租约，普通写在 Agent 回合内被拒绝", async () => {
-    const { database, service, runtime_gate, lg_path } = await create_service();
+    const { database, service, runtime_gate, session_state, lg_path } = await create_service();
     const binding: RemoteSourceBinding = {
       origin: "https://n.novelia.cc",
       host: "n.novelia.cc",
@@ -3030,12 +3072,41 @@ describe("ProjectContentService", () => {
       chapter_count: 1,
       synced_at: "2026-10-22T00:00:00.000Z",
     };
+    const expectedProject = session_state.require_loaded_identity();
+    const previous = {
+      ...binding,
+      novel_id: "123456",
+      url: "https://n.novelia.cc/novel/kakuyomu/123456",
+    };
+    await prepare_remote_sync(database, session_state, previous);
+    const request = {
+      binding,
+      expectedProject,
+      expectedBinding: previous,
+      expectedFilesRevision: 0,
+    };
+    await runtime_gate.run_project_write(async () => {
+      await session_state.clear();
+      await session_state.mark_loaded(lg_path);
+    });
     const lease = runtime_gate.begin_runtime("agent");
     try {
-      await expect(service.bind_remote_source({ binding })).rejects.toMatchObject({
+      await expect(service.bind_remote_source(request)).rejects.toMatchObject({
         code: "runtime.busy",
       });
-      const result = await service.bind_remote_source({ binding }, { under_agent: true });
+      await expect(
+        service.bind_remote_source(request, { under_agent: true }),
+      ).rejects.toMatchObject({
+        code: "remote.binding_changed",
+        public_details: { reason: "project_changed" },
+      });
+      expect((await database.get_all_meta(lg_path))[REMOTE_SOURCE_META_KEY]).toMatchObject({
+        url: previous.url,
+      });
+      const result = await service.bind_remote_source(
+        { ...request, expectedProject: session_state.require_loaded_identity() },
+        { under_agent: true },
+      );
       expect(result).toMatchObject({
         accepted: true,
         changes: [{ source: "remote_source_bind", updatedSections: ["project"] }],
@@ -3051,7 +3122,7 @@ describe("ProjectContentService", () => {
   });
 
   it("同步时站点译文补齐空行，工程已有译文与人工重译优先", async () => {
-    const { database, service, lg_path } = await create_service();
+    const { database, service, session_state, lg_path } = await create_service();
     const source = project_path("remote-novel.txt");
     fs.writeFileSync(source, "第一行\n第二行\n第三行\n第四行\n第五行\n第六行");
     const revisions = async (): Promise<ProjectDataSectionRevisions> =>
@@ -3183,6 +3254,7 @@ describe("ProjectContentService", () => {
       ];
 
       await service.replace_remote_asset({
+        ...(await prepare_remote_sync(database, session_state, binding)),
         assetPath: "remote-novel.txt",
         content: "第一行\n第二行\n第三行\n第四行\n第五行\n第六行",
         binding,

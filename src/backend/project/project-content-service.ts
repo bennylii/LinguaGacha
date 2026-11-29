@@ -41,7 +41,7 @@ import {
   type ProjectExpectedSectionRevisions,
 } from "./project-write-request";
 import type { RuntimeOperationGate } from "../runtime-operation-gate";
-import { ProjectSessionState } from "./project-session-state";
+import { ProjectSessionState, type LoadedProjectIdentity } from "./project-session-state";
 import {
   build_project_item_persistent_records,
   collect_project_item_missing_public_fields,
@@ -54,13 +54,20 @@ import type {
   RemoteRowDecision,
   RemoteRowPlan,
 } from "../remote/novelia-source";
-import { REMOTE_SOURCE_META_KEY, type RemoteSourceBinding } from "../remote/remote-source";
+import {
+  assert_remote_sync_context,
+  read_remote_source_binding,
+  REMOTE_SOURCE_META_KEY,
+  same_remote_source_identity,
+  type RemoteSourceBinding,
+} from "../remote/remote-source";
 import { is_json_record } from "../../domain/json";
 import {
   parse_project_language_patch,
   read_project_language_settings,
   read_project_prefilter_settings,
   type AppPrefilterSettings,
+  type ProjectLanguageSettings,
   type ProjectSettingsSnapshot,
 } from "../../domain/project-settings";
 import type { ProjectWriteResult } from "../../shared/project-event";
@@ -90,6 +97,9 @@ export interface RemoteAssetRowOverride {
 }
 
 export interface RemoteAssetReplaceRequest {
+  expectedProject: LoadedProjectIdentity;
+  expectedBinding: RemoteSourceBinding;
+  expectedTargetLanguage: ProjectLanguageSettings["target_language"];
   assetPath: string;
   content: string;
   /** EPUB 等二进制资产由格式适配器生成；缺失时按 UTF-8 写入 content。 */
@@ -108,7 +118,12 @@ export interface RemoteAssetReplaceRequest {
 
 /** 补绑定只提交远程身份；正文、条目与译文已有事实不参与写入。 */
 export interface RemoteSourceBindRequest {
+  expectedProject: LoadedProjectIdentity;
+  expectedBinding: RemoteSourceBinding | null;
+  expectedFilesRevision: number;
   binding: RemoteSourceBinding;
+  /** 补绑定的快照在确认写租约目标后、绑定可见前写入。 */
+  writeSnapshot?: (project_path: string) => void;
 }
 
 /** 换源同样只改远程身份；Agent 写工具复用自己的运行回合提交。 */
@@ -483,8 +498,27 @@ export class ProjectContentService {
     request: RemoteSourceBindRequest,
     options: RemoteSourceBindOptions = {},
   ): Promise<ProjectWriteResult> {
-    const project_path = this.session_state.require_loaded_project_path();
     const write = async (): Promise<ProjectWriteResult> => {
+      if (!this.session_state.matches_loaded_identity(request.expectedProject)) {
+        throw new AppErrors.AppError("remote.binding_changed", {
+          public_details: { reason: "project_changed" },
+        });
+      }
+      const project_path = request.expectedProject.projectPath;
+      const meta = await this.database.get_all_meta(project_path);
+      const current = read_remote_source_binding(meta[REMOTE_SOURCE_META_KEY]);
+      if (request.expectedBinding === null) {
+        if (current !== null) throw new AppErrors.AppError("remote.source_already_bound");
+      } else if (
+        current === null ||
+        !same_remote_source_identity(request.expectedBinding, current)
+      ) {
+        throw new AppErrors.AppError("remote.binding_changed");
+      }
+      if (get_section_revision(meta, "files") !== request.expectedFilesRevision) {
+        throw new AppErrors.AppError("data.revision_conflict");
+      }
+      request.writeSnapshot?.(project_path);
       return await this.write_store.apply_project_settings_meta({
         projectPath: project_path,
         source: "remote_source_bind",
@@ -504,8 +538,19 @@ export class ProjectContentService {
     request: RemoteAssetReplaceRequest,
     options: RemoteAssetReplaceOptions = {},
   ): Promise<ProjectWriteResult> {
-    const project_path = this.session_state.require_loaded_project_path();
     const write = async (): Promise<ProjectWriteResult> => {
+      // 生命周期持有同一写租约；匹配后所有读写只使用发起时的路径。
+      if (!this.session_state.matches_loaded_identity(request.expectedProject)) {
+        throw new AppErrors.AppError("remote.stash_expired", {
+          public_details: { reason: "project_changed" },
+        });
+      }
+      const project_path = request.expectedProject.projectPath;
+      assert_remote_sync_context(
+        await this.database.get_all_meta(project_path),
+        request.expectedBinding,
+        request.expectedTargetLanguage,
+      );
       const snapshot = await this.read_project_write_snapshot(project_path);
       const existing_asset = snapshot.asset_records.find(
         (asset) => asset.path === request.assetPath,

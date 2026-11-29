@@ -285,7 +285,10 @@ describe("RemoteChapterService", () => {
       chapters: web_chapters(),
       tasks: () => {
         attempts += 1;
-        if (attempts === 1) throw new AppError("remote.auth_rejected");
+        if (attempts === 1)
+          throw new AppError("remote.auth_rejected", {
+            public_details: { status: 401, reason: "invalid_token" },
+          });
         return task(["重试后"]);
       },
       refresh_result: true,
@@ -538,7 +541,10 @@ describe("RemoteChapterService", () => {
       chapters: web_chapters(),
       tasks: () => {
         attempts += 1;
-        if (attempts === 1) throw new AppError("remote.auth_rejected");
+        if (attempts === 1)
+          throw new AppError("remote.auth_rejected", {
+            public_details: { status: 401, reason: "invalid_token" },
+          });
         return read_task();
       },
       refresh_result: true,
@@ -1018,7 +1024,10 @@ describe("RemoteChapterService", () => {
       chapters: web_chapters(),
       tasks: () => {
         attempts += 1;
-        if (attempts === 1) throw new AppError("remote.auth_rejected");
+        if (attempts === 1)
+          throw new AppError("remote.auth_rejected", {
+            public_details: { status: 401, reason: "invalid_token" },
+          });
         return read_task();
       },
       refresh_result: true,
@@ -1033,7 +1042,9 @@ describe("RemoteChapterService", () => {
       binding: WEB_BINDING,
       chapters: web_chapters(),
       tasks: () => {
-        throw new AppError("remote.auth_rejected");
+        throw new AppError("remote.auth_rejected", {
+          public_details: { status: 401, reason: "invalid_token" },
+        });
       },
       refresh_result: false,
     });

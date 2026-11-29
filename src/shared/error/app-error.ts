@@ -259,6 +259,11 @@ export const APP_ERROR_DEFINITIONS = {
     status: 400,
     severity: "expected",
   },
+  "remote.workspace_target_language_unsupported": {
+    message: "Workspace upload requires Simplified Chinese (ZH) as the project target language.",
+    status: 409,
+    severity: "expected",
+  },
   "remote.alignment_stale": {
     message: "The remote text changed after the sync preview.",
     status: 409,

@@ -1,10 +1,11 @@
 import type { JsonValue } from "../../domain/json";
 import {
-  NOVELIA_HOSTS,
-  normalize_novel_origin,
-  type RemoteNovelKind,
-  type RemoteNovelRef,
-} from "./novelia-source";
+  read_project_language_settings,
+  type ProjectLanguageSettings,
+} from "../../domain/project-settings";
+import { AppError } from "../../shared/error/app-error";
+import { normalize_novel_origin, NOVELIA_HOSTS } from "../../shared/novelia-origin";
+import type { RemoteNovelKind, RemoteNovelRef } from "./novelia-source";
 
 /** 工程 meta 中记录远端绑定的唯一键；缺失表示本地工程。 */
 export const REMOTE_SOURCE_META_KEY = "remote_source";
@@ -49,6 +50,24 @@ export function same_remote_source_identity(
     left.url === right.url &&
     left.asset_path === right.asset_path
   );
+}
+
+/** 同步计划不能跨绑定或目标语言复用，即使资产和条目修订没有变化。 */
+export function assert_remote_sync_context(
+  meta: Readonly<Record<string, JsonValue>>,
+  binding: RemoteSourceBinding,
+  target_language: ProjectLanguageSettings["target_language"],
+): void {
+  const current = read_remote_source_binding(meta[REMOTE_SOURCE_META_KEY]);
+  const reason =
+    current === null || !same_remote_source_identity(binding, current)
+      ? "binding_changed"
+      : read_project_language_settings(meta).target_language !== target_language
+        ? "target_language_changed"
+        : null;
+  if (reason !== null) {
+    throw new AppError("remote.alignment_stale", { public_details: { reason } });
+  }
 }
 
 /** 由站点解析结果生成绑定；字段名称与 API 载荷保持一致。 */
@@ -108,7 +127,7 @@ export function read_remote_source_binding(
     return null;
   }
   if (normalize_novel_origin(origin) !== origin) return null;
-  if (!(NOVELIA_HOSTS as readonly string[]).includes(host)) return null;
+  if (!NOVELIA_HOSTS.includes(host)) return null;
   if (kind === "web" && provider_id === "") return null;
   if (!/^[0-9a-f]{64}$/u.test(remote_hash)) return null;
   return {

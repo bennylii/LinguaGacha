@@ -113,6 +113,8 @@ export const zh_cn_remote_page = {
     description:
       "把工程中已完成的本地译文上传到站点 GPT 工作区；有未完成译文的章节会跳过，不调用模型补译。",
     start: "上传工程译文",
+    target_language_hint:
+      "目标语言须为简体中文（ZH）。更改目标语言不会转换已有译文，也不会验证译文是否为中文。",
     cancel: "停止上传",
     cancel_hint: "停止后已上传的章节保留在站点；未处理的章节保持原样。",
     start_failed: "启动工作区上传失败 …",

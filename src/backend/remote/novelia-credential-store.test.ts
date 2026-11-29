@@ -4,11 +4,8 @@ import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import {
-  NoveliaCredentialStore,
-  decode_novelia_token_payload,
-  extract_novelia_token,
-} from "./novelia-credential-store";
+import { decode_novelia_token_payload } from "../../shared/novelia-access-token";
+import { NoveliaCredentialStore, extract_novelia_token } from "./novelia-credential-store";
 
 function create_store(root: string): NoveliaCredentialStore {
   return new NoveliaCredentialStore({
@@ -131,9 +128,9 @@ describe("NoveliaCredentialStore", () => {
       source: "manual",
     });
 
-    expect(store.clear("https://n.novelia.cc")).toHaveLength(1);
+    expect(store.clear({ scope: "origin", origin: "https://n.novelia.cc" })).toHaveLength(1);
     expect(store.read_token("https://books.fishhawk.top")).toBe("two");
-    expect(store.clear()).toEqual([]);
+    expect(store.clear({ scope: "all" })).toEqual([]);
     expect(store.read_token("https://books.fishhawk.top")).toBeNull();
   });
 

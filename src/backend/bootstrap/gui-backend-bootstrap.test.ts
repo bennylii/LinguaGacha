@@ -19,7 +19,8 @@ import { AgentService } from "../agent/agent-service";
 import { WebSearchService } from "../agent/web-search-service";
 import { ApiGatewayServer } from "../api/api-gateway-server";
 
-import { GuiBackendBootstrap } from "./gui-backend-bootstrap";
+import { GuiBackendBootstrap, type GuiBackendBootstrapOptions } from "./gui-backend-bootstrap";
+import type { RemoteAuthHost, RemoteAuthHostResult } from "../../shared/remote-auth-host";
 import { SHUTDOWN_STAGE_TIMEOUT_MS } from "../../shared/shutdown-timing";
 import { AppPathService } from "../app/app-path-service";
 import { LLMClient } from "../llm/llm-client";
@@ -622,10 +623,419 @@ describe("GuiBackendBootstrap 集成", () => {
       await bootstrap.stop();
     }
   });
+
+  it("业务 401 invalid_token 续期一次并把新凭据用于重试与后续请求", async () => {
+    using temp = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "lg-remote-auth-refresh-"));
+    const now = Math.floor(Date.now() / 1_000);
+    const old_token = encode_test_token({ sub: "old", iat: now - 7_200, exp: now + 7_200 }, "b2xk");
+    const new_token = encode_test_token({ sub: "new", iat: now, exp: now + 7_200 }, "bmV3");
+    const proxy = await start_test_proxy((request) => {
+      if (!request.url.includes("/api/novel/kakuyomu/12345")) return json_proxy_reply(404, {});
+      return request.authorization === `Bearer ${new_token}`
+        ? json_proxy_reply(200, {
+            titleJp: "テスト作品",
+            toc: [{ chapterId: "chapter-1" }],
+          })
+        : challenge_proxy_reply(401);
+    });
+    const auth = create_test_auth_host(old_token, [
+      { status: "succeeded", token: new_token, cookie: "session=new" },
+    ]);
+    const bootstrap = new GuiBackendBootstrap(
+      create_options(temp.path, {
+        proxyResolver: { resolveProxy: async () => `PROXY 127.0.0.1:${proxy.port}` },
+        remoteAuthHost: auth.host,
+      }),
+    );
+    try {
+      const started = await bootstrap.start();
+      await login_test_site(started.apiBaseUrl);
+
+      const first = await preview_test_novel(started.apiBaseUrl);
+      expect(first.status).toBe(200);
+      await expect(first.json()).resolves.toMatchObject({
+        ok: true,
+        data: { preview: { title: "テスト作品", chapter_count: 1 } },
+      });
+      expect(auth.refresh_calls()).toBe(1);
+      expect(business_requests(proxy).map((request) => request.authorization)).toEqual([
+        `Bearer ${old_token}`,
+        `Bearer ${new_token}`,
+      ]);
+
+      const status = await post_json(started.apiBaseUrl, "/api/remote/auth/status", {});
+      const payload = (await status.json()) as {
+        data: {
+          auth: {
+            origins: Array<{
+              origin: string;
+              token_tail: string;
+              updated_at: string;
+              source: string;
+              expired: boolean;
+            }>;
+          };
+        };
+      };
+      expect(payload.data.auth.origins).toEqual([
+        {
+          origin: TEST_NOVEL_ORIGIN,
+          token_tail: new_token.slice(-4),
+          updated_at: expect.any(String) as string,
+          source: "login",
+          expired: false,
+        },
+      ]);
+      expect(
+        read_stored_credential(started.backendServices.app.paths, TEST_NOVEL_ORIGIN),
+      ).toMatchObject({ token: new_token, source: "login", expired: false });
+
+      const second = await preview_test_novel(started.apiBaseUrl);
+      expect(second.status).toBe(200);
+      expect(auth.refresh_calls()).toBe(1);
+      expect(business_requests(proxy).map((request) => request.authorization)).toEqual([
+        `Bearer ${old_token}`,
+        `Bearer ${new_token}`,
+        `Bearer ${new_token}`,
+      ]);
+    } finally {
+      await bootstrap.stop();
+      await proxy.close();
+    }
+    expect(bootstrap.isStopped()).toBe(true);
+  });
+
+  it("普通 401 与 403 不触发续期或重放", async () => {
+    using temp = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "lg-remote-auth-rejected-"));
+    const now = Math.floor(Date.now() / 1_000);
+    const old_token = encode_test_token({ sub: "old", iat: now - 7_200, exp: now + 7_200 }, "b2xk");
+    const proxy = await start_test_proxy(() => ({
+      status: 401,
+      headers: { "www-authenticate": "Bearer" },
+      body: "",
+    }));
+    const auth = create_test_auth_host(old_token, [
+      {
+        status: "succeeded",
+        token: encode_test_token({ sub: "new", iat: now, exp: now + 7_200 }, "bmV3"),
+        cookie: "",
+      },
+    ]);
+    const bootstrap = new GuiBackendBootstrap(
+      create_options(temp.path, {
+        proxyResolver: { resolveProxy: async () => `PROXY 127.0.0.1:${proxy.port}` },
+        remoteAuthHost: auth.host,
+      }),
+    );
+    try {
+      const started = await bootstrap.start();
+      await login_test_site(started.apiBaseUrl);
+
+      const first = await preview_test_novel(started.apiBaseUrl);
+      expect(first.status).toBe(502);
+      await expect(first.json()).resolves.toMatchObject({
+        ok: false,
+        error: { code: "remote.auth_rejected", details: { status: 401 } },
+      });
+      expect(auth.refresh_calls()).toBe(0);
+      expect(business_requests(proxy)).toHaveLength(1);
+
+      proxy.set_responder(() => ({
+        status: 403,
+        headers: { "www-authenticate": 'Bearer error="invalid_token"' },
+        body: "",
+      }));
+      const second = await preview_test_novel(started.apiBaseUrl);
+      expect(second.status).toBe(502);
+      await expect(second.json()).resolves.toMatchObject({
+        ok: false,
+        error: { code: "remote.auth_rejected", details: { status: 403 } },
+      });
+      expect(auth.refresh_calls()).toBe(0);
+      expect(business_requests(proxy)).toHaveLength(2);
+    } finally {
+      await bootstrap.stop();
+      await proxy.close();
+    }
+    expect(bootstrap.isStopped()).toBe(true);
+  });
+
+  it("续期后重试再次收到挑战时不再发第三次请求", async () => {
+    using temp = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "lg-remote-auth-retry-"));
+    const now = Math.floor(Date.now() / 1_000);
+    const old_token = encode_test_token({ sub: "old", iat: now - 7_200, exp: now + 7_200 }, "b2xk");
+    const new_token = encode_test_token({ sub: "new", iat: now, exp: now + 7_200 }, "bmV3");
+    const proxy = await start_test_proxy(() => challenge_proxy_reply(401));
+    const auth = create_test_auth_host(old_token, [
+      { status: "succeeded", token: new_token, cookie: "session=new" },
+    ]);
+    const bootstrap = new GuiBackendBootstrap(
+      create_options(temp.path, {
+        proxyResolver: { resolveProxy: async () => `PROXY 127.0.0.1:${proxy.port}` },
+        remoteAuthHost: auth.host,
+      }),
+    );
+    try {
+      const started = await bootstrap.start();
+      await login_test_site(started.apiBaseUrl);
+
+      const failed = await preview_test_novel(started.apiBaseUrl);
+      expect(failed.status).toBe(502);
+      await expect(failed.json()).resolves.toMatchObject({
+        ok: false,
+        error: { code: "remote.auth_rejected", details: { status: 401 } },
+      });
+      expect(auth.refresh_calls()).toBe(1);
+      expect(business_requests(proxy).map((request) => request.authorization)).toEqual([
+        `Bearer ${old_token}`,
+        `Bearer ${new_token}`,
+      ]);
+    } finally {
+      await bootstrap.stop();
+      await proxy.close();
+    }
+    expect(bootstrap.isStopped()).toBe(true);
+  });
+
+  it("续期失败保留原错误与旧凭据，只有 auth 401 才标过期", async () => {
+    using temp = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "lg-remote-auth-failure-"));
+    const now = Math.floor(Date.now() / 1_000);
+    const old_token = encode_test_token({ sub: "old", iat: now - 7_200, exp: now + 7_200 }, "b2xk");
+    const proxy = await start_test_proxy(() => challenge_proxy_reply(401));
+    const auth = create_test_auth_host(old_token, [
+      {
+        status: "unavailable",
+        diagnostic: { stage: "request", chromium_error: "ERR_CONNECTION_RESET" },
+      },
+      { status: "unauthorized" },
+    ]);
+    const bootstrap = new GuiBackendBootstrap(
+      create_options(temp.path, {
+        proxyResolver: { resolveProxy: async () => `PROXY 127.0.0.1:${proxy.port}` },
+        remoteAuthHost: auth.host,
+      }),
+    );
+    try {
+      const started = await bootstrap.start();
+      await login_test_site(started.apiBaseUrl);
+
+      const unavailable = await preview_test_novel(started.apiBaseUrl);
+      expect(unavailable.status).toBe(502);
+      await expect(unavailable.json()).resolves.toMatchObject({
+        ok: false,
+        error: { code: "remote.auth_rejected", details: { status: 401 } },
+      });
+      expect(auth.refresh_calls()).toBe(1);
+      expect(business_requests(proxy)).toHaveLength(1);
+      await expect(read_auth_origins(started.apiBaseUrl)).resolves.toMatchObject([
+        { origin: TEST_NOVEL_ORIGIN, token_tail: old_token.slice(-4), expired: false },
+      ]);
+      expect(
+        read_stored_credential(started.backendServices.app.paths, TEST_NOVEL_ORIGIN),
+      ).toMatchObject({ token: old_token, source: "login", expired: false });
+
+      const unauthorized = await preview_test_novel(started.apiBaseUrl);
+      expect(unauthorized.status).toBe(502);
+      await expect(unauthorized.json()).resolves.toMatchObject({
+        ok: false,
+        error: { code: "remote.auth_rejected", details: { status: 401 } },
+      });
+      expect(auth.refresh_calls()).toBe(2);
+      expect(business_requests(proxy)).toHaveLength(2);
+      await expect(read_auth_origins(started.apiBaseUrl)).resolves.toMatchObject([
+        { origin: TEST_NOVEL_ORIGIN, token_tail: old_token.slice(-4), expired: true },
+      ]);
+      expect(
+        read_stored_credential(started.backendServices.app.paths, TEST_NOVEL_ORIGIN),
+      ).toMatchObject({ token: old_token, source: "login", expired: true });
+    } finally {
+      await bootstrap.stop();
+      await proxy.close();
+    }
+    expect(bootstrap.isStopped()).toBe(true);
+  });
 });
 
+// 业务域名保持产品白名单，请求由本机代理拦截，不访问真实站点。
+const TEST_NOVEL_ORIGIN = "http://n.novelia.cc";
+const TEST_NOVEL_URL = `${TEST_NOVEL_ORIGIN}/novel/kakuyomu/12345`;
+
+interface TestProxyRequest {
+  method: string;
+  url: string;
+  authorization: string | null;
+  cookie: string | null;
+}
+
+interface TestProxyReply {
+  status: number;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+type TestProxyResponder = (request: TestProxyRequest) => TestProxyReply | Promise<TestProxyReply>;
+
+/** 本机 HTTP 代理只转发测试请求；站点域名仍由产品白名单校验。 */
+async function start_test_proxy(responder: TestProxyResponder) {
+  let current = responder;
+  const requests: TestProxyRequest[] = [];
+  const server = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      const recorded: TestProxyRequest = {
+        method: request.method ?? "",
+        url: request.url ?? "",
+        authorization: request.headers.authorization ?? null,
+        cookie: request.headers.cookie ?? null,
+      };
+      requests.push(recorded);
+      void Promise.resolve(current(recorded))
+        .then((reply) => {
+          response.writeHead(reply.status, {
+            "content-type": "application/json",
+            ...reply.headers,
+          });
+          response.end(reply.body ?? "");
+        })
+        .catch(() => {
+          if (!response.headersSent) response.writeHead(500);
+          response.end();
+        });
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    server.close();
+    throw new Error("Test proxy did not bind a TCP port.");
+  }
+  return {
+    port: address.port,
+    requests,
+    set_responder(next: TestProxyResponder): void {
+      current = next;
+    },
+    async close(): Promise<void> {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error === undefined ? resolve() : reject(error)));
+      });
+    },
+  };
+}
+
+function json_proxy_reply(status: number, payload: unknown): TestProxyReply {
+  return { status, headers: { "content-type": "application/json" }, body: JSON.stringify(payload) };
+}
+
+function challenge_proxy_reply(status: 401 | 403): TestProxyReply {
+  return { status, headers: { "www-authenticate": 'Bearer error="invalid_token"' }, body: "" };
+}
+
+function business_requests(
+  proxy: Awaited<ReturnType<typeof start_test_proxy>>,
+): TestProxyRequest[] {
+  return proxy.requests.filter((request) => request.url.includes("/api/novel/"));
+}
+
+function create_test_auth_host(
+  login_token: string,
+  refresh_results: RemoteAuthHostResult[],
+): {
+  host: RemoteAuthHost;
+  refresh_calls: () => number;
+} {
+  let refresh_calls = 0;
+  return {
+    refresh_calls: () => refresh_calls,
+    host: async (operation) => {
+      if (operation.kind === "open_remote_login_window") {
+        return { status: "succeeded", token: login_token, cookie: "session=old" };
+      }
+      const result = refresh_results[refresh_calls] ?? { status: "unavailable" };
+      refresh_calls += 1;
+      return result;
+    },
+  };
+}
+
+function encode_test_token(
+  payload: { sub: string; iat: number; exp: number },
+  signature: string,
+): string {
+  return [
+    "eyJhbGciOiJIUzI1NiJ9",
+    Buffer.from(JSON.stringify(payload)).toString("base64url"),
+    signature,
+  ].join(".");
+}
+
+async function post_json(api_base_url: string, route: string, body: unknown): Promise<Response> {
+  return await fetch(`${api_base_url}${route}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+async function login_test_site(api_base_url: string): Promise<void> {
+  const response = await post_json(api_base_url, "/api/remote/auth/login", {
+    origin: TEST_NOVEL_ORIGIN,
+  });
+  expect(response.status).toBe(200);
+  await expect(response.json()).resolves.toMatchObject({
+    ok: true,
+    data: {
+      auth: {
+        login: { status: "succeeded", origin: TEST_NOVEL_ORIGIN },
+        origins: [{ origin: TEST_NOVEL_ORIGIN, source: "login", expired: false }],
+      },
+    },
+  });
+}
+
+async function preview_test_novel(api_base_url: string): Promise<Response> {
+  return await post_json(api_base_url, "/api/remote/novel/preview", { url: TEST_NOVEL_URL });
+}
+
+async function read_auth_origins(
+  api_base_url: string,
+): Promise<Array<{ origin: string; token_tail: string; expired: boolean }>> {
+  const response = await post_json(api_base_url, "/api/remote/auth/status", {});
+  const payload = (await response.json()) as {
+    data: { auth: { origins: Array<{ origin: string; token_tail: string; expired: boolean }> } };
+  };
+  return payload.data.auth.origins;
+}
+
+function read_stored_credential(
+  paths: Pick<AppPathService, "get_user_data_path">,
+  origin: string,
+): { token: string; source: string; expired: boolean } | undefined {
+  const payload = JSON.parse(
+    fs.readFileSync(paths.get_user_data_path("auth", "novelia.json"), "utf8"),
+  ) as {
+    origins?: Record<string, { token?: string; source?: string; expired?: boolean }>;
+  };
+  const credential = payload.origins?.[origin];
+  return credential === undefined
+    ? undefined
+    : {
+        token: credential.token ?? "",
+        source: credential.source ?? "",
+        expired: credential.expired === true,
+      };
+}
+
 /** 用测试自有资源启动真实服务，避免动态内置技能影响生命周期验证。 */
-function create_options(app_root: string) {
+function create_options(
+  app_root: string,
+  overrides: Partial<GuiBackendBootstrapOptions> = {},
+): GuiBackendBootstrapOptions {
   const builtin_root = path.join(app_root, "builtin");
   const paths = new AppPathService({ appRoot: app_root, builtinRoot: builtin_root });
   fs.mkdirSync(builtin_root, { recursive: true });
@@ -656,6 +1066,7 @@ function create_options(app_root: string) {
     openDirectory: async () => undefined,
     pickSavePath: async () => null,
     workerExecution: { kind: "in_process" as const },
+    ...overrides,
   };
 }
 

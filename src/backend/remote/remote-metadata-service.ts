@@ -1,5 +1,5 @@
 import { AppError } from "../../shared/error/app-error";
-import { call_with_credential_refresh } from "./credential-refresh";
+import { call_with_credential_refresh, is_invalid_access_token } from "./credential-refresh";
 import type {
   NoveliaClient,
   RemoteWebMetadataFull,
@@ -446,9 +446,7 @@ export class RemoteMetadataService {
   }
 
   /**
-   * 全量 PUT 的权限与登录都归一为 401/403。续期成功但重试仍被拒绝时，
-   * 说明账号没有 Member 权限或未满 30 天，映射为 `remote.metadata_forbidden`；
-   * 续期不可用或失败时保留凭据错误，不把登录问题伪装成权限问题。
+   * 全量 PUT 用站点的凭据挑战区分令牌无效和权限不足；没有挑战的拒绝不重放。
    */
   private async write_full_metadata_with_auth(
     ref: RemoteNovelRef,
@@ -456,30 +454,23 @@ export class RemoteMetadataService {
     write: () => Promise<void>,
   ): Promise<void> {
     try {
-      await write();
-      return;
+      await call_with_credential_refresh(this.refresh_credentials, ref.origin, write);
     } catch (error) {
-      if (!(error instanceof AppError) || error.code !== "remote.auth_rejected") throw error;
-      if (this.refresh_credentials === null) throw error;
-      const refreshed = await this.refresh_credentials(ref.origin).catch(() => false);
-      if (!refreshed) throw error;
-      try {
-        await write();
-        return;
-      } catch (retry_error) {
-        if (retry_error instanceof AppError && retry_error.code === "remote.auth_rejected") {
-          const status = retry_error.public_details.status;
-          throw new AppError("remote.metadata_forbidden", {
-            cause: retry_error,
-            public_details: {
-              origin: ref.origin,
-              operation,
-              status: typeof status === "number" ? status : 401,
-            },
-          });
-        }
-        throw retry_error;
-      }
+      if (
+        !(error instanceof AppError) ||
+        error.code !== "remote.auth_rejected" ||
+        is_invalid_access_token(error)
+      )
+        throw error;
+      const status = error.public_details.status;
+      throw new AppError("remote.metadata_forbidden", {
+        cause: error,
+        public_details: {
+          origin: ref.origin,
+          operation,
+          status: typeof status === "number" ? status : 401,
+        },
+      });
     }
   }
 

@@ -5,6 +5,7 @@ import { api_fetch, DesktopApiError, open_event_stream } from "@frontend/app/des
 import { push_error_toast, push_toast } from "@frontend/app/feedback/desktop-toast";
 import { useAppearance } from "@frontend/app/appearance/appearance-context";
 import { useI18n } from "@frontend/app/locale/locale-context";
+import { useDesktopState } from "@frontend/app/state/use-desktop-state";
 import { Badge } from "@frontend/shadcn/badge";
 import { Input } from "@frontend/shadcn/input";
 import { Spinner } from "@frontend/shadcn/spinner";
@@ -13,6 +14,10 @@ import { SegmentedToggle } from "@frontend/shadcn/segmented-toggle";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@frontend/shadcn/card";
 import { AppButton } from "@frontend/widgets/app-button";
 import { SegmentedProgress } from "@frontend/widgets/segmented-progress/segmented-progress";
+import {
+  normalize_novelia_clear_origin,
+  type NoveliaCredentialClearScope,
+} from "@shared/novelia-origin";
 import { format_local_timestamp } from "@shared/utils/format-local-timestamp";
 import "@frontend/pages/remote-page/remote-page.css";
 
@@ -156,6 +161,7 @@ const REMOTE_TRANSLATION_BLOCKED_STATUSES = new Set([
 export function RemotePage(): JSX.Element {
   const { t } = useI18n();
   const { resolved_theme } = useAppearance();
+  const { project_snapshot } = useDesktopState();
   const [auth, set_auth] = useState<RemoteAuth | null>(null);
   const [source, set_source] = useState<RemoteSource | null>(null);
   const [bind_url, set_bind_url] = useState("");
@@ -174,24 +180,29 @@ export function RemotePage(): JSX.Element {
   const [is_workspace_starting, set_is_workspace_starting] = useState(false);
   const [is_workspace_cancelling, set_is_workspace_cancelling] = useState(false);
   // 桥接凭据指纹只在 SSE 推送里比较，首次读取不会误报“已接收”。
-  const bridge_fingerprint = useRef<string | null>(null);
+  const bridge_fingerprints = useRef<ReadonlySet<string> | null>(null);
   const login_running = is_login_busy || auth?.login.status === "running";
+  const clear_origin = normalize_novelia_clear_origin(origin_input);
   const workspace_running = workspace?.status === "running";
+  const workspace_can_start =
+    project_snapshot.loaded &&
+    project_snapshot.languages?.target_language === "ZH" &&
+    source !== null &&
+    source.binding !== null;
 
   /** 所有认证快照都经同一入口落状态，SSE 推送时才比较桥接凭据变化。 */
   const apply_auth = useCallback(
     (next: RemoteAuth, notify_bridge: boolean): void => {
       set_auth(next);
-      const fingerprint = next.origins
+      const fingerprints = next.origins
         .filter((credential) => credential.source === "bridge")
         .map(
           (credential) => `${credential.origin}|${credential.token_tail}|${credential.updated_at}`,
-        )
-        .sort()
-        .join(",");
-      const previous = bridge_fingerprint.current;
-      bridge_fingerprint.current = fingerprint;
-      if (notify_bridge && previous !== null && previous !== fingerprint) {
+        );
+      const previous = bridge_fingerprints.current;
+      bridge_fingerprints.current = new Set(fingerprints);
+      // 清除会通过同一个事件发布；仅新增或替换的桥接凭据才是“已接收”。
+      if (notify_bridge && previous !== null && fingerprints.some((key) => !previous.has(key))) {
         push_toast("success", t("remote_page.auth.bridge.received"));
       }
     },
@@ -308,14 +319,11 @@ export function RemotePage(): JSX.Element {
     }
   }
 
-  async function clear_token(all: boolean): Promise<void> {
+  async function clear_token(request: NoveliaCredentialClearScope): Promise<void> {
     if (is_auth_busy) return;
     set_is_auth_busy(true);
     try {
-      const payload = await api_fetch<{ auth: RemoteAuth }>(
-        "/api/remote/auth/clear",
-        all ? {} : { origin: origin_input.trim() },
-      );
+      const payload = await api_fetch<{ auth: RemoteAuth }>("/api/remote/auth/clear", request);
       apply_auth(payload.auth, false);
     } catch (error) {
       push_error_toast(t("remote_page.auth.clear_failed"), error);
@@ -429,11 +437,16 @@ export function RemotePage(): JSX.Element {
       }>("/api/remote/novel/sync", {
         mode: sync_mode,
         stash_id: preview.stash_id,
-        overrides: [...overrides.entries()].map(([row, override]) => ({
-          row,
-          src_hash: override.src_hash,
-          action: override.action,
-        })),
+        // 仅追加不消费行级选择，但切回手动时原选择仍留在当前预览中。
+        ...(sync_mode === "add_only"
+          ? {}
+          : {
+              overrides: [...overrides.entries()].map(([row, override]) => ({
+                row,
+                src_hash: override.src_hash,
+                action: override.action,
+              })),
+            }),
       });
       push_toast(
         "success",
@@ -455,7 +468,7 @@ export function RemotePage(): JSX.Element {
 
   /** 只上传工程已完成的本地译文；逐章进度由 SSE 快照推进。 */
   async function start_workspace(): Promise<void> {
-    if (workspace_running || is_workspace_starting) return;
+    if (workspace_running || is_workspace_starting || !workspace_can_start) return;
     set_is_workspace_starting(true);
     try {
       const payload = await api_fetch<{ remote_workspace: RemoteWorkspaceSnapshot }>(
@@ -636,9 +649,10 @@ export function RemotePage(): JSX.Element {
             <AppButton
               type="button"
               variant="outline"
-              disabled={is_auth_busy}
+              disabled={is_auth_busy || clear_origin === null}
               onClick={() => {
-                void clear_token(false);
+                if (clear_origin !== null)
+                  void clear_token({ scope: "origin", origin: clear_origin });
               }}
             >
               <Unlink data-icon="inline-start" />
@@ -649,7 +663,7 @@ export function RemotePage(): JSX.Element {
               variant="ghost"
               disabled={is_auth_busy}
               onClick={() => {
-                void clear_token(true);
+                void clear_token({ scope: "all" });
               }}
             >
               {t("remote_page.auth.clear_all")}
@@ -904,7 +918,7 @@ export function RemotePage(): JSX.Element {
                               </p>
                             ) : null}
                           </div>
-                          {has_old_dst || has_remote_dst ? (
+                          {sync_mode !== "add_only" && (has_old_dst || has_remote_dst) ? (
                             <div className="remote-page__row-actions">
                               {has_old_dst ? (
                                 <AppButton
@@ -948,12 +962,7 @@ export function RemotePage(): JSX.Element {
           <div className="remote-page__actions">
             <AppButton
               type="button"
-              disabled={
-                workspace_running ||
-                is_workspace_starting ||
-                source === null ||
-                source.binding === null
-              }
+              disabled={workspace_running || is_workspace_starting || !workspace_can_start}
               onClick={() => {
                 void start_workspace();
               }}
@@ -983,6 +992,7 @@ export function RemotePage(): JSX.Element {
               </AppButton>
             ) : null}
           </div>
+          <p className="remote-page__hint">{t("remote_page.workspace.target_language_hint")}</p>
           <p className="remote-page__hint">{t("remote_page.workspace.cancel_hint")}</p>
 
           {workspace === null ? null : (

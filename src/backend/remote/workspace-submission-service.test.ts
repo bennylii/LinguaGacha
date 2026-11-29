@@ -33,9 +33,12 @@ const ASSET_TEXT = "# 第一章\n本文一\n本文二";
 interface Fixture {
   service: RemoteWorkspaceSubmissionService;
   database: ProjectDatabase;
+  session_state: ProjectSessionState;
+  runtime_gate: RuntimeOperationGate;
   lg_path: string;
   write_chapter_translation: ReturnType<typeof vi.fn>;
   read_chapter_task: ReturnType<typeof vi.fn>;
+  read_workspace: ReturnType<typeof vi.fn>;
 }
 
 /** 整本 EPUB 资产的条目与章节映射都来自真实导入管线，用例只声明分卷文档。 */
@@ -70,12 +73,14 @@ async function create_fixture(options: {
   translation_error?: Error;
   task_error?: Error;
   pending_task?: boolean;
+  refresh_credentials?: (origin: string) => Promise<boolean>;
   novel_url?: string;
+  project_name?: string;
   /** 提供时按整本 EPUB 资产构造工程，缺失映射用于覆盖旧工程。 */
   epub?: { documents: VolumeDocumentFixture[]; with_map: boolean };
 }): Promise<Fixture> {
   const database = new ProjectDatabase("1.0.0");
-  const lg_path = path.join(temp_dir, "demo.lg");
+  const lg_path = path.join(temp_dir, `${options.project_name ?? "demo"}.lg`);
   await database.create_project(lg_path, "demo");
   const session_state = new ProjectSessionState();
   await session_state.mark_loaded(lg_path);
@@ -171,18 +176,25 @@ async function create_fixture(options: {
       if (options.translation_error !== undefined) throw options.translation_error;
     }),
   };
+  const runtime_gate = new RuntimeOperationGate();
   const service = new RemoteWorkspaceSubmissionService({
     database,
     session_state,
-    runtime_gate: new RuntimeOperationGate(),
+    runtime_gate,
     client: client as unknown as NoveliaClient,
+    ...(options.refresh_credentials === undefined
+      ? {}
+      : { refresh_credentials: options.refresh_credentials }),
   });
   return {
     service,
     database,
+    session_state,
+    runtime_gate,
     lg_path,
     write_chapter_translation: client.write_chapter_translation,
     read_chapter_task: client.read_chapter_task,
+    read_workspace: client.read_workspace,
   };
 }
 
@@ -239,6 +251,147 @@ afterEach(async () => {
 });
 
 describe("RemoteWorkspaceSubmissionService", () => {
+  it.each(["EN", "ZH-HANT"])("目标语言为 %s 时，即使译文完整也不触网", async (language) => {
+    const fixture = await create_fixture({ workspace: workspace(1), tasks: [task()] });
+    try {
+      await fixture.database.transaction(fixture.lg_path, (writer) => {
+        writer.set_meta(fixture.lg_path, "target_language", language);
+      });
+      await expect(fixture.service.start()).rejects.toMatchObject({
+        code: "remote.workspace_target_language_unsupported",
+      });
+      expect(fixture.service.get_snapshot().status).toBe("idle");
+      expect(fixture.runtime_gate.get_snapshot().owner).toBeNull();
+      expect(fixture.read_workspace).not.toHaveBeenCalled();
+      expect(fixture.read_chapter_task).not.toHaveBeenCalled();
+      expect(fixture.write_chapter_translation).not.toHaveBeenCalled();
+    } finally {
+      await fixture.service.dispose();
+      await fixture.database.close();
+    }
+  });
+
+  it.each([
+    ["切到另一个已绑定工程", "remote.binding_changed"],
+    ["卸载后重开同一路径", "remote.binding_changed"],
+    ["更换绑定", "remote.binding_changed"],
+    ["改为英文目标语言", "remote.workspace_target_language_unsupported"],
+  ])("上传准备期间%s时拒绝旧请求并释放租约", async (scenario, code) => {
+    const fixture = await create_fixture({ workspace: workspace(1), tasks: [task()] });
+    const other =
+      scenario === "切到另一个已绑定工程"
+        ? await create_fixture({ workspace: workspace(1), tasks: [task()], project_name: "other" })
+        : null;
+    const { service, database, lg_path, session_state, runtime_gate } = fixture;
+    const read_meta = database.get_all_meta.bind(database);
+    const prepared = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    vi.spyOn(database, "get_all_meta").mockImplementationOnce(async (project_path) => {
+      const meta = await read_meta(project_path);
+      prepared.resolve();
+      await resume.promise;
+      return meta;
+    });
+    const published: string[] = [];
+    const unsubscribe = service.subscribe((snapshot) => published.push(snapshot.status));
+    const start = service.start();
+    try {
+      await prepared.promise;
+      await runtime_gate.run_project_write(async () => {
+        if (other !== null) {
+          await session_state.mark_loaded(other.lg_path);
+        } else if (scenario === "卸载后重开同一路径") {
+          await session_state.clear();
+          await session_state.mark_loaded(lg_path);
+        } else {
+          await database.transaction(lg_path, (writer) => {
+            if (scenario === "改为英文目标语言") {
+              writer.set_meta(lg_path, "target_language", "EN");
+            } else {
+              const changed = build_remote_source_binding({
+                ref: parse_novel_url("https://n.novelia.cc/novel/kakuyomu/98765"),
+                title: "新绑定小说",
+                asset_path: ASSET_PATH,
+                remote_hash: sha256_text(ASSET_TEXT),
+                chapter_count: 1,
+                synced_at: "2026-10-20T00:00:00.000Z",
+              });
+              writer.set_meta(lg_path, REMOTE_SOURCE_META_KEY, changed as unknown as JsonValue);
+            }
+          });
+        }
+      });
+      resume.resolve();
+
+      await expect(start).rejects.toMatchObject({ code });
+      expect(service.get_snapshot().status).toBe("idle");
+      expect(published).toEqual([]);
+      expect(runtime_gate.get_snapshot().owner).toBeNull();
+      expect(fixture.read_workspace).not.toHaveBeenCalled();
+      expect(fixture.read_chapter_task).not.toHaveBeenCalled();
+      expect(fixture.write_chapter_translation).not.toHaveBeenCalled();
+
+      if (scenario === "改为英文目标语言") {
+        await runtime_gate.run_project_write(() =>
+          database.transaction(lg_path, (writer) =>
+            writer.set_meta(lg_path, "target_language", "ZH"),
+          ),
+        );
+      }
+      if (other !== null) await session_state.mark_loaded(lg_path);
+      await service.start();
+      await wait_for_status(service, "completed");
+      expect(fixture.write_chapter_translation).toHaveBeenCalledOnce();
+      expect(runtime_gate.get_snapshot().owner).toBeNull();
+    } finally {
+      resume.resolve();
+      await Promise.allSettled([start]);
+      unsubscribe();
+      await service.dispose();
+      await database.close();
+      await other?.database.close();
+    }
+  });
+
+  it("关闭等待租约内的上传准备收尾，且不启动远端读取", async () => {
+    const { service, database, read_workspace, runtime_gate } = await create_fixture({
+      workspace: workspace(1),
+      tasks: [task()],
+    });
+    const read_meta = database.get_all_meta.bind(database);
+    const checking = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    vi.spyOn(database, "get_all_meta")
+      .mockImplementationOnce(read_meta)
+      .mockImplementationOnce(async (project_path) => {
+        const meta = await read_meta(project_path);
+        checking.resolve();
+        await resume.promise;
+        return meta;
+      });
+    const start = service.start();
+    try {
+      await checking.promise;
+      expect(runtime_gate.get_snapshot().owner).toBe("remote_workspace");
+      await expect(runtime_gate.run_project_write(() => undefined)).rejects.toMatchObject({
+        code: "runtime.busy",
+      });
+      const closing = service.dispose();
+      const rejected = expect(start).rejects.toMatchObject({ code: "runtime.disposed" });
+      resume.resolve();
+      await rejected;
+      await closing;
+      expect(runtime_gate.get_snapshot().owner).toBeNull();
+      expect(service.get_snapshot().status).toBe("idle");
+      expect(read_workspace).not.toHaveBeenCalled();
+    } finally {
+      resume.resolve();
+      await Promise.allSettled([start]);
+      await service.dispose();
+      await database.close();
+    }
+  });
+
   it("只上传工程中已完成的本地译文，不采用站点旧译", async () => {
     const fixture = await create_fixture({
       workspace: workspace(1),
@@ -260,6 +413,30 @@ describe("RemoteWorkspaceSubmissionService", () => {
         chapters: [{ state: "uploaded", ready: 2, missing: 0, message: null }],
       });
     } finally {
+      await fixture.database.close();
+    }
+  });
+
+  it("工作区首次读取遇到无效令牌时，续期后才开始逐章上传", async () => {
+    const refresh = vi.fn(async () => true);
+    const fixture = await create_fixture({
+      workspace: workspace(1),
+      tasks: [task()],
+      refresh_credentials: refresh,
+    });
+    try {
+      fixture.read_workspace.mockRejectedValueOnce(
+        new AppError("remote.auth_rejected", {
+          public_details: { status: 401, reason: "invalid_token" },
+        }),
+      );
+      await fixture.service.start();
+      await wait_for_status(fixture.service, "completed");
+      expect(refresh).toHaveBeenCalledExactlyOnceWith("https://n.novelia.cc");
+      expect(fixture.read_workspace).toHaveBeenCalledTimes(2);
+      expect(fixture.write_chapter_translation).toHaveBeenCalledOnce();
+    } finally {
+      await fixture.service.dispose();
       await fixture.database.close();
     }
   });

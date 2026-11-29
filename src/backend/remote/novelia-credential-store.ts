@@ -2,11 +2,15 @@ import type { AppPathService } from "../app/app-path-service";
 import { JsonTool } from "../../shared/utils/json-tool";
 import { NativeFs, default_native_fs } from "../../native/native-fs";
 import { AppError } from "../../shared/error/app-error";
-import { normalize_novel_origin } from "./novelia-source";
+import { MAX_NOVELIA_TOKEN_LENGTH } from "../../shared/novelia-access-token";
+import {
+  normalize_novel_origin,
+  normalize_novelia_clear_origin,
+  type NoveliaCredentialClearScope,
+} from "../../shared/novelia-origin";
 
 const AUTH_DIRECTORY = "auth";
 const AUTH_FILE_NAME = "novelia.json";
-const MAX_TOKEN_LENGTH = 8192;
 
 export type NoveliaCredentialSource = "bridge" | "manual" | "login";
 const CREDENTIAL_SOURCES: readonly NoveliaCredentialSource[] = ["bridge", "manual", "login"];
@@ -37,6 +41,11 @@ interface StoredAuthFile {
   origins: Record<string, StoredCredential>;
 }
 
+export interface NoveliaRefreshCandidate extends StoredCredential {
+  readonly origin: string;
+  readonly revision: number;
+}
+
 export interface NoveliaCredentialStoreOptions {
   paths: Pick<AppPathService, "get_user_data_path">;
   native_fs?: NativeFs;
@@ -49,6 +58,8 @@ export interface NoveliaCredentialStoreOptions {
 export class NoveliaCredentialStore {
   private readonly paths: NoveliaCredentialStoreOptions["paths"];
   private readonly native_fs: NativeFs;
+  private readonly origin_revisions = new Map<string, number>();
+  private revision = 0;
 
   public constructor(options: NoveliaCredentialStoreOptions) {
     this.paths = options.paths;
@@ -67,6 +78,34 @@ export class NoveliaCredentialStore {
     const credential = this.read_file().origins[normalized];
     if (credential === undefined) return null;
     return { token: credential.token, cookie: credential.cookie };
+  }
+
+  /** 续期回包只能更新发起时读到的那份登录凭据。 */
+  public read_refresh_candidate(origin: string): NoveliaRefreshCandidate | null {
+    const credential = this.read_file().origins[origin];
+    if (credential?.source !== "login") return null;
+    return { ...credential, origin, revision: this.origin_revisions.get(origin) ?? 0 };
+  }
+
+  public apply_refresh(
+    expected: NoveliaRefreshCandidate,
+    update: { raw_token: string; cookie: string } | "unauthorized",
+  ): boolean {
+    const { origin } = expected;
+    const current = this.read_refresh_candidate(origin);
+    if (
+      current === null ||
+      current.revision !== expected.revision ||
+      current.token !== expected.token ||
+      current.cookie !== expected.cookie ||
+      current.updated_at !== expected.updated_at ||
+      current.expired !== expected.expired
+    )
+      return false;
+    // 同一存储实例内无异步间隔；跨进程仍没有原子比较与写入保证。
+    if (update === "unauthorized") this.mark_expired(origin, true);
+    else this.save_token({ origin, source: "login", ...update });
+    return true;
   }
 
   /** 手动导入、桥接推送与登录续期共用的唯一写入口；cookie 仅登录链路提供。 */
@@ -95,6 +134,7 @@ export class NoveliaCredentialStore {
     };
     file.origins[origin] = credential;
     this.write_file(file);
+    this.origin_revisions.set(origin, ++this.revision);
     return to_status(origin, credential);
   }
 
@@ -109,21 +149,26 @@ export class NoveliaCredentialStore {
     if (credential === undefined || credential.expired === expired) return;
     file.origins[normalized] = { ...credential, expired };
     this.write_file(file);
+    this.origin_revisions.set(normalized, ++this.revision);
   }
 
-  /** 省略 origin 时清空全部站点凭据；返回清除后的状态列表。 */
-  public clear(origin?: string): NoveliaCredentialStatus[] {
+  /** 内部调用也必须显式给出范围，不允许省略站点等同清除全部。 */
+  public clear(request: NoveliaCredentialClearScope): NoveliaCredentialStatus[] {
     const file = this.read_file();
-    if (origin === undefined) {
+    let cleared: string[];
+    if (request.scope === "all") {
+      cleared = Object.keys(file.origins);
       file.origins = {};
     } else {
-      const normalized = normalize_novel_origin(origin);
+      const normalized = normalize_novelia_clear_origin(request.origin);
       if (normalized === null) {
         throw new AppError("request.validation_failed", { public_details: { field: "origin" } });
       }
+      cleared = [normalized];
       delete file.origins[normalized];
     }
     this.write_file(file);
+    for (const key of cleared) this.origin_revisions.set(key, ++this.revision);
     return this.list();
   }
 
@@ -196,37 +241,6 @@ function to_status(origin: string, credential: StoredCredential): NoveliaCredent
   };
 }
 
-export interface NoveliaTokenPayload {
-  sub: string;
-  iat: number; // 签发时间（秒），续期冷却的判定依据
-  exp: number; // 过期时间（秒），仅用于状态显示
-}
-
-/**
- * 只解码 JWT payload 用于调度与状态显示，不验证签名；
- * 解析失败或缺少关键字段时返回 null，调用方按无载荷处理。
- */
-export function decode_novelia_token_payload(token: string): NoveliaTokenPayload | null {
-  const parts = token.split(".");
-  if (parts.length !== 3) return null;
-  try {
-    const parsed: unknown = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8"));
-    if (!is_record(parsed)) return null;
-    const iat = read_seconds(parsed["iat"]);
-    const exp = read_seconds(parsed["exp"]);
-    if (iat === null || exp === null || typeof parsed["sub"] !== "string" || parsed["sub"] === "") {
-      return null;
-    }
-    return { sub: parsed["sub"], iat, exp };
-  } catch {
-    return null;
-  }
-}
-
-function read_seconds(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
-}
-
 /**
  * 接受原始 JWT、`Bearer` 前缀、auth-v2 JSON、旧 auth.profile 结构与常见 Cookie 串。
  * 任何输入都只保留 token 本体，不接受空白或超长内容。
@@ -262,7 +276,7 @@ export function extract_novelia_token(raw: string, depth = 0): string | null {
     }
   }
   value = value.replace(/^bearer\s+/iu, "").trim();
-  if (value === "" || value.length > MAX_TOKEN_LENGTH || /\s/u.test(value)) return null;
+  if (value === "" || value.length > MAX_NOVELIA_TOKEN_LENGTH || /\s/u.test(value)) return null;
   return value;
 }
 

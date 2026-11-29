@@ -8,10 +8,13 @@ import type { JsonValue } from "../../domain/json";
 import { AppError } from "../../shared/error/app-error";
 import { ProjectDatabase } from "../database/database-operations";
 import { EpubAst, is_epub_content_item } from "../file/epub/epub-ast";
-import type {
-  RemoteAssetReplaceOptions,
-  RemoteAssetReplaceRequest,
-  RemoteSourceBindOptions,
+import { create_pdf_execution } from "../file/pdf/test-support";
+import { GameDirectoryOperations } from "../file/shared/game/game-directory-operations";
+import {
+  ProjectContentService,
+  type RemoteAssetReplaceOptions,
+  type RemoteAssetReplaceRequest,
+  type RemoteSourceBindOptions,
 } from "../project/project-content-service";
 import {
   create_volume_epub_fixture,
@@ -21,6 +24,8 @@ import {
 import { read_zip_fixture, write_zip } from "../../test/zip-fixture";
 import type { ProjectFileLock } from "../project/project-file-lock";
 import { ProjectSessionState } from "../project/project-session-state";
+import { ProjectWriteStore } from "../project/project-write-store";
+import { RuntimeOperationGate } from "../runtime-operation-gate";
 import type { NoveliaClient, RemoteNovelDownload, RemoteWorkspace } from "./novelia-client";
 import { NovelSourceService, type RemoteAssetWriter } from "./novel-source-service";
 import { parse_novel_url, sha256_text, type RemoteNovelRef } from "./novelia-source";
@@ -88,6 +93,8 @@ async function create_test_epub(): Promise<Buffer> {
 interface Fixture {
   service: NovelSourceService;
   database: ProjectDatabase;
+  session_state: ProjectSessionState;
+  runtime_gate: RuntimeOperationGate;
   snapshots: RemoteSnapshotStore;
   writer: {
     requests: RemoteAssetReplaceRequest[];
@@ -127,12 +134,14 @@ async function create_fixture(options: {
   download_title?: string;
   read_workspace?: (ref: RemoteNovelRef) => Promise<RemoteWorkspace>;
   refresh_credentials?: (origin: string) => Promise<boolean>;
+  real_writer?: boolean;
 }): Promise<Fixture> {
   const database = new ProjectDatabase("1.0.0");
   const lg_path = path.join(temp_dir, `${options.name ?? "demo"}.lg`);
   await database.create_project(lg_path, "demo");
   const session_state = new ProjectSessionState();
   await session_state.mark_loaded(lg_path);
+  const runtime_gate = new RuntimeOperationGate();
   const paths = {
     get_user_data_path: (...parts: string[]) => path.join(temp_dir, "userdata", ...parts),
   };
@@ -177,37 +186,50 @@ async function create_fixture(options: {
       return await action();
     },
   };
+  const test_writer: RemoteAssetWriter = {
+    replace_remote_asset: async (request, replace_options) => {
+      writer.requests.push(request);
+      writer.replace_options.push(replace_options);
+      return { accepted: true as const, changes: [] };
+    },
+    bind_remote_source: async (request, bind_options) => {
+      request.writeSnapshot?.(request.expectedProject.projectPath);
+      writer.bind_requests.push(request.binding);
+      writer.bind_options.push(bind_options);
+      if (options.fail_bind === true) {
+        throw new Error("bind failed");
+      }
+      await database.transaction(lg_path, (database_writer) => {
+        database_writer.set_meta(
+          lg_path,
+          REMOTE_SOURCE_META_KEY,
+          request.binding as unknown as JsonValue,
+        );
+      });
+      if (options.fail_bind === "committed") {
+        throw new AppError("data.committed_sync_failed");
+      }
+      return { accepted: true as const, changes: [] };
+    },
+  };
+  const writer_port =
+    options.real_writer === true
+      ? new ProjectContentService(
+          new GameDirectoryOperations(),
+          database,
+          runtime_gate,
+          session_state,
+          new ProjectWriteStore(database, () => {}, null),
+          create_pdf_execution(),
+        )
+      : test_writer;
   const service = new NovelSourceService({
     paths,
     database,
     session_state,
     client: client as unknown as NoveliaClient,
     snapshots,
-    writer: {
-      replace_remote_asset: async (request, options) => {
-        writer.requests.push(request);
-        writer.replace_options.push(options);
-        return { accepted: true as const, changes: [] };
-      },
-      bind_remote_source: async (request, bind_options) => {
-        writer.bind_requests.push(request.binding);
-        writer.bind_options.push(bind_options);
-        if (options.fail_bind === true) {
-          throw new Error("bind failed");
-        }
-        await database.transaction(lg_path, (database_writer) => {
-          database_writer.set_meta(
-            lg_path,
-            REMOTE_SOURCE_META_KEY,
-            request.binding as unknown as JsonValue,
-          );
-        });
-        if (options.fail_bind === "committed") {
-          throw new AppError("data.committed_sync_failed");
-        }
-        return { accepted: true as const, changes: [] };
-      },
-    } satisfies RemoteAssetWriter,
+    writer: writer_port,
     project_lock: lock as unknown as ProjectFileLock,
     ...(options.refresh_credentials === undefined
       ? {}
@@ -261,7 +283,7 @@ async function create_fixture(options: {
       database_writer.set_meta(lg_path, REMOTE_SOURCE_META_KEY, binding as unknown as JsonValue);
     }
   });
-  return { service, database, snapshots, writer, client, lg_path };
+  return { service, database, session_state, runtime_gate, snapshots, writer, client, lg_path };
 }
 
 /** 文库分卷夹具体：一个已翻译章节，段落带站点双语标记。 */
@@ -1181,7 +1203,10 @@ describe("NovelSourceService", () => {
       refresh_credentials,
       read_workspace: async () => {
         workspace_attempts += 1;
-        if (workspace_attempts === 1) throw new AppError("remote.auth_rejected");
+        if (workspace_attempts === 1)
+          throw new AppError("remote.auth_rejected", {
+            public_details: { status: 401, reason: "invalid_token" },
+          });
         return create_workspace(2);
       },
     });
@@ -1205,7 +1230,10 @@ describe("NovelSourceService", () => {
       refresh_credentials,
       on_download: async () => {
         download_attempts += 1;
-        if (download_attempts === 1) throw new AppError("remote.auth_rejected");
+        if (download_attempts === 1)
+          throw new AppError("remote.auth_rejected", {
+            public_details: { status: 401, reason: "invalid_token" },
+          });
       },
     });
     try {
@@ -1341,7 +1369,7 @@ describe("NovelSourceService", () => {
     const read_asset_items = vi.spyOn(fixture.database, "get_items_by_file_path");
     try {
       const preview = await fixture.service.preview_sync();
-      const align = fixture.service.read_align_preview({
+      const align = await fixture.service.read_align_preview({
         stash_id: preview.stash_id,
         chapter_index: 0,
       });
@@ -1372,6 +1400,29 @@ describe("NovelSourceService", () => {
     }
   });
 
+  it("整本同步预览收到无效令牌挑战时只续期并重试一次", async () => {
+    const refresh = vi.fn(async () => true);
+    const fixture = await create_fixture({
+      text: CURRENT_TEXT,
+      remote_text: CURRENT_TEXT,
+      refresh_credentials: refresh,
+    });
+    try {
+      fixture.client.download.mockRejectedValueOnce(
+        new AppError("remote.auth_rejected", {
+          public_details: { status: 401, reason: "invalid_token" },
+        }),
+      );
+      await expect(fixture.service.preview_sync()).resolves.toMatchObject({
+        remote_hash: sha256_text(CURRENT_TEXT),
+      });
+      expect(refresh).toHaveBeenCalledExactlyOnceWith("https://n.novelia.cc");
+      expect(fixture.client.download).toHaveBeenCalledTimes(2);
+    } finally {
+      await fixture.database.close();
+    }
+  });
+
   it("预览保留章级差异，auto 应用写入快照并消费人工覆盖", async () => {
     const remote_text = `${CURRENT_TEXT}\n# 第三章\n第四行`;
     const fixture = await create_fixture({ text: CURRENT_TEXT, remote_text });
@@ -1393,7 +1444,7 @@ describe("NovelSourceService", () => {
         status: "added",
       });
 
-      const align = fixture.service.read_align_preview({
+      const align = await fixture.service.read_align_preview({
         stash_id: preview.stash_id,
         chapter_index: 2,
       });
@@ -1658,7 +1709,7 @@ describe("NovelSourceService", () => {
       expect(fixture.client.download).toHaveBeenCalledWith(expect.anything(), undefined, {
         translations: true,
       });
-      const align = fixture.service.read_align_preview({
+      const align = await fixture.service.read_align_preview({
         stash_id: preview.stash_id,
         chapter_index: 1,
       });
@@ -1680,7 +1731,7 @@ describe("NovelSourceService", () => {
       expect(fixture.client.download).toHaveBeenCalledWith(expect.anything(), undefined, {
         translations: false,
       });
-      const align = fixture.service.read_align_preview({
+      const align = await fixture.service.read_align_preview({
         stash_id: preview.stash_id,
         chapter_index: 1,
       });
@@ -1743,6 +1794,290 @@ describe("NovelSourceService", () => {
       await expect(
         fixture.service.apply_sync_request({ mode: "auto", stash_id: preview.stash_id }),
       ).rejects.toMatchObject({ code: "remote.stash_expired" });
+    } finally {
+      await fixture.database.close();
+    }
+  });
+
+  it("同步等待期间切到修订相同的工程时，不改写任一工程", async () => {
+    const waiting = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let pause = false;
+    const a = await create_fixture({
+      name: "a",
+      text: CURRENT_TEXT,
+      remote_text: `${CURRENT_TEXT}\n# 第三章\n第四行`,
+      real_writer: true,
+      on_project_lock: async () => {
+        if (!pause) return;
+        waiting.resolve();
+        await resume.promise;
+      },
+    });
+    const b = await create_fixture({
+      name: "b",
+      text: CHAPTER_ONE,
+      remote_text: CHAPTER_ONE,
+      binding_url: "https://n.novelia.cc/novel/kakuyomu/54321",
+    });
+    const read_project = async (fixture: Fixture) => {
+      const [asset, items, meta] = await Promise.all([
+        fixture.database.read_asset_content(fixture.lg_path, ASSET_PATH),
+        fixture.database.get_items_by_file_path(fixture.lg_path, ASSET_PATH),
+        fixture.database.get_all_meta(fixture.lg_path),
+      ]);
+      const binding = meta[REMOTE_SOURCE_META_KEY] as RemoteSourceBinding | undefined;
+      return {
+        asset: asset?.toString("utf8"),
+        items: items.map((item) => ({
+          row: item["row"],
+          src: item["src"],
+          dst: item["dst"],
+          status: item["status"],
+        })),
+        binding:
+          binding === undefined
+            ? null
+            : {
+                url: binding.url,
+                asset_path: binding.asset_path,
+                remote_hash: binding.remote_hash,
+                chapter_count: binding.chapter_count,
+              },
+        snapshot: fixture.snapshots.read(fixture.lg_path)?.text ?? null,
+      };
+    };
+    try {
+      const preview = await a.service.preview_sync();
+      expect(await b.service.preview_sync()).toMatchObject({
+        files_revision: preview.files_revision,
+        items_revision: preview.items_revision,
+      });
+      a.snapshots.write(a.lg_path, preview.binding, CURRENT_TEXT);
+      a.snapshots.write(b.lg_path, create_binding(CHAPTER_ONE), CHAPTER_ONE);
+      const before = await Promise.all([read_project(a), read_project(b)]);
+      pause = true;
+      const applied = a.service
+        .apply_sync_request({ mode: "auto", stash_id: preview.stash_id })
+        .then(
+          () => ({ code: "committed" }),
+          (error: unknown) => error,
+        );
+      const reached_write_boundary = await Promise.race([
+        waiting.promise.then(() => true),
+        applied.then(() => false),
+      ]);
+      try {
+        expect(reached_write_boundary).toBe(true);
+        await a.runtime_gate.run_project_write(
+          async () => await a.session_state.mark_loaded(b.lg_path),
+        );
+      } finally {
+        resume.resolve();
+      }
+      expect({
+        result: await applied,
+        projects: await Promise.all([read_project(a), read_project(b)]),
+      }).toMatchObject({ result: { code: "remote.stash_expired" }, projects: before });
+    } finally {
+      await a.database.close();
+      await b.database.close();
+    }
+  });
+
+  it("补绑定等下载时切到另一个工程，不写入任何绑定或快照", async () => {
+    const downloading = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const a = await create_fixture({
+      name: "a",
+      text: CURRENT_TEXT,
+      remote_text: CURRENT_TEXT,
+      bound: false,
+      real_writer: true,
+      on_download: async () => {
+        downloading.resolve();
+        await resume.promise;
+      },
+    });
+    const b = await create_fixture({
+      name: "b",
+      text: CURRENT_TEXT,
+      remote_text: CURRENT_TEXT,
+      bound: false,
+    });
+    const snapshot_write = vi.spyOn(a.snapshots, "write");
+    const snapshot_clear = vi.spyOn(a.snapshots, "clear");
+    try {
+      const binding = a.service.bind_existing(NOVEL_URL).catch((error: unknown) => error);
+      try {
+        expect(
+          await Promise.race([downloading.promise.then(() => true), binding.then(() => false)]),
+        ).toBe(true);
+        await a.runtime_gate.run_project_write(
+          async () => await a.session_state.mark_loaded(b.lg_path),
+        );
+      } finally {
+        resume.resolve();
+      }
+      expect(await binding).toMatchObject({
+        code: "remote.binding_changed",
+        public_details: { reason: "project_changed" },
+      });
+      for (const fixture of [a, b]) {
+        const meta = await fixture.database.get_all_meta(fixture.lg_path);
+        expect(meta[REMOTE_SOURCE_META_KEY]).toBeUndefined();
+        expect(fixture.snapshots.read(fixture.lg_path)).toBeNull();
+      }
+      expect(snapshot_write).not.toHaveBeenCalled();
+      expect(snapshot_clear).not.toHaveBeenCalled();
+    } finally {
+      await a.database.close();
+      await b.database.close();
+    }
+  });
+
+  it("同一路径卸载重开后，旧预览既不能读行对照也不能提交", async () => {
+    const fixture = await create_fixture({
+      text: CURRENT_TEXT,
+      remote_text: CURRENT_TEXT,
+      real_writer: true,
+    });
+    try {
+      const { stash_id } = await fixture.service.preview_sync();
+      await fixture.runtime_gate.run_project_write(async () => {
+        await fixture.session_state.clear();
+        await fixture.session_state.mark_loaded(fixture.lg_path);
+      });
+
+      const outcomes = await Promise.allSettled([
+        fixture.service.read_align_preview({ stash_id, chapter_index: 0 }),
+        fixture.service.apply_sync_request({ stash_id, mode: "auto" }),
+      ]);
+      expect(outcomes).toMatchObject([
+        { status: "rejected", reason: { code: "remote.stash_expired" } },
+        { status: "rejected", reason: { code: "remote.stash_expired" } },
+      ]);
+      expect(fixture.snapshots.read(fixture.lg_path)).toBeNull();
+    } finally {
+      await fixture.database.close();
+    }
+  });
+
+  it("切换工程后，迟到的旧下载不能覆盖新工程的预览", async () => {
+    const downloading = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let first = true;
+    const a = await create_fixture({
+      name: "a",
+      text: CURRENT_TEXT,
+      remote_text: CURRENT_TEXT,
+      on_download: async () => {
+        if (!first) return;
+        first = false;
+        downloading.resolve();
+        await resume.promise;
+      },
+    });
+    const b = await create_fixture({
+      name: "b",
+      text: CURRENT_TEXT,
+      remote_text: CURRENT_TEXT,
+      binding_url: "https://n.novelia.cc/novel/kakuyomu/54321",
+    });
+    try {
+      const pending = a.service.preview_sync().catch((error: unknown) => error);
+      try {
+        expect(
+          await Promise.race([downloading.promise.then(() => true), pending.then(() => false)]),
+        ).toBe(true);
+        await a.runtime_gate.run_project_write(
+          async () => await a.session_state.mark_loaded(b.lg_path),
+        );
+        const preview_b = await a.service.preview_sync();
+        expect(preview_b.binding.novel_id).toBe("54321");
+        resume.resolve();
+        expect(await pending).toMatchObject({
+          code: "remote.stash_expired",
+          public_details: { reason: "project_changed" },
+        });
+        await expect(
+          a.service.read_align_preview({ stash_id: preview_b.stash_id, chapter_index: 0 }),
+        ).resolves.toMatchObject({ stash_id: preview_b.stash_id });
+      } finally {
+        resume.resolve();
+        await pending;
+      }
+    } finally {
+      await a.database.close();
+      await b.database.close();
+    }
+  });
+
+  it.each(["binding_changed", "target_language_changed"] as const)(
+    "同步预览不能应用到变更后的工程事实（%s）",
+    async (reason) => {
+      const fixture = await create_fixture({
+        text: CURRENT_TEXT,
+        remote_text: CURRENT_TEXT,
+        real_writer: true,
+      });
+      try {
+        const { stash_id, files_revision, items_revision } = await fixture.service.preview_sync();
+        const next_url = "https://n.novelia.cc/novel/kakuyomu/54321";
+        if (reason === "binding_changed") {
+          await expect(fixture.service.rebind_existing(next_url)).resolves.toMatchObject({
+            changed: true,
+          });
+        } else {
+          await fixture.database.transaction(fixture.lg_path, (writer) => {
+            writer.set_meta(fixture.lg_path, "target_language", "EN");
+          });
+        }
+        const meta = await fixture.database.get_all_meta(fixture.lg_path);
+        expect(meta["project_runtime_revision.files"] ?? 0).toBe(files_revision);
+        expect(meta["project_runtime_revision.items"] ?? 0).toBe(items_revision);
+
+        await expect(
+          fixture.service.apply_sync_request({ stash_id, mode: "auto" }),
+        ).rejects.toMatchObject({
+          code: "remote.alignment_stale",
+          public_details: { reason },
+        });
+        await expect(
+          fixture.service.read_align_preview({ stash_id, chapter_index: 0 }),
+        ).rejects.toMatchObject({ code: "remote.stash_expired" });
+        expect(await fixture.database.get_all_meta(fixture.lg_path)).toEqual(meta);
+        expect(fixture.snapshots.read(fixture.lg_path)).toBeNull();
+      } finally {
+        await fixture.database.close();
+      }
+    },
+  );
+
+  it("同步快照失败时保留已提交原文，并且旧预览不能重放", async () => {
+    const remote_text = `${CURRENT_TEXT}\n# 第三章\n第四行`;
+    const fixture = await create_fixture({ text: CURRENT_TEXT, remote_text, real_writer: true });
+    try {
+      const { stash_id } = await fixture.service.preview_sync();
+      vi.spyOn(fixture.snapshots, "write").mockImplementationOnce(() => {
+        throw new Error("snapshot failed");
+      });
+      const request = { stash_id, mode: "auto" };
+      await expect(fixture.service.apply_sync_request(request)).rejects.toMatchObject({
+        code: "data.committed_sync_failed",
+        public_details: { committed: true, action: "write_remote_snapshot" },
+      });
+      expect(
+        (await fixture.database.read_asset_content(fixture.lg_path, ASSET_PATH))?.toString("utf8"),
+      ).toBe(remote_text);
+      const committed = await fixture.database.get_all_meta(fixture.lg_path);
+      expect(committed[REMOTE_SOURCE_META_KEY]).toMatchObject({
+        remote_hash: sha256_text(remote_text),
+      });
+      await expect(fixture.service.apply_sync_request(request)).rejects.toMatchObject({
+        code: "remote.stash_expired",
+      });
+      expect(await fixture.database.get_all_meta(fixture.lg_path)).toEqual(committed);
     } finally {
       await fixture.database.close();
     }

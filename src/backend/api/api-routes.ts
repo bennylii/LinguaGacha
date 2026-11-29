@@ -119,8 +119,8 @@ export function register_api_routes(context: ApiRouteContext): void {
   context.postJson("/api/remote/novel/sync/preview", async () => ({
     preview: (await remote.sources.preview_sync()) as unknown as JsonValue,
   }));
-  context.postJson("/api/remote/novel/align/preview", (body) => ({
-    preview: remote.sources.read_align_preview(body) as unknown as JsonValue,
+  context.postJson("/api/remote/novel/align/preview", async (body) => ({
+    preview: (await remote.sources.read_align_preview(body)) as unknown as JsonValue,
   }));
   context.postJson("/api/remote/novel/sync", async (body) => ({
     result: (await remote.sources.apply_sync_request(body)) as unknown as JsonValue,
@@ -152,8 +152,8 @@ export function register_api_routes(context: ApiRouteContext): void {
   context.postJson("/api/remote/auth/import", (body) => ({
     auth: remote.auth.import(body) as unknown as JsonValue,
   }));
-  context.postJson("/api/remote/auth/clear", (body) => ({
-    auth: remote.auth.clear(body) as unknown as JsonValue,
+  context.postJson("/api/remote/auth/clear", async (body) => ({
+    auth: (await remote.auth.clear(body)) as unknown as JsonValue,
   }));
   context.postJson("/api/remote/auth/bridge", async (body) => {
     const enabled = body["enabled"];
