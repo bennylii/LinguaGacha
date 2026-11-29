@@ -269,11 +269,14 @@ export class AgentChatView {
     let root: string | null = null;
     for (const record of this.branch_records()) {
       const input = this.read_input(record);
-      if (input?.delivery !== "round") continue;
-      root = input.roundId;
-      if (input.roundId === roundId) return root;
+      if (input?.delivery === "round") root = input.roundId;
+      if (
+        input?.roundId === roundId &&
+        (input.delivery === "round" || input.delivery === "auto_continue")
+      )
+        return root;
     }
-    return root;
+    return null;
   }
 
   /**

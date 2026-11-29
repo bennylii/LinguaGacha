@@ -594,6 +594,8 @@ export class ProjectWriteStore {
     projectPath: string;
     source: "agent_workspace_apply";
     batch: AgentWorkspaceIntentBatch;
+    verifyItems?: { ids: readonly number[]; verify: (items: readonly JsonRecord[]) => void };
+    onItemsCommitted?: (items: AgentWorkspaceWriteOutcome["itemChanges"]) => void;
   }): Promise<{
     applied: AgentWorkspaceAppliedSummary;
     rejected: AgentWorkspaceRejectedChange[];
@@ -610,6 +612,14 @@ export class ProjectWriteStore {
         source: request.source,
         updatedSections: [],
         prepare: (revision_context) => {
+          // 校对确认的完整范围和实际写入共用事务，避免审批期间的外部修改越过检查。
+          const verification = request.verifyItems;
+          if (verification !== undefined)
+            verification.verify(
+              revision_context.database.get_items_by_ids(request.projectPath, [
+                ...verification.ids,
+              ]),
+            );
           const outcome = this.resolve_agent_workspace_changes(
             revision_context.database,
             request,
@@ -637,6 +647,7 @@ export class ProjectWriteStore {
       {
         onCommitted: (change) => {
           revisions = change.sectionRevisions;
+          if (actual !== null) request.onItemsCommitted?.(actual.itemChanges);
         },
       },
     );

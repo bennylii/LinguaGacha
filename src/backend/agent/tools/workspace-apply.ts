@@ -18,7 +18,12 @@ export type AgentWorkspaceApprovalPort = {
 
 /** 按本批审批模式提交准备好的变更，等待审批和服务回执。 */
 export function create_agent_workspace_apply_tool(options: {
-  workspace: Pick<AgentWorkspacePort, "apply_workspace">;
+  workspace: {
+    apply_workspace: (
+      approval: Parameters<AgentWorkspacePort["apply_workspace"]>[0],
+      signal: AbortSignal | undefined,
+    ) => ReturnType<AgentWorkspacePort["apply_workspace"]>;
+  };
   approval: AgentWorkspaceApprovalPort;
 }): ToolRegistration {
   return define_agent_tool({
@@ -59,6 +64,7 @@ export function create_agent_workspace_apply_tool(options: {
           : async (summary) => {
               await options.approval.wait_for_decision(tool_call_id, summary, signal);
             },
+        signal,
       );
       return agent_tool_result(result);
     },

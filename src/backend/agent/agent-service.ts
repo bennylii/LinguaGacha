@@ -38,6 +38,12 @@ import {
   read_agent_auto_continue_policy,
 } from "./agent-auto-continue";
 import { judge_agent_task_completion, type AgentCompletionVerdict } from "./agent-completion-judge";
+import {
+  AGENT_PROOFREADING_SCOPE_LIMIT,
+  AgentProofreadingProgress,
+  type ProofreadingVerdict,
+} from "./agent-proofreading-progress";
+import { create_agent_proofreading_progress_tool } from "./tools/proofreading-progress";
 
 import { resolve_app_locale } from "../../domain/app-language";
 import { is_json_record, type JsonRecord } from "../../domain/json";
@@ -147,6 +153,15 @@ import { AgentRuntimeLog, type AgentStopReason, type AgentLogStatus } from "./ag
 
 const AGENT_TOKEN_SPEED_PUBLISH_INTERVAL_MS = 250;
 const AGENT_TOKEN_SPEED_DECIMAL_PLACES = 2;
+const PROOFREADING_TOOLS = new Set([
+  "read_skill",
+  "workspace_run",
+  "workspace_apply",
+  "ask_user",
+  "proofreading_progress",
+  "proofreading_progress_start",
+  "proofreading_progress_record",
+]);
 
 type AgentServicePaths = Pick<
   AppPathService,
@@ -159,7 +174,7 @@ type AgentServicePaths = Pick<
 >;
 
 type AgentServiceOptions = {
-  database: Pick<ProjectDatabase, "open_agent_store">;
+  database: Pick<ProjectDatabase, "open_agent_store" | "get_items_by_ids">;
   auth?: ChatGPTAuthService;
   skills: Pick<AgentSkillsService, "get_current" | "subscribe" | "refresh">;
   catalog: PiModelCatalogReader;
@@ -215,6 +230,19 @@ type FailedAgentRound = Extract<
   { kind: "user_message"; delivery: "round" | "auto_continue" }
 >;
 
+type ProofreadingBinding = {
+  chat: AgentChat; // 每次工程激活或存储故障重开都生成新实例。
+  branch: AgentChat["state"]["activeConversationId"];
+  root: string;
+  execution: AgentExecution;
+  project: string;
+  projectRevision: number;
+  progress: AgentProofreadingProgress;
+  confirmed: boolean;
+  notice: string | null;
+};
+type ContinueProposal = { round_id: string; root_id: string; review?: ProofreadingBinding };
+
 /** 启动时加载的基础提示词和会话种子。 */
 type LoadedAgentResources = Readonly<{
   baseSystemPrompt: string;
@@ -263,12 +291,14 @@ export class AgentService {
   private auto_resume_timer: ReturnType<typeof setTimeout> | null = null; // 只存在于当前进程，工程切换或退出即失效
   private auto_resume_snapshot: AgentAutoResumeSnapshot | null = null;
   private auto_continue_snapshot: AgentAutoContinueSnapshot | null = null;
+  private next_input_settled: Promise<void> = Promise.resolve(); // 入队和成功轮次的下一步选择共用受理边界。
   private chat_id = "inactive"; // 无工程时的快照身份，激活后采用持久化身份
   private readonly database: AgentServiceOptions["database"];
   private store: AgentChatStorage | null = null; // 工程连接的使用权覆盖 SDK 与上传收尾
   private chat: AgentChat | null = null;
   private model_config: Model | null = null; // 当前主模型配置供批量翻译跟随解析
   private execution: AgentExecution | null = null; // 唯一活动执行，旧会话收尾依原执行身份释放租约
+  private proofreading: ProofreadingBinding | null = null;
   private readonly input_commands = new Map<
     string,
     { kind: AgentInputCommandKind; request: JsonRecord; work: Promise<AgentInputCommandAck> }
@@ -502,7 +532,11 @@ export class AgentService {
       pendingDecision: this.decisions.read_pending(),
       skills: this.get_skill_snapshot(),
       inputQueue: (chat?.queue ?? new AgentInputQueue()).read_snapshot(this.can_send_now()),
-      doing: chat?.state.doing ?? null,
+      doing:
+        this.proofreading?.chat === chat &&
+        this.proofreading.branch === chat?.state.activeConversationId
+          ? (this.proofreading.notice ?? chat?.state.doing ?? null)
+          : (chat?.state.doing ?? null),
       context: structuredClone(chat?.context ?? { tokens: null, compactable: false, limits: null }),
       usage: { ...(chat?.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }) },
       tokenSpeed: structuredClone(this.token_speed_snapshot),
@@ -658,21 +692,48 @@ export class AgentService {
   /** 运行中入队，空闲时占用租约并完成模型与附件预检。 */
   public async send_message(request: JsonRecord): Promise<AgentCommandAck> {
     const chat = await this.command_chat(request["chatId"] ?? this.chat_id);
-    this.assert_queue_available();
-    this.session_state.require_loaded_project_path();
     const message = this.read_message(request);
-    if (
-      this.execution !== null &&
-      this.execution.phase !== "preparing" &&
-      this.read_fields().state === "running"
-    ) {
-      await chat.change_queue((queue) => queue.enqueue(message), read_input_command_id(request));
-      return this.ack();
+    const command_id = read_input_command_id(request);
+    for (;;) {
+      const selected = await this.with_next_input(async () => {
+        this.assert_queue_available();
+        this.session_state.require_loaded_project_path();
+        if (this.chat !== chat) throw new AppErrors.AppError("runtime.cancelled");
+        const current = this.execution;
+        if (current?.phase === "finishing" && !current.controller.signal.aborted) {
+          // 无下一条的决定已经生效；等旧租约释放后把输入作为新轮次受理，而非滞留在队列。
+          return { kind: "wait", settlement: current.settlement! } as const;
+        }
+        if (
+          current !== null &&
+          current.phase !== "preparing" &&
+          this.read_fields().state === "running"
+        ) {
+          await chat.change_queue((queue) => queue.enqueue(message), command_id);
+          return { kind: "queued" } as const;
+        }
+        if (chat.queue.is_paused) throw agent_queue_validation_error("agent_continue_required");
+        this.require_resources();
+        return { kind: "start", execution: this.begin_execution(command_id) } as const;
+      });
+      if (selected.kind === "queued") return this.ack();
+      if (selected.kind === "start") {
+        return this.accept(selected.execution, () =>
+          this.accept_round(selected.execution, message),
+        );
+      }
+      await selected.settlement.catch(() => undefined); // 旧执行自行报告结算错误，新输入重新校验身份。
     }
-    if (chat.queue.is_paused) throw agent_queue_validation_error("agent_continue_required");
-    this.require_resources();
-    const execution = this.begin_execution(read_input_command_id(request));
-    return this.accept(execution, () => this.accept_round(execution, message));
+  }
+
+  /** 仅串行受理与选择，不持锁等待模型、停止或旧执行结算。 */
+  private with_next_input<T>(operation: () => Promise<T>): Promise<T> {
+    const pending = this.next_input_settled.then(operation);
+    this.next_input_settled = pending.then(
+      () => undefined,
+      () => undefined,
+    );
+    return pending;
   }
   /** 编辑只作用于尚未发送的草稿，附件身份在服务边界解析。 */
   public async update_queued_message(request: JsonRecord): Promise<AgentCommandAck> {
@@ -708,7 +769,11 @@ export class AgentService {
     const item = chat.queue.read(id);
     if (this.execution !== null) {
       const execution = this.execution;
-      if (!chat.can_steer || execution.acceptance !== null)
+      if (
+        !chat.can_steer ||
+        execution.acceptance !== null ||
+        this.bound_proofreading(chat, execution) !== null
+      )
         throw new AppErrors.AppError("runtime.busy");
       await chat.change_queue((queue) => queue.begin_send(id));
       return this.accept(
@@ -750,10 +815,26 @@ export class AgentService {
         entry.kind === "user_message" &&
         (entry.delivery === "round" || entry.delivery === "auto_continue"),
     );
-    const failed_round =
+    let failed_round =
       round?.kind === "user_message" && is_round_header(round) && round.status === "error"
         ? round
         : null;
+    if (failed_round !== null) {
+      const root = chat.view.find_round_root(failed_round.id);
+      const review = this.proofreading;
+      // 历史只用于拒绝旧校对恢复，不用于重建进度或授权；用户队列仍可作为新任务发送。
+      if (
+        root !== null &&
+        !(review?.root === root && this.owns_proofreading(review)) &&
+        chat.entries.some(
+          (entry) =>
+            entry.kind === "tool_call" &&
+            entry.roundId === root &&
+            entry.toolName === "proofreading_progress_start",
+        )
+      )
+        failed_round = null;
+    }
     const message = read_agent_continue_message(request, this.resolve_file);
     if (!chat.queue.has_items && failed_round === null)
       throw agent_queue_validation_error("agent_continue_unavailable");
@@ -1055,6 +1136,8 @@ export class AgentService {
       try {
         await execution.cancellation;
         if (!chat.sealed) await chat.flush();
+        const review = this.bound_proofreading(chat, execution);
+        if (review !== null) this.publish_proofreading_summary(chat, review);
       } catch (error) {
         errors.push(error);
       } finally {
@@ -1103,6 +1186,7 @@ export class AgentService {
     prepared: PreparedAgentMessage,
     queuedId?: string,
   ): ReturnType<AgentChat["submit"]> {
+    this.proofreading = null; // 普通输入开启新任务链，FIFO 与修订也不继承旧范围。
     execution.phase = "running";
     execution.translationStopped = false;
     this.token_speed.reset();
@@ -1165,7 +1249,10 @@ export class AgentService {
         await chat.change_queue((queue) => queue.pause());
         // 轮次失败即结算，本轮不再有进行中的判定或自动继续。
         this.cancel_auto_continue();
-        if (failure instanceof AgentModelError && failure.retryable) {
+        if (this.bound_proofreading(chat, execution) !== null) {
+          // 账本模式只调度成功轮次；已发单元由用户显式恢复，不能被失败重试定时器重放。
+          this.cancel_auto_resume();
+        } else if (failure instanceof AgentModelError && failure.retryable) {
           this.schedule_auto_resume(chat, execution.roundId);
         } else if (failure instanceof AgentCompactionError) {
           // 压缩失败同样续跑：重试轮次会重新触发阻塞压缩；上限独立固定，避免摘要无界消耗额度。
@@ -1177,21 +1264,31 @@ export class AgentService {
         break;
       }
       this.cancel_auto_resume();
-      const next = chat.queue.read_next();
+      let next = await this.with_next_input(() => this.reserve_next_queued_input(chat, execution));
       if (next === null) {
-        // 轮次成功收口且没有排队输入时，判定任务是否真的做完；未做完由后端发出继续。
-        const continued = await this.auto_continue_after_round(chat, execution);
-        if (continued === null) break;
-        accepted = continued;
-        continue;
+        // 等待判定时允许用户入队；判定只给建议，返回后重查队列、设置与执行身份。
+        const proposal = await this.judge_after_round(chat, execution);
+        const selected = await this.with_next_input(async () => {
+          const queued = await this.reserve_next_queued_input(chat, execution);
+          if (queued !== null) return { queued };
+          const continued =
+            proposal === null ? null : await this.submit_auto_continue(chat, execution, proposal);
+          if (continued === null) execution.phase = "finishing";
+          return { continued };
+        });
+        if (selected.continued !== undefined && selected.continued !== null) {
+          accepted = selected.continued;
+          continue;
+        }
+        next = selected.queued ?? null;
       }
-      execution.phase = "preparing";
-      await chat.change_queue((queue) => queue.begin_send(next.id));
+      if (next === null) break;
       try {
         await this.update_model(chat, execution);
         const prepared = await this.prepare_message(next);
         this.assert_execution(execution);
         accepted = await this.submit_round(chat, execution, next, prepared, next.id);
+        continue;
       } catch (error) {
         if (chat.sealed) await chat.close();
         else
@@ -1204,6 +1301,33 @@ export class AgentService {
         break;
       }
     }
+  }
+
+  /** 选择与占用在同一队列事务完成，删除、重排或暂停不能插在两者之间。 */
+  private async reserve_next_queued_input(chat: AgentChat, execution: AgentExecution) {
+    if (!this.can_schedule_next_input(chat, execution) || chat.queue.read_next() === null)
+      return null;
+    const next = await chat.change_queue((queue) => {
+      if (!this.can_schedule_next_input(chat, execution)) return null;
+      const current = queue.read_next();
+      if (current !== null) queue.begin_send(current.id);
+      return current;
+    });
+    if (next !== null) {
+      this.cancel_auto_continue();
+      execution.phase = "preparing";
+    }
+    return next;
+  }
+
+  private can_schedule_next_input(chat: AgentChat, execution: AgentExecution): boolean {
+    return (
+      this.chat === chat &&
+      this.execution === execution &&
+      !this.disposed &&
+      !chat.sealed &&
+      !execution.controller.signal.aborted
+    );
   }
   /**
    * 只对可重试的模型故障与上下文压缩失败安排外层自动重试，并按轮次累计次数。
@@ -1338,33 +1462,51 @@ export class AgentService {
     if (publish) this.publish_snapshot();
   }
 
-  /**
-   * 轮次成功收口且队列已空时判定任务是否真的做完。
-   * 判定为未完成时用隐藏继续输入让同一轮次接着做；判定不可用时按已完成处理。
-   */
-  private async auto_continue_after_round(
+  /** 判定只提出建议，不受理输入；等待期间仍可接收用户消息。 */
+  private async judge_after_round(
     chat: AgentChat,
     execution: AgentExecution,
-  ): Promise<Awaited<ReturnType<AgentChat["submit"]>> | null> {
+  ): Promise<ContinueProposal | null> {
     const round_id = execution.roundId;
-    if (round_id === null || this.disposed || chat.sealed) return null;
-    if (execution.controller.signal.aborted) return null;
+    if (round_id === null || !this.can_schedule_next_input(chat, execution)) return null;
     const policy = read_agent_auto_continue_policy(this.settings.read_setting());
     const root_id = chat.view.find_round_root(round_id) ?? round_id;
     const used = chat.view.count_chain_inputs(root_id, "auto_continue");
+    const review = this.bound_proofreading(chat, execution);
+    if (review !== null) {
+      this.cancel_auto_continue();
+      if (!this.owns_proofreading(review)) return null;
+      if (review.confirmed) {
+        try {
+          await this.verify_proofreading(review);
+        } catch (error) {
+          if (!this.can_schedule_next_input(chat, execution)) return null;
+          chat.log.report_failure("cleanup", error);
+        }
+      }
+      if (!this.can_schedule_next_input(chat, execution) || !this.owns_proofreading(review))
+        return null;
+      const continuing =
+        review.confirmed &&
+        review.progress.after_round() &&
+        policy.enabled &&
+        !is_agent_auto_continue_exhausted(policy, used);
+      this.publish_proofreading_summary(chat, review);
+      return continuing ? { round_id, root_id: review.root, review } : null;
+    }
     if (!policy.enabled || is_agent_auto_continue_exhausted(policy, used)) {
       // 不再判定时清掉上一轮留下的“正在继续”状态。
       this.cancel_auto_continue();
       return null;
     }
-    // 判定指令缺失时该功能不可用，按已完成收口。
+    // 判定指令缺失时不发起判定。
     const judge_prompt = this.require_resources().completionJudgePrompt;
     if (judge_prompt === null) {
       this.cancel_auto_continue();
       return null;
     }
     const task = this.read_agent_round_task(chat, root_id);
-    const answer = this.read_agent_last_answer(chat);
+    const answer = this.read_agent_last_answer(chat, round_id);
     if (task === "" && answer === "") {
       this.cancel_auto_continue();
       return null;
@@ -1373,35 +1515,73 @@ export class AgentService {
     this.auto_continue_snapshot = { roundId: round_id, attempt, phase: "judging" };
     this.publish_snapshot();
     const verdict = await this.run_completion_judge(execution, judge_prompt, task, answer);
-    if (verdict.completed || execution.controller.signal.aborted) {
-      this.cancel_auto_continue();
+    this.cancel_auto_continue();
+    return verdict.completed === false ? { round_id, root_id } : null;
+  }
+
+  /** 队列为空且受理条件仍成立时，才提交可见的「继续」；不重放提交。 */
+  private async submit_auto_continue(
+    chat: AgentChat,
+    execution: AgentExecution,
+    proposal: ContinueProposal,
+  ): Promise<Awaited<ReturnType<AgentChat["submit"]>> | null> {
+    if (execution.roundId !== proposal.round_id || !this.can_schedule_next_input(chat, execution))
       return null;
-    }
+    const used = chat.view.count_chain_inputs(proposal.root_id, "auto_continue");
+    const permitted = (): boolean => {
+      const policy = read_agent_auto_continue_policy(this.settings.read_setting());
+      return policy.enabled && !is_agent_auto_continue_exhausted(policy, used);
+    };
+    if (
+      !permitted() ||
+      (proposal.review !== undefined &&
+        this.bound_proofreading(chat, execution) !== proposal.review)
+    )
+      return null;
     // 判定为未完成：新建一个可见的自动继续轮次，显示为用户发送“继续”。
+    const withdrawn = new AppErrors.AppError("runtime.cancelled");
+    let accepted: Awaited<ReturnType<AgentChat["submit"]>>;
     try {
       const text = this.read_continue_text();
-      const accepted = await chat.submit(
+      accepted = await chat.submit(
         { text, attachments: [] },
         { text, images: [] },
         execution,
         "auto_continue",
+        null,
+        undefined,
+        () => {
+          if (
+            !this.can_schedule_next_input(chat, execution) ||
+            !permitted() ||
+            (proposal.review !== undefined && !this.owns_proofreading(proposal.review))
+          )
+            throw withdrawn;
+        },
       );
-      this.auto_continue_snapshot = {
-        roundId: accepted.input.roundId,
-        attempt,
-        phase: "continuing",
-      };
-      this.publish_snapshot();
-      return accepted;
     } catch (error) {
-      // 提交失败不消耗次数，当前轮次保持成功。
-      this.cancel_auto_continue();
-      chat.log.report_failure("cleanup", error);
+      if (chat.sealed) throw error; // 交给 finish_execution 等待故障会话退出。
+      if (error !== withdrawn && !is_agent_cancellation(error, execution.controller.signal))
+        chat.log.report_failure("cleanup", error);
       return null;
     }
+    if (this.can_schedule_next_input(chat, execution)) {
+      this.auto_continue_snapshot = {
+        roundId: accepted.input.roundId,
+        attempt: used + 1,
+        phase: "continuing",
+      };
+      try {
+        this.publish_snapshot();
+      } catch (error) {
+        // 发布异常不能丢弃已经受理的输入或提前释放租约。
+        chat.log.report_failure("cleanup", error);
+      }
+    }
+    return accepted;
   }
 
-  /** 判定线程独立于公开时间线：独立模型集合、内存存储与只读工具集。 */
+  /** 判定线程隔离模型与历史，无脚本、工作区及其写入权限。 */
   private async run_completion_judge(
     execution: AgentExecution,
     judge_prompt: string,
@@ -1422,9 +1602,7 @@ export class AgentService {
         model: resolved.model,
         thinkingLevel: resolved.thinkingLevel,
         lease: execution.lease,
-        tools: this.create_judge_tools(),
         systemPrompt: judge_prompt,
-        skillsPrompt: format_agent_skills_for_system_prompt(this.skills.get_current()),
         log: new AgentRuntimeLog(this.log_manager, `${this.chat_id}:judge`),
         cwd: this.paths.get_app_root(),
         task,
@@ -1432,26 +1610,15 @@ export class AgentService {
         signal: execution.controller.signal,
       });
     } catch (error) {
-      // 判定失败退化为已完成，判定不得让轮次停不下来。
+      if (execution.controller.signal.aborted) return { completed: null, reason: "判定已取消。" };
       this.log_manager.append({
         level: "warning",
         source: "agent",
-        content: "完成度判定失败，按已完成处理。",
+        content: "完成度判定失败，未自动继续。",
         error: error,
       });
-      return { completed: true, reason: "判定线程失败，按已完成处理。" };
+      return { completed: null, reason: "判定线程失败。" };
     }
-  }
-
-  /** 判定线程只读工程事实：不提供提交、提问与批量翻译工具。 */
-  private create_judge_tools() {
-    return [
-      create_agent_workspace_run_tool({
-        run: (script, signal) => this.workspace.run(script, signal),
-        refresh_skills: () => this.skills.refresh(),
-      }),
-      create_agent_read_skill_tool(() => this.skills.get_current(), this.paths),
-    ];
   }
 
   /** 取消判定只清公开快照；判定线程随主执行中止。 */
@@ -1470,8 +1637,10 @@ export class AgentService {
   }
 
   /** 判定输入取最后一条助手答复正文，思考过程不进入判定。 */
-  private read_agent_last_answer(chat: AgentChat): string {
-    const answer = chat.entries.findLast((entry) => entry.kind === "assistant_message");
+  private read_agent_last_answer(chat: AgentChat, round_id: string): string {
+    const answer = chat.entries.findLast(
+      (entry) => entry.kind === "assistant_message" && entry.roundId === round_id,
+    );
     if (answer?.kind !== "assistant_message") return "";
     return answer.parts
       .filter((part) => part.kind === "text")
@@ -1520,6 +1689,15 @@ export class AgentService {
       models,
       seed: resources.chatSeed,
       tools: this.create_tools(),
+      beforeTool: (name) => {
+        const active = this.execution;
+        if (active === null || this.chat === null) return;
+        const review = this.bound_proofreading(this.chat, active);
+        if (review === null) return;
+        if (!this.owns_proofreading(review)) throw new AppErrors.AppError("runtime.cancelled");
+        if (!PROOFREADING_TOOLS.has(name))
+          throw new AgentToolError({ code: "proofreading_tool_unavailable" });
+      },
       continueText: () => this.read_continue_text(),
       systemPrompt: () => {
         const override = this.settings.read_setting().agent_personality;
@@ -1580,8 +1758,20 @@ export class AgentService {
         }
       }),
       create_agent_ask_user_tool({
-        wait_for_answer: (id, question, signal) =>
-          this.decisions.wait_for_question(id, question, signal),
+        wait_for_answer: async (id, question, signal) => {
+          const review =
+            this.execution === null || this.chat === null
+              ? null
+              : this.bound_proofreading(this.chat, this.execution);
+          const answer = await this.decisions.wait_for_question(id, question, signal);
+          if (answer.outcome !== "selected") review?.progress.stop("declined");
+          return answer;
+        },
+      }),
+      ...create_agent_proofreading_progress_tool({
+        start: (ids, id, signal) => this.start_proofreading(ids, id, signal),
+        read: (action, signal) => this.read_proofreading(action, signal),
+        record: (id, verdict, signal) => this.record_proofreading(id, verdict, signal),
       }),
       create_agent_workspace_run_tool({
         run: (script, signal) => {
@@ -1599,7 +1789,9 @@ export class AgentService {
         refresh_skills: () => this.skills.refresh(),
       }),
       create_agent_workspace_apply_tool({
-        workspace: this.workspace,
+        workspace: {
+          apply_workspace: (approval, signal) => this.apply_agent_workspace(approval, signal),
+        },
         approval: this.workspace_approval_port(),
       }),
       create_agent_read_skill_tool(() => this.skills.get_current(), this.paths),
@@ -1890,7 +2082,8 @@ export class AgentService {
       !this.decisions.has_pending &&
       (this.execution === null
         ? this.runtime_gate.get_snapshot().owner === null
-        : this.chat?.can_steer === true)
+        : this.chat?.can_steer === true &&
+          this.bound_proofreading(this.chat, this.execution) === null)
     );
   }
   /** 旧执行只释放自己的租约，当前身份匹配时才清空会话运行态。 */
@@ -1994,6 +2187,7 @@ export class AgentService {
     const store = this.store;
     if (execution !== null) this.cancel_execution(chat, execution, reason, null);
     this.chat = null;
+    this.proofreading = null;
     this.images.clear();
     this.workspace.cancel_uploads();
     this.workspace.invalidate_links();
@@ -2022,6 +2216,237 @@ export class AgentService {
       this.chat_id = "inactive";
       await store?.close();
     }
+  }
+
+  /** 异步准备结束后复核执行身份与取消状态，阻断迟到写入。 */
+  private bound_proofreading(
+    chat: AgentChat,
+    execution: AgentExecution,
+  ): ProofreadingBinding | null {
+    const review = this.proofreading;
+    return review !== null &&
+      chat === review.chat &&
+      (execution === review.execution ||
+        (execution.roundId !== null &&
+          chat.view.find_round_root(execution.roundId) === review.root))
+      ? review
+      : null;
+  }
+
+  private owns_proofreading(review: ProofreadingBinding): boolean {
+    return (
+      this.proofreading === review &&
+      this.chat === review.chat &&
+      review.chat.state.activeConversationId === review.branch &&
+      this.session_state.revision === review.projectRevision
+    );
+  }
+
+  private require_proofreading(
+    signal: AbortSignal | undefined,
+    confirming = false,
+  ): ProofreadingBinding {
+    signal?.throwIfAborted();
+    const review = this.bound_proofreading(this.require_chat(), this.require_execution());
+    if (review === null || !this.owns_proofreading(review) || (!review.confirmed && !confirming))
+      throw new AgentToolError({ code: "proofreading_progress_unavailable" });
+    return review;
+  }
+
+  private async start_proofreading(
+    ids: number[],
+    callId: string,
+    signal: AbortSignal | undefined,
+  ): Promise<JsonRecord> {
+    signal?.throwIfAborted();
+    const chat = this.require_chat();
+    const execution = this.require_execution();
+    const root = execution.roundId;
+    const branch = chat.state.activeConversationId;
+    const project = this.session_state.require_loaded_project_path();
+    const projectRevision = this.session_state.revision;
+    if (
+      root === null ||
+      branch === null ||
+      chat.view.find_round_root(root) !== root ||
+      this.bound_proofreading(chat, execution) !== null ||
+      ids.length === 0 ||
+      ids.length > AGENT_PROOFREADING_SCOPE_LIMIT ||
+      new Set(ids).size !== ids.length ||
+      ids.some((id) => !Number.isSafeInteger(id) || id <= 0)
+    )
+      throw new AgentToolError({ code: "proofreading_scope_invalid" });
+    const progress = new AgentProofreadingProgress(ids);
+    const review: ProofreadingBinding = {
+      chat,
+      branch,
+      project,
+      projectRevision,
+      root,
+      execution,
+      progress,
+      confirmed: false,
+      notice: null,
+    };
+    this.proofreading = review;
+    try {
+      progress.freeze(await this.database.get_items_by_ids(project, [...progress.ids]));
+    } catch (error) {
+      progress.stop("drift");
+      throw error;
+    }
+    this.require_proofreading(signal, true);
+    const locale = resolve_app_locale(this.settings.read_setting()["app_language"]);
+    const decision = await this.decisions
+      .wait_for_question(
+        callId,
+        {
+          prompt: format_i18n_message(locale, "agent_runtime.proofreading.confirm"),
+          description: progress.ids.join(", "),
+          options: [
+            {
+              id: "decline",
+              label: format_i18n_message(locale, "agent_runtime.proofreading.decline"),
+            },
+            {
+              id: "confirm",
+              label: format_i18n_message(locale, "agent_runtime.proofreading.enable"),
+            },
+          ],
+        },
+        signal,
+      )
+      .catch((error: unknown) => {
+        progress.stop("declined");
+        throw error;
+      });
+    if (this.require_proofreading(signal, true) !== review)
+      throw new AppErrors.AppError("runtime.cancelled");
+    if (decision.outcome !== "selected" || decision.optionId !== "confirm")
+      progress.stop("declined");
+    else {
+      await this.verify_proofreading(review);
+      this.require_proofreading(signal, true);
+      review.confirmed = true;
+    }
+    return {
+      status: review.confirmed && progress.summary().stop_reason === null ? "confirmed" : "stopped",
+      item_ids: [...progress.ids],
+      ...progress.summary(),
+    };
+  }
+
+  private async verify_proofreading(review: ProofreadingBinding): Promise<void> {
+    try {
+      review.progress.verify(
+        await this.database.get_items_by_ids(review.project, [...review.progress.ids]),
+      );
+    } catch (error) {
+      review.progress.stop("drift");
+      throw error;
+    }
+  }
+
+  private async read_proofreading(
+    action: "next" | "status",
+    signal: AbortSignal | undefined,
+  ): Promise<JsonRecord> {
+    const review = this.require_proofreading(signal);
+    await this.verify_proofreading(review);
+    this.require_proofreading(signal);
+    return action === "next" ? review.progress.next() : review.progress.summary();
+  }
+
+  private async record_proofreading(
+    id: number,
+    verdict: ProofreadingVerdict,
+    signal: AbortSignal | undefined,
+  ): Promise<JsonRecord> {
+    const review = this.require_proofreading(signal);
+    await this.verify_proofreading(review);
+    this.require_proofreading(signal);
+    return review.progress.record(id, verdict);
+  }
+
+  private async apply_agent_workspace(
+    approval: Parameters<AgentWorkspacePort["apply_workspace"]>[0],
+    signal: AbortSignal | undefined,
+  ): Promise<JsonRecord> {
+    const execution = this.require_execution();
+    const review = this.bound_proofreading(this.require_chat(), execution);
+    if (review === null) return this.workspace.apply_workspace(approval);
+    this.require_proofreading(signal);
+    const writes_before = review.progress.summary().confirmed_write_count;
+    try {
+      await this.verify_proofreading(review);
+      const result = await this.workspace.apply_workspace(approval, {
+        validate: ({ batch, rejected }) => {
+          if (this.require_proofreading(signal) !== review)
+            throw new AppErrors.AppError("runtime.cancelled");
+          if (rejected.length > 0) throw new AgentToolError({ code: "proofreading_invalid_batch" });
+          review.progress.check_write(batch);
+        },
+        verifyItems: {
+          ids: review.progress.ids,
+          verify: (rows) => {
+            if (this.require_proofreading(signal) !== review)
+              throw new AppErrors.AppError("runtime.cancelled");
+            review.progress.verify(rows);
+            if (review.progress.summary().stop_reason !== null)
+              throw new AgentToolError({ code: "proofreading_progress_unavailable" });
+          },
+        },
+        committed: (changes) => review.progress.commit(changes),
+      });
+      if (
+        result.status === "applied" &&
+        review.progress.summary().confirmed_write_count === writes_before
+      )
+        review.progress.stop("receipt");
+      await this.verify_proofreading(review);
+      if (result.status === "rejected" || result.status === "partial")
+        review.progress.stop("write_blocked");
+      this.require_proofreading(signal);
+      return { ...result, proofreading: review.progress.summary() };
+    } catch (error) {
+      if (AppErrors.is_app_error(error) && error.code === "data.committed_sync_failed") {
+        review.progress.stop("receipt");
+        try {
+          await this.verify_proofreading(review); // 只核对真实写入，绝不重放。
+        } catch (verification) {
+          throw new AggregateError(
+            [error, verification],
+            "Proofreading commit verification failed",
+            { cause: error },
+          );
+        }
+      } else review.progress.stop("write_blocked");
+      throw error;
+    }
+  }
+
+  private publish_proofreading_summary(chat: AgentChat, review: ProofreadingBinding): void {
+    if (this.chat !== chat || !this.owns_proofreading(review)) return;
+    const counts = review.progress.summary();
+    const locale = resolve_app_locale(this.settings.read_setting()["app_language"]);
+    const notice = format_i18n_message(
+      locale,
+      counts.stop_reason === null
+        ? "agent_runtime.proofreading.coverage"
+        : "agent_runtime.proofreading.stopped",
+      {
+        covered: String(counts.covered_count),
+        total: String(counts.scope_count),
+        unresolved: String(counts.unresolved_count),
+        reason: format_i18n_message(
+          locale,
+          `agent_runtime.proofreading.reason.${counts.stop_reason ?? "no_progress"}`,
+        ),
+      },
+    );
+    if (review.notice === notice) return;
+    review.notice = notice;
+    this.publish_snapshot();
   }
 
   /** 异步准备结束后复核执行身份与取消状态，阻断迟到写入。 */
@@ -2077,6 +2502,7 @@ export class AgentService {
     average: number | null,
   ): void {
     if (execution.stop_reason !== null) return;
+    if (chat !== null) this.bound_proofreading(chat, execution)?.progress.stop("declined");
     execution.stop_reason = reason;
     chat?.log.request_stop(reason);
     execution.controller.abort();

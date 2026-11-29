@@ -1119,6 +1119,82 @@ describe("ProjectWriteStore", () => {
     expect(await database.get_rule_text(project_path, "translation_prompt")).toBe("翻译正文");
   });
 
+  it.each(["committed", "sync_failed", "drift"] as const)(
+    "校对范围和提交回执以真实 SQLite 为准：%s",
+    async (scenario) => {
+      const { database, project_path, store } = await create_store(
+        "agent-proofreading",
+        scenario === "sync_failed"
+          ? {
+              onPublish: () => {
+                throw new Error("publish failed");
+              },
+            }
+          : undefined,
+      );
+      await seed_items(database, project_path);
+      const baseline = (await read_items(database, project_path))[0]!;
+      const rows = [1, 2].map((id) =>
+        create_item({
+          ...baseline,
+          id,
+          row: id,
+          src: `原文${id}`,
+          dst: "初始译文",
+          status: "PROCESSED",
+        }),
+      );
+      await database.transaction(project_path, (writer) => writer.set_items(project_path, rows));
+      const first = rows[0]!;
+      const second = rows[1]!;
+      const ids = [first.id!, second.id!];
+      const expected = rows.map((row) => project_agent_workspace_item(row).fp);
+      type Observer = Parameters<ProjectWriteStore["apply_agent_workspace_changes"]>[0];
+      const verify = vi.fn<NonNullable<Observer["verifyItems"]>["verify"]>((actual) => {
+        expect(actual.map((row) => project_agent_workspace_item(row).fp)).toEqual(expected);
+      });
+      const onItemsCommitted = vi.fn<NonNullable<Observer["onItemsCommitted"]>>();
+      const batch = agent_batch({
+        items: [{ line: 1, item_id: ids[0]!, fp: String(expected[0]), update: { dst: "新译文" } }],
+        prompts: [],
+        quality: {},
+      });
+      if (scenario === "drift")
+        await database.transaction(project_path, (writer) =>
+          writer.set_items(project_path, [first, { ...second, dst: "外部修改" }]),
+        );
+      const result = store.apply_agent_workspace_changes({
+        projectPath: project_path,
+        source: "agent_workspace_apply",
+        batch,
+        verifyItems: { ids, verify },
+        onItemsCommitted,
+      });
+      if (scenario === "drift") {
+        await expect(result).rejects.toThrow();
+        expect(verify).toHaveBeenCalledOnce();
+        expect(onItemsCommitted).not.toHaveBeenCalled();
+        expect((await database.get_items_by_ids(project_path, ids))[0]?.dst).toBe("初始译文");
+        return;
+      }
+      if (scenario === "sync_failed")
+        await expect(result).rejects.toMatchObject({ code: "data.committed_sync_failed" });
+      else expect(await result).toMatchObject({ rejected: [] });
+      expect(onItemsCommitted).toHaveBeenCalledExactlyOnceWith([
+        expect.objectContaining({
+          item_id: first.id,
+          patch: { dst: "新译文" },
+          next: expect.objectContaining({ dst: "新译文" }),
+        }),
+      ]);
+      const after = await database.get_items_by_ids(project_path, ids);
+      expect(after[0]?.dst).toBe("新译文");
+      expect(project_agent_workspace_item(onItemsCommitted.mock.calls[0]![0][0]!.next).fp).toBe(
+        project_agent_workspace_item(after[0]!).fp,
+      );
+    },
+  );
+
   /** 每例持有独立数据库与事件记录，并统一登记资源清理。 */
   /** 使用真实事务和发布器，按用例注入提交后故障。 */
   async function create_store(

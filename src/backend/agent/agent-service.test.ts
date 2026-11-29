@@ -212,6 +212,7 @@ const fake_agent_state = vi.hoisted(() => ({
   release_auth: null as (() => void) | null,
   stream_token_size: 10_000,
   stream_tokens_per_second: undefined as number | undefined,
+  scripted_responses: [] as FauxResponseStep[],
 }));
 
 vi.mock("./agent-skills", async (import_original) => ({
@@ -358,6 +359,8 @@ function register_fake_agent_model(model_runtime: MutableModels, config: JsonRec
 
 /** 只描述模型响应，不复制 Agent 的事件协议、工具执行或生命周期。 */
 function create_fake_response(context: TranscriptContext): FauxResponseStep {
+  const scripted = fake_agent_state.scripted_responses.shift();
+  if (scripted !== undefined) return scripted;
   if (fake_agent_state.mode === "length_pending") {
     fake_agent_state.mode = "success";
     return async (_context, options) =>
@@ -829,6 +832,7 @@ describe("AgentService", () => {
     fake_agent_state.release_auth = null;
     fake_agent_state.stream_token_size = 10_000;
     fake_agent_state.stream_tokens_per_second = undefined;
+    fake_agent_state.scripted_responses = [];
     agent_model_registrar.mockReset();
     agent_model_registrar.mockImplementation(register_fake_agent_model);
     agent_completion_judge_fixture.judge.mockReset();
@@ -4344,6 +4348,247 @@ describe("AgentService", () => {
     expect(service.get_snapshot().entries[0]).toMatchObject({ status: "success" });
   });
 
+  const review_tool = (name: string, args: JsonRecord, id: string) =>
+    fauxAssistantMessage(fauxToolCall(name, args, { id }), { stopReason: "toolUse" });
+
+  const review_item = (item_id: number) => ({
+    item_id,
+    src: `原文${item_id}`,
+    dst: `译文${item_id}`,
+    row_number: item_id,
+    file_path: "review.txt",
+    status: "PROCESSED",
+  });
+
+  async function resolve_review(
+    service: AgentService,
+    optionId: "decline" | "confirm",
+    ids: number[],
+  ) {
+    await vi.waitFor(() =>
+      expect(service.get_snapshot().pendingDecision).toMatchObject({
+        kind: "question",
+        question: { description: ids.join(", "), options: [{ id: "decline" }, { id: "confirm" }] },
+      }),
+    );
+    await service.resolve_question({
+      id: service.get_snapshot().pendingDecision!.id,
+      response: { kind: "option", optionId },
+    });
+  }
+
+  it("校对确认默认不启用且展示全部五个 ID，拒绝后不发放、不写入、不回退判定", async () => {
+    const { service, set_auto_continue_settings, read_items, workspace } = await create_service();
+    const ids = Array.from({ length: 5 }, (_, i) => Number.MAX_SAFE_INTEGER - i);
+    read_items.mockReturnValue(ids.map(review_item));
+    set_auto_continue_settings({ agent_auto_continue_enabled: true });
+    fake_agent_state.scripted_responses = [
+      review_tool("proofreading_progress_start", { item_ids: ids }, "review-start"),
+      review_tool("proofreading_progress", { action: "next" }, "review-next"),
+      review_tool("workspace_apply", {}, "review-write"),
+      fauxAssistantMessage("未启用"),
+    ];
+    await service.send_message({ text: "启用这些条目的校对续跑", attachments: [] });
+    await resolve_review(service, "decline", ids);
+    await wait_for_idle(service);
+    expect(read_tool_output(service, "review-start")).toMatchObject({
+      status: "stopped",
+      stop_reason: "declined",
+    });
+    expect(read_tool_output(service, "review-next")).toMatchObject({
+      code: "proofreading_progress_unavailable",
+    });
+    expect(workspace.apply_workspace).not.toHaveBeenCalled();
+    expect(agent_completion_judge_fixture.judge).not.toHaveBeenCalled();
+    expect(service.get_snapshot().doing).toContain("0/5");
+  });
+
+  it("校对只按新增结算续跑，覆盖后不再自动补报告", async () => {
+    const { service, set_auto_continue_settings, read_items } = await create_service();
+    read_items.mockReturnValue([1, 2].map(review_item));
+    set_auto_continue_settings({ agent_auto_continue_enabled: true });
+    fake_agent_state.scripted_responses = [
+      review_tool("proofreading_progress_start", { item_ids: [1, 2] }, "review-start"),
+      review_tool("proofreading_progress", { action: "next" }, "review-next"),
+      review_tool("proofreading_progress_record", { item_id: 1, verdict: "keep" }, "review-first"),
+      fauxAssistantMessage("第一项已审"),
+      review_tool("proofreading_progress", { action: "next" }, "review-next-again"),
+      review_tool(
+        "proofreading_progress_record",
+        { item_id: 2, verdict: "unresolved" },
+        "review-second",
+      ),
+      fauxAssistantMessage("覆盖完成，第二项缺少上下文"),
+    ];
+    await service.send_message({ text: "校对 1 和 2 并自动继续", attachments: [] });
+    await resolve_review(service, "confirm", [1, 2]);
+    await wait_for_idle(service);
+    expect(read_tool_output(service, "review-next")).toMatchObject({ status: "unit", item_id: 1 });
+    expect(read_tool_output(service, "review-next-again")).toMatchObject({
+      status: "unit",
+      item_id: 2,
+    });
+    expect(read_tool_output(service, "review-second")).toMatchObject({
+      covered_count: 2,
+      unresolved_count: 1,
+    });
+    expect(
+      service
+        .get_snapshot()
+        .entries.filter((entry) => entry.kind === "user_message")
+        .map((entry) => entry.delivery),
+    ).toEqual(["round", "auto_continue"]);
+    expect(service.get_snapshot().doing).toContain("2/2");
+    expect(agent_completion_judge_fixture.judge).not.toHaveBeenCalled();
+  });
+
+  it("无结算不续跑，批次汇总不能代替逐条写入回执", async () => {
+    const { service, set_auto_continue_settings, set_approval_mode, read_items, workspace } =
+      await create_service();
+    read_items.mockReturnValue([review_item(1)]);
+    set_auto_continue_settings({ agent_auto_continue_enabled: true });
+    set_approval_mode("auto");
+    fake_agent_state.scripted_responses = [
+      review_tool("proofreading_progress_start", { item_ids: [1] }, "review-start"),
+      review_tool("proofreading_progress", { action: "next" }, "review-next"),
+      review_tool("workspace_apply", {}, "review-write"),
+      review_tool(
+        "proofreading_progress_record",
+        { item_id: 1, verdict: "change" },
+        "review-record",
+      ),
+      fauxAssistantMessage("无法核对写入"),
+    ];
+    await service.send_message({ text: "校对条目 1 并自动继续", attachments: [] });
+    await resolve_review(service, "confirm", [1]);
+    await wait_for_idle(service);
+    expect(workspace.apply_workspace).toHaveBeenCalledOnce();
+    expect(read_tool_output(service, "review-write")).toMatchObject({
+      proofreading: { confirmed_write_count: 0, stop_reason: "receipt" },
+    });
+    expect(read_tool_output(service, "review-record")).toMatchObject({
+      code: "proofreading_progress_unavailable",
+    });
+    expect(agent_completion_judge_fixture.judge).not.toHaveBeenCalled();
+  });
+
+  it("有进展也优先处理用户队列，新任务不能领取原范围", async () => {
+    const { service, set_auto_continue_settings, read_items } = await create_service();
+    read_items.mockReturnValue([1, 2].map(review_item));
+    set_auto_continue_settings({ agent_auto_continue_enabled: true });
+    fake_agent_state.scripted_responses = [
+      review_tool("proofreading_progress_start", { item_ids: [1, 2] }, "review-start"),
+      review_tool("proofreading_progress", { action: "next" }, "review-next"),
+      review_tool("proofreading_progress_record", { item_id: 1, verdict: "keep" }, "review-first"),
+      async (_context, options) =>
+        await wait_for_pending_release(options?.signal, fauxAssistantMessage("第一项已审")),
+      review_tool("proofreading_progress", { action: "next" }, "review-old"),
+      fauxAssistantMessage("已开始新任务"),
+    ];
+    await service.send_message({ text: "校对 1 和 2 并自动继续", attachments: [] });
+    await resolve_review(service, "confirm", [1, 2]);
+    await vi.waitFor(() => expect(fake_agent_state.release_pending).not.toBeNull());
+    await service.send_message({ text: "改做另一个任务", attachments: [] });
+    fake_agent_state.release_pending?.();
+    await wait_for_idle(service);
+    expect(read_tool_output(service, "review-first")).toMatchObject({ covered_count: 1 });
+    expect(read_tool_output(service, "review-old")).toMatchObject({
+      code: "proofreading_progress_unavailable",
+    });
+    expect(
+      service
+        .get_snapshot()
+        .entries.filter((entry) => entry.kind === "user_message")
+        .map((entry) => entry.delivery),
+    ).toEqual(["round", "round"]);
+    expect(agent_completion_judge_fixture.judge).toHaveBeenCalledOnce();
+  });
+
+  it.each(["reject", "partial", "committed_sync_failed"] as const)(
+    "校对写入遇到 %s 后停机，后续工具调用不能重写",
+    async (scenario) => {
+      const { service, read_items, workspace, set_auto_continue_settings } = await create_service();
+      const row = review_item(1);
+      read_items.mockReturnValue([row, review_item(2)]);
+      set_auto_continue_settings({ agent_auto_continue_enabled: true });
+      const apply = vi.mocked(workspace.apply_workspace);
+      if (scenario !== "reject") {
+        apply.mockImplementationOnce(async (approve, observer) => {
+          await approve?.({
+            pages: 0,
+            items: 1,
+            glossary: 0,
+            textPreserve: 0,
+            preReplacement: 0,
+            postReplacement: 0,
+            prompts: 0,
+          });
+          if (scenario === "partial")
+            return { status: "partial", applied: { items: { updated: 1 } } };
+          const current = { ...row, status: "PROCESSED" as const, name_src: null, name_dst: null };
+          const next = { ...current, dst: "新译文" };
+          read_items.mockReturnValue([next, review_item(2)]);
+          observer?.committed([{ item_id: 1, current, next, patch: { dst: next.dst } }]);
+          throw new AppError("data.committed_sync_failed", { public_details: { committed: true } });
+        });
+      }
+      fake_agent_state.scripted_responses = [
+        review_tool("proofreading_progress_start", { item_ids: [1, 2] }, "review-start"),
+        review_tool("proofreading_progress", { action: "next" }, "review-next"),
+        review_tool("workspace_apply", {}, "review-write"),
+        review_tool("proofreading_progress", { action: "next" }, "review-stopped"),
+        fauxAssistantMessage("写入流程停止"),
+      ];
+      await service.send_message({ text: "校对 1 和 2", attachments: [] });
+      await resolve_review(service, "confirm", [1, 2]);
+      await vi.waitFor(() =>
+        expect(service.get_snapshot().pendingDecision?.kind).toBe("write_approval"),
+      );
+      await service.resolve_write_approval({
+        id: service.get_snapshot().pendingDecision!.id,
+        decision: scenario === "reject" ? "reject" : "allow_once",
+      });
+      await wait_for_idle(service);
+      expect(read_tool_output(service, "review-stopped")).toMatchObject({
+        status: "stopped",
+        stop_reason: scenario === "committed_sync_failed" ? "receipt" : "write_blocked",
+        covered_count: 0,
+        confirmed_write_count: scenario === "committed_sync_failed" ? 1 : 0,
+      });
+      if (scenario === "committed_sync_failed")
+        expect(read_tool_output(service, "review-write")).toMatchObject({
+          code: "data.committed_sync_failed",
+          committed: true,
+        });
+      expect(apply).toHaveBeenCalledOnce();
+      expect(agent_completion_judge_fixture.judge).not.toHaveBeenCalled();
+    },
+  );
+
+  it("同路径重新加载取消待确认范围，且不从对话历史恢复", async () => {
+    const { service, session_state, read_items, set_auto_continue_settings } =
+      await create_service();
+    read_items.mockReturnValue([review_item(1)]);
+    set_auto_continue_settings({ agent_auto_continue_enabled: true });
+    fake_agent_state.scripted_responses = [
+      review_tool("proofreading_progress_start", { item_ids: [1] }, "review-start"),
+    ];
+    await service.send_message({ text: "校对条目 1", attachments: [] });
+    await vi.waitFor(() => expect(service.get_snapshot().pendingDecision?.kind).toBe("question"));
+    await session_state.mark_loaded(session_state.require_loaded_project_path());
+    expect(service.get_snapshot().pendingDecision).toBeNull();
+    expect(agent_completion_judge_fixture.judge).not.toHaveBeenCalled();
+    fake_agent_state.scripted_responses = [
+      review_tool("proofreading_progress", { action: "next" }, "review-old"),
+      fauxAssistantMessage("没有已确认范围"),
+    ];
+    await service.send_message({ text: "读取旧进度", attachments: [] });
+    await wait_for_idle(service);
+    expect(read_tool_output(service, "review-old")).toMatchObject({
+      code: "proofreading_progress_unavailable",
+    });
+  });
+
   it("判定为未完成时发出自动继续并开始新轮次", async () => {
     const { service, set_auto_continue_settings } = await create_service();
     set_auto_continue_settings({ agent_auto_continue_enabled: true });
@@ -4427,6 +4672,65 @@ describe("AgentService", () => {
     expect(service.get_snapshot()).toMatchObject({ state: "idle", autoContinue: null });
   });
 
+  it.each([true, false])("判定期间新入队的用户消息优先，原判定 completed=%s", async (completed) => {
+    const { service, set_auto_continue_settings } = await create_service();
+    set_auto_continue_settings({ agent_auto_continue_enabled: true });
+    const judging = Promise.withResolvers<void>();
+    const verdict = Promise.withResolvers<{ completed: boolean; reason: string }>();
+    agent_completion_judge_fixture.judge.mockImplementationOnce(async () => {
+      judging.resolve();
+      return verdict.promise;
+    });
+    try {
+      await service.send_message({ text: "当前任务", attachments: [] });
+      await judging.promise;
+      await service.send_message({ text: "用户的新任务", attachments: [] });
+    } finally {
+      verdict.resolve({ completed, reason: "还有 5 条。" });
+    }
+    await wait_for_idle(service);
+    expect(service.get_snapshot().entries.filter((entry) => entry.kind === "user_message")).toEqual(
+      [
+        expect.objectContaining({ text: "当前任务", delivery: "round", status: "success" }),
+        expect.objectContaining({ text: "用户的新任务", delivery: "round", status: "success" }),
+      ],
+    );
+    expect(service.get_snapshot().inputQueue.items).toEqual([]);
+  });
+
+  it.each(["disable", "lower_limit"] as const)(
+    "判定期间变更设置 %s 阻止在途建议提交",
+    async (change) => {
+      const { service, set_auto_continue_settings } = await create_service();
+      set_auto_continue_settings({ agent_auto_continue_enabled: true });
+      const judging = Promise.withResolvers<void>();
+      const verdict = Promise.withResolvers<{ completed: boolean; reason: string }>();
+      if (change === "lower_limit") {
+        agent_completion_judge_fixture.judge.mockResolvedValueOnce({
+          completed: false,
+          reason: "还有 5 条。",
+        });
+      }
+      agent_completion_judge_fixture.judge.mockImplementationOnce(async () => {
+        judging.resolve();
+        return verdict.promise;
+      });
+      await service.send_message({ text: "正在校对", attachments: [] });
+      await judging.promise;
+      set_auto_continue_settings(
+        change === "disable"
+          ? { agent_auto_continue_enabled: false }
+          : { agent_auto_continue_max_continues: 1 },
+      );
+      verdict.resolve({ completed: false, reason: "还有 4 条。" });
+      await wait_for_idle(service);
+      expect(
+        service.get_snapshot().entries.filter((entry) => entry.kind === "user_message"),
+      ).toHaveLength(change === "disable" ? 1 : 2);
+      expect(service.get_snapshot().autoContinue).toBeNull();
+    },
+  );
+
   it("判定与继续阶段发布 autoContinue 状态", async () => {
     const { service, set_auto_continue_settings } = await create_service();
     set_auto_continue_settings({ agent_auto_continue_enabled: true });
@@ -4441,6 +4745,115 @@ describe("AgentService", () => {
 
     expect(phases).toEqual(["judging"]);
     expect(service.get_snapshot()).toMatchObject({ state: "idle", autoContinue: null });
+  });
+
+  it("自动继续预登记后关闭开关，仍不受理新输入", async () => {
+    const { service, set_auto_continue_settings } = await create_service();
+    set_auto_continue_settings({ agent_auto_continue_enabled: true });
+    const registered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    agent_completion_judge_fixture.judge.mockImplementationOnce(async () => {
+      const chat = service["chat"]!;
+      const change = chat.change.bind(chat);
+      vi.spyOn(chat, "change").mockImplementationOnce(async (update) => {
+        await change(update);
+        registered.resolve();
+        await release.promise;
+      });
+      return { completed: false, reason: "还有工作。" };
+    });
+    try {
+      await service.send_message({ text: "原任务", attachments: [] });
+      await registered.promise;
+      set_auto_continue_settings({ agent_auto_continue_enabled: false });
+    } finally {
+      release.resolve();
+    }
+    await wait_for_idle(service);
+    expect(service.get_snapshot().entries.filter((entry) => entry.kind === "user_message")).toEqual(
+      [expect.objectContaining({ text: "原任务", delivery: "round", status: "success" })],
+    );
+    expect(fake_agent_state.model_call_count).toBe(1);
+  });
+
+  it.each(["SDK 回执", "回执后同步"] as const)(
+    "已受理的自动继续遇到%s故障时沿用原输入，模型结束前不释放租约",
+    async (boundary) => {
+      const { service, runtime_gate, set_auto_continue_settings } = await create_service();
+      set_auto_continue_settings({
+        agent_auto_continue_enabled: true,
+        agent_auto_continue_max_continues: 1,
+      });
+      const fault = new Error(`Continuation failure: ${boundary}`);
+      agent_completion_judge_fixture.judge.mockImplementationOnce(async () => {
+        fake_agent_state.mode = "pending";
+        const chat = service["chat"]!;
+        const conversation = chat["conversation"];
+        const submit = conversation.submit.bind(conversation);
+        vi.spyOn(conversation, "submit").mockImplementationOnce(async (draft, context) => {
+          const submission = await submit(draft, context);
+          if (boundary === "SDK 回执") throw fault;
+          vi.spyOn(chat, "flush").mockRejectedValueOnce(fault);
+          return submission;
+        });
+        return { completed: false, reason: "还有工作。" };
+      });
+      try {
+        await service.send_message({ text: "原任务", attachments: [] });
+        await vi.waitFor(() => expect(fake_agent_state.release_pending).not.toBeNull());
+        await vi.waitFor(() =>
+          expect(service.get_snapshot().autoContinue).toMatchObject({ attempt: 1 }),
+        );
+        expect(runtime_gate.get_snapshot().owner).toBe("agent");
+      } finally {
+        fake_agent_state.release_pending?.();
+      }
+      await wait_for_idle(service);
+      expect(
+        service.get_snapshot().entries.filter((entry) => entry.kind === "user_message"),
+      ).toEqual([
+        expect.objectContaining({ text: "原任务", delivery: "round", status: "success" }),
+        expect.objectContaining({ delivery: "auto_continue", status: "success" }),
+      ]);
+      expect(fake_agent_state.model_call_count).toBe(2);
+      expect(runtime_gate.get_snapshot().owner).toBeNull();
+    },
+  );
+
+  it("无下一项的决定生效后，迟到发送等待结算并开启新轮次", async () => {
+    const { service, runtime_gate } = await create_service();
+    const finishing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const finish = service["finish_execution"].bind(service);
+    vi.spyOn(service, "finish_execution").mockImplementationOnce(
+      async (chat, execution, errors) => {
+        finishing.resolve();
+        await release.promise;
+        return finish(chat, execution, errors);
+      },
+    );
+    await service.send_message({ text: "旧任务", attachments: [] });
+    await finishing.promise;
+    const last = service["next_input_settled"];
+    const late = service.send_message({ text: "迟到的新任务", attachments: [] });
+    try {
+      // 等真实发送抵达串行受理边界，此时仍不能消费新输入。
+      await vi.waitFor(() => expect(service["next_input_settled"]).not.toBe(last));
+      await service["next_input_settled"];
+      expect(runtime_gate.get_snapshot().owner).toBe("agent");
+      expect(service.get_snapshot().inputQueue.items).toEqual([]);
+    } finally {
+      release.resolve();
+    }
+    await late;
+    await wait_for_idle(service);
+    expect(service.get_snapshot().entries.filter((entry) => entry.kind === "user_message")).toEqual(
+      [
+        expect.objectContaining({ text: "旧任务", status: "success" }),
+        expect.objectContaining({ text: "迟到的新任务", delivery: "round", status: "success" }),
+      ],
+    );
+    expect(service.get_snapshot().inputQueue.items).toEqual([]);
   });
 
   it("新用户轮次开始时重置自动继续计数", async () => {
@@ -6097,6 +6510,8 @@ describe("AgentService", () => {
     );
     const connections = new Map<string, NodeSqliteDatabase>();
     const database = {
+      get_items_by_ids: async (_project: string, ids: number[]) =>
+        read_items().filter((item) => ids.includes(Number(item.item_id))),
       open_agent_store: (project: string) => {
         let connection = connections.get(project);
         if (connection === undefined) {

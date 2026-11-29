@@ -225,20 +225,30 @@ export function mergeReviewRecords(progress, records) {
 }
 
 /**
- * 把仍在处理中且没有结论的条目记为未决。
+ * 把已耗尽尝试且仍在处理中的条目记为未决。
  * @param progress 当前进度。
  * @param reason 未决原因。
+ * @param item_ids 本次确认耗尽重试的进行中条目。
  * @returns 新进度。
  */
-export function abandonInProgress(progress, reason) {
+export function abandonInProgress(progress, reason, item_ids = progress.in_progress) {
+  const scope_ids = read_id_list(progress.scope_item_ids);
+  const scope = new Set(scope_ids);
+  const visited = new Set(progress.visited_item_ids ?? []);
+  const selected = new Set(read_id_list(item_ids));
   const unresolved = [...(progress.unresolved ?? [])];
-  for (const item_id of read_id_list(progress.in_progress)) {
+  const in_progress = read_id_list(progress.in_progress);
+  for (const item_id of in_progress) {
+    if (!selected.has(item_id) || !scope.has(item_id) || visited.has(item_id)) continue;
+    if (read_number(progress.attempts?.[String(item_id)]) < MAX_ITEM_ATTEMPTS) continue;
+    visited.add(item_id);
     unresolved.push({ item_id, reason: String(reason ?? ""), missing: "" });
   }
   return {
     ...progress,
+    visited_item_ids: scope_ids.filter((item_id) => visited.has(item_id)),
     unresolved,
-    in_progress: [],
+    in_progress: in_progress.filter((item_id) => !visited.has(item_id)),
     updated_at: new Date().toISOString(),
   };
 }

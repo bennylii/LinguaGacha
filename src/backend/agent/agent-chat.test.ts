@@ -356,6 +356,32 @@ async function talk(chat: AgentChat, text: string) {
   return execution;
 }
 
+it("自动继续未受理时不留下轮次，也不改写此前成功结果", async () => {
+  const { chat, provider } = await create_chat();
+  provider.setResponses([fauxAssistantMessage("首轮答复")]);
+  const execution = await talk(chat, "原任务");
+  chat.execution = execution;
+  const before = structuredClone(chat.entries);
+  const previousRoundId = execution.roundId!;
+  const fault = new Error("SDK declined before admission");
+  vi.spyOn(chat["conversation"], "submit").mockRejectedValueOnce(fault);
+
+  await expect(
+    chat.submit(
+      { text: "继续", attachments: [] },
+      { text: "继续", images: [] },
+      execution,
+      "auto_continue",
+    ),
+  ).rejects.toBe(fault);
+  await chat.stop(execution, null);
+
+  expect(chat.entries).toEqual(before);
+  expect(Object.keys(chat.state.rounds)).toEqual([previousRoundId]);
+  expect(chat.view.count_chain_inputs(previousRoundId, "auto_continue")).toBe(0);
+  expect(provider.state.callCount).toBe(1);
+});
+
 it("失败轮次保存原因摘要，后续成功结算清空", async () => {
   const { chat, provider } = await create_chat();
   provider.setResponses([fauxAssistantMessage("回答"), fauxAssistantMessage("再答")]);

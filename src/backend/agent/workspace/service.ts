@@ -110,6 +110,17 @@ type AgentWorkspaceStoreResult = {
   sectionRevisions: ProjectDataSectionRevisions;
 };
 
+/** 可选的校对约束与逐条回执仅在宿主内传递，不进入工具公开回包。 */
+export type AgentWorkspaceApplyObserver = {
+  validate: (changes: Awaited<ReturnType<typeof prepare_agent_workspace_changes>>) => void;
+  verifyItems: NonNullable<
+    Parameters<ProjectWriteStore["apply_agent_workspace_changes"]>[0]["verifyItems"]
+  >;
+  committed: NonNullable<
+    Parameters<ProjectWriteStore["apply_agent_workspace_changes"]>[0]["onItemsCommitted"]
+  >;
+};
+
 /** WorkspaceService 调用 Node runner 的唯一可取消端口。 */
 export type AgentWorkspaceRunPort = (
   request: AgentWorkspaceRunRequest,
@@ -852,6 +863,7 @@ export class AgentWorkspaceService {
   /** 一次准备真实差异，按需等待审批，再把同一份差异交给跨 section 事务。 */
   public async apply_workspace(
     request_approval?: (summary: AgentPendingWriteSummary) => Promise<void>,
+    observer?: AgentWorkspaceApplyObserver,
   ): Promise<JsonRecord> {
     return await this.exclusive(async () => {
       const active = this.require_active();
@@ -876,6 +888,7 @@ export class AgentWorkspaceService {
           "agent_workspace_apply_prepare_failed",
         );
       }
+      observer?.validate(parsed);
       let preview: ReturnType<typeof resolve_agent_workspace_writes>;
       let all_rejected: AgentWorkspaceRejectedChange[];
       try {
@@ -940,6 +953,7 @@ export class AgentWorkspaceService {
         };
       }
       await request_approval?.(summarize_applied_changes(preview.applied));
+      observer?.validate(parsed); // 审批等待后重新核对任务所有权和已发出的单元。
 
       let write_ack: AgentWorkspaceStoreResult;
       try {
@@ -949,11 +963,25 @@ export class AgentWorkspaceService {
               projectPath: active.projectPath,
               source: "agent_workspace_apply",
               batch: preview.candidates,
+              ...(observer === undefined
+                ? {}
+                : { onItemsCommitted: observer.committed, verifyItems: observer.verifyItems }),
             }),
         );
       } catch (error) {
         if (AppErrors.is_app_error(error) && error.code === "data.committed_sync_failed") {
-          await this.clear_snapshot();
+          try {
+            await this.clear_snapshot();
+          } catch (cleanup) {
+            // 清理失败不能把已提交回执降级成可重试的普通工具故障。
+            throw new AppErrors.AppError(error.code, {
+              cause: new AggregateError([error, cleanup], "Committed workspace cleanup failed", {
+                cause: error,
+              }),
+              public_details: error.public_details,
+              diagnostic_context: error.diagnostic_context,
+            });
+          }
           throw error;
         }
         throw workspace_error_with_action(error, "workspace_apply");

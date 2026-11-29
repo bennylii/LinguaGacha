@@ -100,7 +100,7 @@ export type AgentExecution = {
   stop_reason: AgentStopReason | null; // 执行拥有者在取消前固定来源，迟到收尾沿用该执行
   commandId?: string; // 只关联本次产品命令的首次 SDK 输入，后续自动轮次独立
   roundId: string | null;
-  phase: "preparing" | "running" | "recovering" | "compacting" | "settling";
+  phase: "preparing" | "running" | "recovering" | "compacting" | "settling" | "finishing";
   acceptance: Promise<void> | null;
   settlement: Promise<void> | null;
   cancellation?: Promise<void>; // 重复停止与生命周期关闭等待同一次 SDK 取消
@@ -119,6 +119,7 @@ type ChatOptions = {
   models: MutableModels;
   seed: AgentChatSeed;
   tools: ToolRegistration[];
+  beforeTool?: (name: string) => void;
   systemPrompt: () => string;
   skillsPrompt: () => string;
   continueText: () => string;
@@ -230,6 +231,8 @@ export class AgentChat {
             const execution = chat.execution;
             let result: ToolExecutionResult;
             try {
+              context.abortSignal?.throwIfAborted();
+              options.beforeTool?.(tool.name);
               result = await tool.execute(params, api, context);
             } catch (error) {
               if (is_agent_cancellation(error, context.abortSignal)) {
@@ -704,11 +707,13 @@ export class AgentChat {
     delivery: AgentInputDelivery,
     queuedId: string | null = null,
     commandId: string | undefined = execution.commandId,
+    beforeAdmission?: () => void,
   ): Promise<SubmittedInput> {
     this.assert_usable();
     execution.controller.signal.throwIfAborted();
     const requestId = uuidv7();
     const conversation = this.conversation; // 提交意图与 SDK 调用使用同一分支
+    const previousRoundId = execution.roundId;
     if (delivery === "round" || delivery === "auto_continue") {
       execution.roundId = requestId;
       this.reset_recovery(execution);
@@ -719,53 +724,101 @@ export class AgentChat {
       this.state.activeConversationId === conversation.id
         ? this.tail
         : this.view.conversations.get(conversation.id)!.parent!.at;
-    await this.change((state) => {
-      if (commandId !== undefined) {
-        const command = state.commands[commandId]!;
-        command.requestId = requestId;
-        command.conversationId = conversation.id;
-      }
+    let admitting = false;
+    let accepted: SubmittedInput | undefined;
+    try {
+      await this.change((state) => {
+        if (commandId !== undefined) {
+          const command = state.commands[commandId]!;
+          command.requestId = requestId;
+          command.conversationId = conversation.id;
+        }
+        if (delivery === "round" || delivery === "auto_continue")
+          state.rounds[requestId] = {
+            status: "running",
+            checkpoint,
+            endedAt: null,
+            averageTokensPerSecond: null,
+            failure: null,
+          };
+      });
+      execution.controller.signal.throwIfAborted();
+      beforeAdmission?.(); // 预登记可能等待投影；撤销条件在交给 SDK 前最后复核。
       if (delivery === "round" || delivery === "auto_continue")
-        state.rounds[requestId] = {
-          status: "running",
-          checkpoint,
-          endedAt: null,
-          averageTokensPerSecond: null,
-          failure: null,
-        };
-    });
-    execution.controller.signal.throwIfAborted();
-    if (delivery === "round" || delivery === "auto_continue")
-      this.log.begin_run(
-        execution.roundId,
-        delivery === "auto_continue" ? "continue" : queuedId === null ? "prompt" : "queued",
+        this.log.begin_run(
+          execution.roundId,
+          delivery === "auto_continue" ? "continue" : queuedId === null ? "prompt" : "queued",
+        );
+      admitting = true;
+      const submission = await conversation.submit(
+        {
+          type: "input",
+          content: [{ type: "text", text: prepared.text }, ...prepared.images],
+          requestId,
+          entry: { kind: AGENT_INPUT_ENTRY_KIND, data: input },
+          whenBusy: delivery === "steer" ? "steer" : "reject",
+        },
+        withAbortSignal(execution.controller.signal, BACKGROUND_CONTEXT),
       );
-    const submission = await conversation.submit(
-      {
-        type: "input",
-        content: [{ type: "text", text: prepared.text }, ...prepared.images],
-        requestId,
-        entry: { kind: AGENT_INPUT_ENTRY_KIND, data: input },
-        whenBusy: delivery === "steer" ? "steer" : "reject",
-      },
-      withAbortSignal(execution.controller.signal, BACKGROUND_CONTEXT),
-    );
-    if (commandId !== undefined) {
-      await this.change((state) => accept_input_command(state, commandId, conversation.id));
-      delete execution.commandId;
+      accepted = { submission, input, prepared };
+      if (commandId !== undefined) {
+        await this.change((state) => accept_input_command(state, commandId, conversation.id));
+        delete execution.commandId;
+      }
+      if (delivery === "steer") execution.steer = accepted;
+      this.log.handle_event({
+        type: "message_start",
+        message: {
+          role: "user",
+          content: [{ type: "text", text: prepared.text }, ...prepared.images],
+          timestamp: Date.now(),
+        },
+      });
+      await this.flush();
+      return accepted;
+    } catch (error) {
+      if (delivery !== "auto_continue" || this.sealed) throw error;
+      // 受理和投影不在同一事务。已受理则交给原租约结算，不再次提交。
+      try {
+        if (accepted === undefined && admitting) {
+          const receipt = await this.read_batch(() =>
+            this.options.storage.submissionByRequest(
+              conversation.id,
+              requestId,
+              BACKGROUND_CONTEXT,
+            ),
+          );
+          if (receipt !== undefined) {
+            const submission = await this.harness.submission(receipt.id, BACKGROUND_CONTEXT);
+            if (submission === undefined) throw new Error("Agent submission receipt disappeared");
+            accepted = { submission, input, prepared };
+          }
+        }
+        if (accepted === undefined) {
+          execution.roundId = previousRoundId;
+          await this.change((state) => {
+            delete state.rounds[requestId];
+          });
+        }
+      } catch (cleanup) {
+        const fault = new AggregateError(
+          [error, cleanup],
+          "Agent continuation receipt check failed",
+          {
+            cause: error,
+          },
+        );
+        // 无法核实回执时封闭会话；结束执行前由服务等待 SDK 退出。
+        if (!this.sealed) this.fail_projection(fault);
+        throw fault;
+      }
+      if (accepted !== undefined) {
+        this.log.report_failure("cleanup", error);
+        return accepted;
+      }
+      this.log.finish_run(execution.controller.signal.aborted ? "stopped" : "error", { error });
+      throw error;
     }
-    const accepted = { submission, input, prepared };
-    if (delivery === "steer") execution.steer = accepted;
-    this.log.handle_event({
-      type: "message_start",
-      message: {
-        role: "user",
-        content: [{ type: "text", text: prepared.text }, ...prepared.images],
-        timestamp: Date.now(),
-      },
-    });
-    await this.flush();
-    return accepted;
   }
 
   /** 迟到 Hook 只携带原任务身份，恢复事件不能跨执行或在取消后生效。 */

@@ -30,6 +30,7 @@ import {
 } from "../../shared/project/project-item-update";
 import {
   plan_project_item_changes,
+  type ProjectItemPlannedChange,
   type ProjectItemWriteRecord,
 } from "../../shared/project/project-item-write-planner";
 import type { ProjectItemWriteChange } from "./project-write-request";
@@ -130,7 +131,7 @@ export type AgentWorkspacePromptWrite = Readonly<{
 
 export type AgentWorkspaceWriteResolution = Readonly<{
   pageChanges: PDFPageRecord[];
-  itemChanges: ProjectItemWriteChange[];
+  itemChanges: ProjectItemPlannedChange[];
   qualityChanges: AgentWorkspaceQualityWrite[];
   promptChanges: AgentWorkspacePromptWrite[];
   applied: AgentWorkspaceAppliedSummary;

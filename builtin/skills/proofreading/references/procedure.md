@@ -7,6 +7,18 @@
 - 警告含义按 `translation` 技能的 `references/item-review.md` 的「警告速查」核对。
 - 格式专属检查点按已加载的格式技能执行。
 
+## 后端确认的会话内自动继续
+
+仅在用户明确要求对列出的条目启用校对自动继续时使用。首版只接受 1–5 个具体 `item_id`，不要把文件、区间、默认范围或旧账本自行当作用户批准的条目。先调用 `proofreading_progress_start`；应用会展示全部 ID 单独确认，默认不启用。未获确认或返回 `stopped` 时，不发起工程写入，也不在该任务内退回常规进度文件模式。
+
+- 获得 `confirmed` 后调用 `proofreading_progress`，传入 `action: "next"` 领取一个条目。只审校该条，允许用 `workspace_run` 读取最新快照和上下文；只读查询进度用 `action: "status"`，不会消耗尝试。
+- `unit` 最多发放两次；`exhausted` 只能结算为 `unresolved`。结算 `keep` 或 `unresolved` 不写工程。可在 `work/` 另记理由和缺失事实，但文件不会推进进度。
+- `change` 只为当前条目准备 `dst` 或 `name_dst`，不提交其它字段或对象，仍走现有 `workspace_apply` 审批。实际写入有回执才可用 `proofreading_progress_record` 结算 `change`。`confirm_change` 表示已有写入回执，应结算而非重写；`unchanged` 不是修改回执。
+- 遇到拒绝、漂移、写入回执不明或 `data.committed_sync_failed` 时停止，按收到的事实报告，不重新提交。后端只根据成功轮次新增的已结算条目决定下一轮；无进展、用户队列优先或设置不允许时，不会自动唤起。
+- `covered` 只表示每条都有结论，`unresolved` 仍需列出。当前轮按本文「完成」要求汇报，链接仅指向实际创建的报告，不会为补报告自动开新轮。工程重新加载、分支改变或新任务不继承确认；重启后不能用旧文件恢复自动继续。
+
+以下是未请求此模式时的常规校对流程；不要在已停止的后端确认任务内切换到这里继续写入。
+
 ## 读取工程事实
 
 用一次 `workspace_run` 读取条目、警告与工程元数据：
@@ -34,7 +46,7 @@ const meta = JSON.parse(await readFile(ws.contract.datasets.project_meta.path, '
 
 ## 进度文件
 
-进度文件是唯一的续跑依据，保存在 `work/proofreading-TASK.json`，审校记录保存在 `work/proofreading-TASK.jsonl`。两个文件在每个单元处理后立即写入，不跨轮补写。
+常规校对的作业位置保存在 `work/proofreading-TASK.json`，审校记录保存在 `work/proofreading-TASK.jsonl`。只在确认文件属于当前常规校对任务时读取，不用它证明自动继续授权或事务提交。两个文件在每个单元处理后立即写入，不跨轮补写。
 
 ```js
 import { readFile, writeFile } from 'node:fs/promises';
@@ -53,9 +65,9 @@ await writeFile('work/proofreading-20261020.json', JSON.stringify(progress));
 ```js
 const { nextReviewUnit } = await import(new URL('scripts/review-progress.mjs', base_url).href);
 const progress = JSON.parse(await readFile('work/proofreading-20261020.json', 'utf8'));
-const unit = nextReviewUnit(progress, entries, meta, warnings, { max_items: 50 });
-if (unit.status === 'complete') { /* 覆盖完成，进入交付 */ }
-if (unit.status === 'needs_abandon') { /* 记为未决后继续 */ }
+const { status, unit } = nextReviewUnit(progress, entries, meta, warnings, { max_items: 50 });
+if (status === 'complete') { /* 覆盖完成，进入交付 */ }
+if (status === 'needs_abandon') { /* 记为未决后继续 */ }
 ```
 
 - `unit` 包含条目本身、同文件前后各三条非空原文的邻近语境、关联警告与每条的尝试次数。
@@ -103,7 +115,7 @@ await writeFile(ws.contract.changes.items.updates.path, updates.map(line => JSON
 
 按回执核对实际结果：
 
-- `applied` 或 `unchanged`：对应条目的结论记为 `change` 且 `applied` 为 `true`
+- `applied`：核对对应条目的实际写入后，记为 `change` 且 `applied` 为 `true`；`unchanged` 不表示发生了写入，核对后按实际结论记录
 - `partial` 或 `rejected`：只重做被拒条目，最多 2 次；仍被拒的条目记为 `unresolved`
 - `data.committed_sync_failed`：数据已提交但同步失败，不要重复提交。重新运行脚本读取最新快照核对当前 `dst` 与 `name_dst`：已生效记为 `change`，未生效记为 `unresolved`
 
@@ -136,11 +148,11 @@ const summary = summarizeReviewProgress(progress);
 ```
 
 - 尚有条目未处理时继续取下一单元，不询问用户是否继续
-- `needs_abandon` 表示某条已尝试 2 次仍无结论，把它记为 `unresolved` 后继续：
+- `needs_abandon` 表示 `unit.item_ids` 中的条目已尝试 2 次仍无结论。只将这些条目记为 `unresolved`，计入已覆盖但单独报告；同批其余条目仍待处理：
 
 ```js
 const { abandonInProgress } = await import(new URL('scripts/review-progress.mjs', base_url).href);
-const progress = abandonInProgress(current, '两次尝试后仍缺少决定性事实');
+const progress = abandonInProgress(current, '两次尝试后仍缺少决定性事实', unit.item_ids);
 ```
 
 - 轮次因可重试的模型或传输错误中断时，恢复后的第一件事是重新读取进度文件，优先处理 `in_progress` 中的条目

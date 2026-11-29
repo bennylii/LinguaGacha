@@ -25,6 +25,11 @@ export class ProjectSessionState {
 
   private readonly change_listeners = new Set<ProjectSessionChangeListener>();
 
+  /** 即使重新打开同一路径，旧会话持有的范围也不再有效。 */
+  public get revision(): number {
+    return this.session_revision;
+  }
+
   /**
    * 成功加载或新建工程后更新会话，失败响应不得改写状态。
    */
