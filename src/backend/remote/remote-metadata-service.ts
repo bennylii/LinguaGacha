@@ -447,6 +447,7 @@ export class RemoteMetadataService {
 
   /**
    * 全量 PUT 用站点的凭据挑战区分令牌无效和权限不足；没有挑战的拒绝不重放。
+   * 站点对不具备 Member 权限或账号未满 30 天的写入返回无挑战 401，因此这类 401 与 403 都按权限错误处理。
    */
   private async write_full_metadata_with_auth(
     ref: RemoteNovelRef,

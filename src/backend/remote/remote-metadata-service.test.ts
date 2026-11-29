@@ -667,6 +667,27 @@ describe("RemoteMetadataService", () => {
     expect(result.changed).toBe(true);
   });
 
+  it("网页全量 PUT 首次无挑战 401 直接映射为权限错误", async () => {
+    const fixture = create_service({ refresh_result: true });
+    const initial = await fixture.service.read_metadata();
+    fixture.write_web.mockRejectedValue(
+      new AppError("remote.auth_rejected", { public_details: { status: 401 } }),
+    );
+
+    await expect(
+      fixture.service.update_toc_order({ from: 1, to: 2, expected_revision: initial.revision }),
+    ).rejects.toMatchObject({
+      code: "remote.metadata_forbidden",
+      public_details: {
+        origin: "https://n.novelia.cc",
+        operation: "toc_order",
+        status: 401,
+      },
+    });
+    expect(fixture.refresh).not.toHaveBeenCalled();
+    expect(fixture.write_web).toHaveBeenCalledOnce();
+  });
+
   it("网页全量 PUT 续期后仍被拒绝时映射为权限错误", async () => {
     const fixture = create_service({ refresh_result: true });
     const initial = await fixture.service.read_metadata();
