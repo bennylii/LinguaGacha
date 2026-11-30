@@ -78,6 +78,7 @@ class ProjectDataBlockCache<T extends object> {
  */
 export class CacheManager implements CacheReadPort {
   private readonly database: ProjectDatabase;
+  private readonly native_fs: NativeFs;
   private readonly log_manager: Pick<LogManager, "warning" | "error"> | null; // 恢复失败只记录诊断。
   private project_path = ""; // 空字符串表示当前无 loaded project 缓存。
   private epoch = 0; // 每次完整热机递增，视图缓存用它隔离旧身份。
@@ -123,6 +124,7 @@ export class CacheManager implements CacheReadPort {
     this.database = options.database;
     this.log_manager = options.logManager;
     const native_fs = options.nativeFs ?? default_native_fs;
+    this.native_fs = native_fs;
     this.create_text_reader =
       options.createTextReader ??
       ((projectPath) => new ProjectItemTextReader(projectPath, { nativeFs: native_fs }));
@@ -171,18 +173,19 @@ export class CacheManager implements CacheReadPort {
    * 为当前项目执行完整热机，后续 query 可走内存读取。
    */
   public async warmProject(project_path: string): Promise<void> {
-    await this.rebuild_full_project_cache(project_path);
+    await this.rebuild_full_project_cache(project_path.trim());
   }
 
   /** 仅安装已提交快照，生命周期准备失败时不得调用。 */
   public installProject(project_path: string, snapshot: ProjectDataSnapshot): void {
+    const normalized_path = project_path.trim();
     this.close_text_reader();
     this.paused_read_path = null;
-    this.project_path = project_path;
+    this.project_path = normalized_path;
     this.epoch += 1;
     this.freshness = "recoverable_error"; // 安装中断后，下次读取必须重建全部基础事实。
     this.item_count = snapshot.item_count;
-    this.text_reader = this.create_text_reader(project_path);
+    this.text_reader = this.create_text_reader(normalized_path);
     this.files.replace(snapshot.files);
     this.pdf.replace(snapshot.pdf);
     this.quality.replace(snapshot.quality);
@@ -198,10 +201,11 @@ export class CacheManager implements CacheReadPort {
    * 只清理当前项目，避免迟到卸载事件清除新工程缓存。
    */
   public clearProject(project_path?: string): void {
+    const previous_project_path = this.project_path;
     if (
       project_path !== undefined &&
-      this.project_path !== "" &&
-      this.project_path !== project_path
+      previous_project_path !== "" &&
+      !this.is_same_project_path(previous_project_path, project_path)
     ) {
       return;
     }
@@ -217,16 +221,22 @@ export class CacheManager implements CacheReadPort {
     this.prompts.clear();
     this.languages.clear();
     this.qualityStatistics.clear();
-    this.proofreading.clearProject(project_path);
+    this.proofreading.clearProject(
+      project_path === undefined ? undefined : previous_project_path || project_path.trim(),
+    );
     this.section_revisions = {};
   }
 
   /** 保留公开缓存事实，暂停旧工程的分批读取并撤下长寿命正文句柄。 */
   public async pauseProjectReads(project_path: string): Promise<() => void> {
-    if (this.project_path !== project_path) return () => {};
-    this.paused_read_path = project_path;
+    if (!this.is_same_project_path(this.project_path, project_path)) return () => {};
+    const target_path = this.project_path;
+    this.paused_read_path = target_path;
     const resume = () => {
-      if (this.paused_read_path === project_path) {
+      if (
+        this.paused_read_path !== null &&
+        this.is_same_project_path(this.paused_read_path, target_path)
+      ) {
         this.paused_read_path = null;
       }
     };
@@ -256,7 +266,7 @@ export class CacheManager implements CacheReadPort {
    * 将提交结果应用到缓存，失败时等待数据库重建后报告原始错误。
    */
   public async applyCommittedChange(committed: ProjectCommittedChange): Promise<void> {
-    if (committed.projectPath !== this.project_path) return;
+    if (!this.is_same_project_path(committed.projectPath, this.project_path)) return;
     try {
       if (committed.items !== undefined) this.apply_committed_items(committed.items);
       if (committed.files !== undefined) this.files.replace(committed.files);
@@ -389,8 +399,23 @@ export class CacheManager implements CacheReadPort {
     }
   }
 
+  private is_same_project_path(left: string, right: string): boolean {
+    const normalized_left = left.trim();
+    const normalized_right = right.trim();
+    if (normalized_left === "" || normalized_right === "") {
+      return false;
+    }
+    return (
+      this.native_fs.to_identity_path(normalized_left) ===
+      this.native_fs.to_identity_path(normalized_right)
+    );
+  }
+
   private assert_project_reads_active(project_path: string): void {
-    if (project_path === this.paused_read_path) {
+    if (
+      this.paused_read_path !== null &&
+      this.is_same_project_path(project_path, this.paused_read_path)
+    ) {
       throw new AppError("runtime.cancelled", {
         diagnostic_context: { reason: "project_checkpoint_in_progress" },
       });

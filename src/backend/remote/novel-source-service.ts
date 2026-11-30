@@ -388,13 +388,23 @@ export class NovelSourceService implements RemoteNovelImportPort {
 
   /** 读取当前工程的远端绑定；未加载与未绑定都返回空绑定。 */
   public async read_bound_source(): Promise<RemoteSourceSnapshot> {
-    const project_path = this.session_state.require_loaded_project_path();
+    const session = this.session_state.require_loaded_project_session();
+    const project_path = session.projectPath;
+    const assert_session = () =>
+      this.session_state.assert_can_read_current_session(
+        project_path,
+        session.sessionRevision,
+        "read_bound_source",
+      );
+    assert_session();
     const meta = await this.database.get_all_meta(project_path);
+    assert_session();
     const binding = read_remote_source_binding(meta[REMOTE_SOURCE_META_KEY]);
     if (binding === null) {
       return { binding: null, asset_present: false, snapshot_present: false };
     }
     const assets = await this.database.get_all_asset_records(project_path);
+    assert_session();
     return {
       binding,
       asset_present: assets.some((asset) => asset.path === binding.asset_path),
@@ -450,13 +460,24 @@ export class NovelSourceService implements RemoteNovelImportPort {
    * 只有工程只有一个资产且该资产为 TXT 或 EPUB、正文与站点一致时才提交，避免把不相关的本地译文挂到远端作品上。
    */
   public async bind_existing(url: string, signal?: AbortSignal): Promise<RemoteSourceSnapshot> {
-    const project_path = this.session_state.require_loaded_project_path();
+    const session = this.session_state.require_loaded_project_session();
+    const project_path = session.projectPath;
+    const assert_session = () =>
+      this.session_state.assert_can_read_current_session(
+        project_path,
+        session.sessionRevision,
+        "bind_existing",
+      );
+    assert_session();
     const meta = await this.database.get_all_meta(project_path);
+    assert_session();
     if (read_remote_source_binding(meta[REMOTE_SOURCE_META_KEY]) !== null) {
       throw new AppError("remote.source_already_bound");
     }
     const asset = await this.require_single_remote_asset(project_path);
+    assert_session();
     const current_bytes = await this.database.read_asset_content(project_path, asset.path);
+    assert_session();
     if (current_bytes === null) {
       throw new AppError("remote.source_not_bindable", {
         public_details: { reason: "asset_missing", asset_path: asset.path },
@@ -486,17 +507,21 @@ export class NovelSourceService implements RemoteNovelImportPort {
       synced_at: new Date().toISOString(),
     });
     return await this.project_lock.run(project_path, async () => {
+      assert_session();
       const latest_meta = await this.database.get_all_meta(project_path);
+      assert_session();
       if (read_remote_source_binding(latest_meta[REMOTE_SOURCE_META_KEY]) !== null) {
         throw new AppError("remote.source_already_bound");
       }
       const latest_asset = await this.require_single_remote_asset(project_path);
+      assert_session();
       if (latest_asset.path !== asset.path) {
         throw new AppError("remote.source_not_bindable", {
           public_details: { reason: "asset_changed", asset_path: latest_asset.path },
         });
       }
       const latest_bytes = await this.database.read_asset_content(project_path, asset.path);
+      assert_session();
       const latest_text = latest_bytes === null ? null : latest_bytes.toString("utf8");
       if (latest_text === null || latest_text !== current_text) {
         throw new AppError("remote.source_mismatch", {
@@ -536,8 +561,17 @@ export class NovelSourceService implements RemoteNovelImportPort {
     options: RemoteSourceBindOptions = {},
   ): Promise<RemoteSourceRebindResult> {
     signal?.throwIfAborted();
-    const project_path = this.session_state.require_loaded_project_path();
+    const session = this.session_state.require_loaded_project_session();
+    const project_path = session.projectPath;
+    const assert_session = () =>
+      this.session_state.assert_can_read_current_session(
+        project_path,
+        session.sessionRevision,
+        "rebind_existing",
+      );
+    assert_session();
     const previous = await this.require_binding(project_path);
+    assert_session();
     const ref = parse_novel_ref(url);
     if (ref.url === previous.url) {
       return {
@@ -611,7 +645,9 @@ export class NovelSourceService implements RemoteNovelImportPort {
       this.client.download(ref, signal),
     );
     signal?.throwIfAborted();
+    assert_session();
     const current_bytes = await this.database.read_asset_content(project_path, asset.path);
+    assert_session();
     if (current_bytes === null) {
       throw new AppError("remote.source_not_bound", {
         public_details: { reason: "asset_missing", asset_path: asset.path },
@@ -628,7 +664,9 @@ export class NovelSourceService implements RemoteNovelImportPort {
     });
     return await this.project_lock.run(project_path, async () => {
       signal?.throwIfAborted();
+      assert_session();
       const latest = await this.require_binding(project_path);
+      assert_session();
       if (!same_remote_source_identity(previous, latest)) {
         throw new AppError("remote.binding_changed", {
           public_details: {
@@ -639,6 +677,7 @@ export class NovelSourceService implements RemoteNovelImportPort {
         });
       }
       const latest_assets = await this.database.get_all_asset_records(project_path);
+      assert_session();
       const latest_asset = latest_assets.find((candidate) => candidate.path === asset.path);
       if (latest_asset === undefined || latest_asset.file_type !== "TXT") {
         throw new AppError("remote.source_not_bound", {
@@ -674,20 +713,39 @@ export class NovelSourceService implements RemoteNovelImportPort {
    * 预览只保留一份内存暂存，应用时必须携带同一 stash_id。
    */
   public async preview_sync(signal?: AbortSignal): Promise<RemoteSyncPreview> {
-    const project_path = this.session_state.require_loaded_project_path();
+    const session = this.session_state.require_loaded_project_session();
+    const project_path = session.projectPath;
+    const assert_session = () =>
+      this.session_state.assert_can_read_current_session(
+        project_path,
+        session.sessionRevision,
+        "preview_sync",
+      );
+    assert_session();
     const binding = await this.require_binding(project_path);
+    assert_session();
     const ref = parse_novel_ref(binding.url);
     const meta = await this.database.get_all_meta(project_path);
+    assert_session();
     const include_translations = read_project_language_settings(meta).target_language === "ZH";
     // 文库整本 EPUB 的章节身份来自分卷，必须先按文档级计划比对，不能下载 TXT 导出。
     if (ref.kind === "wenku" && (await this.read_asset_type(project_path, binding)) === "EPUB") {
-      return await this.preview_wenku_epub_sync(project_path, binding, ref, signal);
+      assert_session();
+      return await this.preview_wenku_epub_sync(
+        project_path,
+        session.sessionRevision,
+        binding,
+        ref,
+        signal,
+      );
     }
     const download = await this.client.download(ref, signal, {
       translations: include_translations,
     });
     return await this.project_lock.run(project_path, async () => {
+      assert_session();
       const current = await this.read_remote_context(project_path, binding);
+      assert_session();
       const snapshot = this.read_matching_snapshot(project_path, binding);
       const previous_text = snapshot?.text ?? current.text;
       const normalized =
@@ -755,10 +813,17 @@ export class NovelSourceService implements RemoteNovelImportPort {
    */
   private async preview_wenku_epub_sync(
     project_path: string,
+    session_revision: number,
     binding: RemoteSourceBinding,
     ref: RemoteNovelRef,
     signal: AbortSignal | undefined,
   ): Promise<RemoteSyncPreview> {
+    const assert_session = () =>
+      this.session_state.assert_can_read_current_session(
+        project_path,
+        session_revision,
+        "preview_wenku_epub_sync",
+      );
     const metadata = await this.client.read_metadata(ref, signal);
     const pkg = await build_wenku_epub_package({
       ref,
@@ -768,13 +833,16 @@ export class NovelSourceService implements RemoteNovelImportPort {
     });
     const remote = await read_wenku_epub_remote_package(pkg, pkg.filename);
     return await this.project_lock.run(project_path, async () => {
+      assert_session();
       const current = await this.read_remote_context(project_path, binding);
+      assert_session();
       if (current.asset_type !== "EPUB") {
         throw new AppError("remote.source_not_bound", {
           public_details: { reason: "asset_changed", asset_path: binding.asset_path },
         });
       }
       const meta = await this.database.get_all_meta(project_path);
+      assert_session();
       const map = read_remote_epub_map(meta[REMOTE_EPUB_MAP_META_KEY]);
       if (map === null) {
         throw new AppError("remote.epub_map_missing", {

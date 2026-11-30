@@ -10,6 +10,7 @@ import type { PDFExecution } from "../file/pdf/pdf-worker";
 type Preview = {
   id: string;
   project_path: string;
+  session_revision: number;
   file_path: string;
   page: number;
   content: PreviewContent | null;
@@ -63,6 +64,7 @@ export class ProofreadingPagePreview {
     if (
       this.disposed ||
       this.current !== preview ||
+      !this.session.can_read_current_session(preview.project_path, preview.session_revision) ||
       (content !== undefined && (preview.content !== content || content.controller.signal.aborted))
     )
       throw new AppError("runtime.cancelled");
@@ -70,6 +72,7 @@ export class ProofreadingPagePreview {
 
   /** 两栏共享资产加载；失败只撤销所属内容，下一次请求可以重新加载。 */
   private load_content(preview: Preview, key: string): PreviewContent {
+    this.assert_current(preview);
     const content: PreviewContent = {
       key,
       controller: new AbortController(),
@@ -115,12 +118,18 @@ export class ProofreadingPagePreview {
     ) {
       throw new AppError("request.validation_failed");
     }
-    const project_path = this.session.require_loaded_project_path();
+    const session = this.session.require_loaded_project_session();
+    const project_path = session.projectPath;
     if (request["project_path"] !== project_path) throw new AppError("request.validation_failed");
-    if (this.disposed) throw new AppError("runtime.cancelled");
+    if (
+      this.disposed ||
+      !this.session.can_read_current_session(project_path, session.sessionRevision)
+    )
+      throw new AppError("runtime.cancelled");
     if (
       this.current?.id !== id ||
       this.current.project_path !== project_path ||
+      this.current.session_revision !== session.sessionRevision ||
       this.current.file_path !== file_path ||
       this.current.page !== page_number
     ) {
@@ -128,6 +137,7 @@ export class ProofreadingPagePreview {
       this.current = {
         id,
         project_path,
+        session_revision: session.sessionRevision,
         file_path,
         page: page_number,
         content: null,

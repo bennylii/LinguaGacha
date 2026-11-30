@@ -102,11 +102,22 @@ export class BatchTranslationRuntime {
   /** 累计进度始终读取当前工程已提交的 meta。 */
   public async read_progress(): Promise<BatchTranslationProgress> {
     const state = this.session_state.snapshot();
-    return normalize_batch_translation_progress(
-      state.loaded && state.projectPath !== ""
-        ? (await this.database.get_all_meta(state.projectPath))["translation_extras"]
-        : {},
+    if (!state.loaded || state.projectPath === "") {
+      return normalize_batch_translation_progress({});
+    }
+    const session = this.session_state.require_loaded_project_session();
+    this.session_state.assert_can_read_current_session(
+      session.projectPath,
+      session.sessionRevision,
+      "batch_translation_progress",
     );
+    const meta = await this.database.get_all_meta(session.projectPath);
+    this.session_state.assert_can_read_current_session(
+      session.projectPath,
+      session.sessionRevision,
+      "batch_translation_progress",
+    );
+    return normalize_batch_translation_progress(meta["translation_extras"]);
   }
   /** 本轮计数只在成功提交后推进，供异常收尾恢复已完成结果。 */
   public read_run_progress(): BatchTranslationProgress | undefined {

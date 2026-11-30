@@ -119,11 +119,21 @@ export class RemoteWorkspaceSubmissionService {
   /** 启动前先确认绑定；实际工作区读取与上传在后台执行。 */
   public async start(): Promise<RemoteWorkspaceSnapshot> {
     if (this.running !== null) throw new AppError("runtime.busy");
-    const project_path = this.session_state.require_loaded_project_path();
+    const session = this.session_state.require_loaded_project_session();
+    const project_path = session.projectPath;
+    const assert_session = () =>
+      this.session_state.assert_can_read_current_session(
+        project_path,
+        session.sessionRevision,
+        "remote_workspace_start",
+      );
+    assert_session();
     const meta = await this.database.get_all_meta(project_path);
+    assert_session();
     const binding = read_remote_source_binding(meta[REMOTE_SOURCE_META_KEY]);
     if (binding === null) throw new AppError("remote.source_not_bound");
     const assets = await this.database.get_all_asset_records(project_path);
+    assert_session();
     const asset = assets.find((candidate) => candidate.path === binding.asset_path);
     if (asset === undefined) {
       throw new AppError("remote.source_not_bound", {
@@ -139,6 +149,7 @@ export class RemoteWorkspaceSubmissionService {
         public_details: { asset_path: binding.asset_path },
       });
     }
+    assert_session();
     if (this.running !== null) throw new AppError("runtime.busy");
     const lease = this.runtime_gate.begin_runtime("remote_workspace");
     const controller = new AbortController();

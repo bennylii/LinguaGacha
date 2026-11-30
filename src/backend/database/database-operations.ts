@@ -28,6 +28,46 @@ const SQLITE_AUTO_VACUUM_FULL = 1; // SQLite 的 FULL 物理回收模式。
 const SQLITE_BUSY_TIMEOUT_MS = 5000; // 版本查询与 WAL 配置均受等待上限约束。
 const SQLITE_WAL_SUFFIX = "-wal";
 const PROJECT_FILE_SUFFIXES = ["", SQLITE_WAL_SUFFIX, "-shm"] as const; // 替换和删除同时处理主文件、WAL 与共享索引。
+const WINDOWS_DRIVE_PREFIX = /^[A-Za-z]:$/;
+const WINDOWS_EXTENDED_UNC_PREFIX = /^\\\\\?\\UNC\\/i;
+
+function encode_windows_uri_segments(rest: string, preserve_drive_prefix: boolean): string {
+  return rest
+    .split(/[\\/]/)
+    .map((segment, index) =>
+      preserve_drive_prefix && index === 0 && WINDOWS_DRIVE_PREFIX.test(segment)
+        ? segment
+        : encodeURIComponent(segment),
+    )
+    .join("/");
+}
+
+/**
+ * 为 SQLite 构造跨平台 `file:` URI，保留 Windows 命名空间长路径并将 UNC 折叠到空 authority 路径中。
+ * 直接按段编码而非经由 `pathToFileURL` 改写 hostname，避免 Node 在 `localhost` 或非 ASCII UNC 主机名下偏离 SQLite URI 规则。
+ */
+export function build_sqlite_file_uri(
+  native_path: string,
+  params: Readonly<Record<string, string>>,
+  is_windows: boolean,
+): URL {
+  let uri: URL;
+  if (!is_windows) {
+    uri = pathToFileURL(native_path);
+  } else if (WINDOWS_EXTENDED_UNC_PREFIX.test(native_path)) {
+    uri = new URL(`file:////%3F/UNC/${encode_windows_uri_segments(native_path.slice(8), false)}`);
+  } else if (native_path.startsWith("\\\\?\\")) {
+    uri = new URL(`file:////%3F/${encode_windows_uri_segments(native_path.slice(4), true)}`);
+  } else if (native_path.startsWith("\\\\")) {
+    uri = new URL(`file:////${encode_windows_uri_segments(native_path.slice(2), false)}`);
+  } else {
+    uri = new URL(`file:///${encode_windows_uri_segments(native_path, true)}`);
+  }
+  for (const [key, value] of Object.entries(params)) {
+    uri.searchParams.set(key, value);
+  }
+  return uri;
+}
 /**
  * `write` 启用写入。`query` 在调用方确认前禁止写入。
  * `read_only` 关闭时不会合并 WAL，也不会清理自己创建的副文件。
@@ -35,6 +75,7 @@ const PROJECT_FILE_SUFFIXES = ["", SQLITE_WAL_SUFFIX, "-shm"] as const; // 替�
 type ProjectConnectionMode = "write" | "query" | "read_only" | "checkpoint";
 /** 关闭失败的连接仍由数据库层持有，以便再次回收。 */
 interface ProjectDatabaseConnectionRecord {
+  readonly identity_key: string;
   readonly normalized_path: string;
   readonly db: DatabaseSync;
   readonly access: NodeSqliteDatabase;
@@ -44,6 +85,7 @@ export class ProjectDatabase {
   private readonly connection_records = new Map<string, ProjectDatabaseConnectionRecord>(); // 保存在途及关闭失败的连接。
   private readonly queues = new Map<string, Promise<void>>(); // 完成屏障独立于连接寿命。
   private readonly storage_maintenance_deferred_paths = new Set<string>(); // 整理失败在当前实例内暂缓。
+  private readonly suspended_access_paths = new Map<string, number>(); // 关闭与发布窗口内按路径身份拒绝非 checkpoint 访问。
   /** 提前核对资产压缩能力，使工程入口及时报告运行环境缺失。 */
   public constructor(
     private readonly current_app_version: string,
@@ -51,20 +93,37 @@ export class ProjectDatabase {
   ) {
     if (!ZstdTool.isRuntimeAvailable()) throw new AppErrors.AppError("runtime.capability_missing");
   }
+  /** 统一按平台路径身份建键，避免 Windows 大小写差异拆散同工程队列与屏障。 */
+  private path_key(project_path: string): string {
+    return this.native_fs.to_identity_path(project_path);
+  }
+  /** 关闭与发布窗口内拒绝非 checkpoint 访问，避免并发读取重开句柄并拉起 WAL 副文件。 */
+  public suspend_project_access(project_path: string): () => void {
+    const key = this.path_key(project_path);
+    this.suspended_access_paths.set(key, (this.suspended_access_paths.get(key) ?? 0) + 1);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      const remaining = (this.suspended_access_paths.get(key) ?? 0) - 1;
+      if (remaining > 0) this.suspended_access_paths.set(key, remaining);
+      else this.suspended_access_paths.delete(key);
+    };
+  }
   /** 失败交给调用者，队列保留完成屏障，让后续批次仍可执行。 */
   private async schedule<T>(project_path: string, operation: () => Promise<T>): Promise<T> {
-    const normalized = path.resolve(project_path);
-    const previous = this.queues.get(normalized) ?? Promise.resolve();
+    const key = this.path_key(project_path);
+    const previous = this.queues.get(key) ?? Promise.resolve();
     const result = previous.then(operation);
     const tail = result.then(
       () => {},
       () => {},
     );
-    this.queues.set(normalized, tail);
+    this.queues.set(key, tail);
     try {
       return await result;
     } finally {
-      if (this.queues.get(normalized) === tail) this.queues.delete(normalized);
+      if (this.queues.get(key) === tail) this.queues.delete(key);
     }
   }
   /** 等待已受理批次后，重试回收关闭失败留下的连接。 */
@@ -139,7 +198,7 @@ export class ProjectDatabase {
         } catch (error) {
           throw database_error(error, project_path, "migration");
         }
-        this.apply_project_storage_mode(record.normalized_path, record.db);
+        this.apply_project_storage_mode(record.identity_key, record.db);
       },
       true,
       "query",
@@ -238,14 +297,14 @@ export class ProjectDatabase {
           throw new AppErrors.AppError("project.already_exists", { cause: error });
         throw database_error(error, normalized, "create_file");
       }
-      this.storage_maintenance_deferred_paths.delete(normalized);
+      this.storage_maintenance_deferred_paths.delete(this.path_key(normalized));
       try {
         await this.execute_connection(
           normalized,
           async (record) => {
             // 结构迁移已建立版本事实，项目初始化沿用该版本。
             run_project_database_migrations(record.db, this.current_app_version);
-            this.apply_project_storage_mode(normalized, record.db);
+            this.apply_project_storage_mode(record.identity_key, record.db);
             return this.execute_transaction(record, (writer) => {
               const now = new Date().toISOString();
               writer.upsert_meta_entries(normalized, { name, created_at: now, updated_at: now });
@@ -258,7 +317,7 @@ export class ProjectDatabase {
         if (AppErrors.is_app_error(error) && error.code === "data.committed_sync_failed")
           throw error;
         try {
-          const record = this.connection_records.get(normalized);
+          const record = this.connection_records.get(this.path_key(normalized));
           if (record) this.close_connection_record(record);
           this.native_fs.unlink(normalized, { force: true });
         } catch (cleanup) {
@@ -273,14 +332,20 @@ export class ProjectDatabase {
   }
   /** 批次结束撤销句柄，阻止异步延续跨批次访问。 */
   public read<T>(project_path: string, callback: (reader: ProjectDatabaseAccess) => T): Promise<T> {
-    return this.use_connection(project_path, async (record) => {
-      const reader = new ProjectDatabaseAccess(record.normalized_path, record.db);
-      try {
-        return await callback(reader);
-      } finally {
-        reader.active = false;
-      }
-    });
+    return this.use_connection(
+      project_path,
+      async (record) => {
+        const reader = new ProjectDatabaseAccess(record.normalized_path, record.db);
+        try {
+          return await callback(reader);
+        } finally {
+          reader.active = false;
+        }
+      },
+      false,
+      "query",
+      false,
+    );
   }
   /** 工程写入与 SDK 共用调度，事务内显式传递写入句柄。 */
   public transaction<T>(
@@ -415,9 +480,10 @@ export class ProjectDatabase {
     callback: (record: ProjectDatabaseConnectionRecord) => Promise<T>,
     write: boolean | (() => boolean) = false,
     mode: ProjectConnectionMode = "write",
+    wrap_callback_error: boolean = mode !== "write",
   ): Promise<T> {
     return this.schedule(project_path, () =>
-      this.execute_connection(project_path, callback, write, mode),
+      this.execute_connection(project_path, callback, write, mode, wrap_callback_error),
     );
   }
   /** 先完成操作，再关闭连接。已提交的收尾失败不能被当作可重试写入。 */
@@ -426,24 +492,45 @@ export class ProjectDatabase {
     callback: (record: ProjectDatabaseConnectionRecord) => Promise<T>,
     write: boolean | (() => boolean) = false,
     mode: ProjectConnectionMode = "write",
+    wrap_callback_error: boolean = mode !== "write",
   ): Promise<T> {
+    const identity_key = this.path_key(project_path);
+    if (mode !== "checkpoint" && this.suspended_access_paths.has(identity_key)) {
+      throw new AppErrors.AppError("runtime.cancelled", {
+        diagnostic_context: {
+          reason: "project_checkpoint_in_progress",
+          project: AppErrors.summarize_log_error_path(project_path),
+        },
+      });
+    }
     // 取得队列后检查，防止等待期间文件被移走后 SQLite 静默创建空库。
     if (mode !== "write" && !this.native_fs.exists(project_path)) {
       throw new AppErrors.AppError("project.not_found", {
         public_details: { filename: path.basename(project_path) },
       });
     }
-    const record = this.open_project_record(path.resolve(project_path), mode);
+    const record = this.open_project_record(path.resolve(project_path), identity_key, mode);
     let result: { ok: true; value: T } | { ok: false; error: unknown };
     try {
-      if (mode === "query") record.db.exec("PRAGMA query_only=ON");
-      else if (mode === "write") this.enable_project_writes(record);
-      result = { ok: true, value: await callback(record) };
+      if (mode === "query") {
+        try {
+          record.db.exec("PRAGMA query_only=ON");
+        } catch (error) {
+          throw database_error(error, project_path, "query_only");
+        }
+      } else if (mode === "write") {
+        this.enable_project_writes(record);
+      }
+      try {
+        result = { ok: true, value: await callback(record) };
+      } catch (error) {
+        result = {
+          ok: false,
+          error: wrap_callback_error ? database_error(error, project_path, mode) : error,
+        };
+      }
     } catch (error) {
-      result = {
-        ok: false,
-        error: mode === "write" ? error : database_error(error, project_path, mode),
-      };
+      result = { ok: false, error };
     }
     try {
       this.close_connection_record(record);
@@ -474,29 +561,19 @@ export class ProjectDatabase {
    */
   private open_project_record(
     normalized_path: string,
+    identity_key: string,
     mode: ProjectConnectionMode,
   ): ProjectDatabaseConnectionRecord {
-    const cached = this.connection_records.get(normalized_path);
+    const cached = this.connection_records.get(identity_key);
     if (cached !== undefined) this.close_connection_record(cached);
     let record: ProjectDatabaseConnectionRecord | undefined;
     try {
       const native_path = this.native_fs.to_native_path(normalized_path);
       let filename: string | URL = native_path;
-      if (mode === "checkpoint") {
-        // 可写但禁止创建，即使排队检查后文件又被移走。保留 Windows 命名空间长路径并将 UNC 折叠为路径（SQLite 不接受远端 URI authority）。
-        const uri = pathToFileURL(native_path);
-        if (native_path.startsWith("\\\\?\\UNC\\")) {
-          uri.pathname = `//?/UNC/${uri.hostname}${uri.pathname}`;
-          uri.hostname = "";
-        } else if (native_path.startsWith("\\\\?\\")) {
-          uri.pathname = `//?${uri.pathname}`;
-        } else if (uri.hostname !== "") {
-          uri.pathname = `//${uri.hostname}${uri.pathname}`;
-          uri.hostname = "";
-        }
-        uri.searchParams.set("mode", "rw");
-        filename = uri;
-      } else {
+      if (mode === "checkpoint" || mode === "query") {
+        // 可写但禁止创建，即使排队检查后文件又被移走，也不静默新建空库。
+        filename = build_sqlite_file_uri(native_path, { mode: "rw" }, this.native_fs.is_windows());
+      } else if (mode === "write") {
         this.native_fs.make_dir(path.dirname(normalized_path));
       }
       const db = new DatabaseSync(filename, {
@@ -504,16 +581,17 @@ export class ProjectDatabase {
         readOnly: mode === "read_only",
       });
       record = {
+        identity_key,
         normalized_path,
         db,
         access: new NodeSqliteDatabase(db),
       };
       // 登记后再初始化，关闭失败仍由本实例持有并回收。
-      this.connection_records.set(normalized_path, record);
+      this.connection_records.set(identity_key, record);
       return record;
     } catch (error) {
       const failure =
-        mode === "checkpoint" && !this.native_fs.exists(normalized_path)
+        (mode === "checkpoint" || mode === "query") && !this.native_fs.exists(normalized_path)
           ? new AppErrors.AppError("project.not_found", {
               cause: error,
               public_details: { filename: path.basename(normalized_path) },
@@ -547,8 +625,8 @@ export class ProjectDatabase {
   /**
    * 将 .lg 物理回收模式统一为 FULL。整理暂缓不影响数据库事实读取，由后续实例重新尝试。
    */
-  private apply_project_storage_mode(normalized_path: string, db: DatabaseSync): void {
-    if (this.storage_maintenance_deferred_paths.has(normalized_path)) {
+  private apply_project_storage_mode(identity_key: string, db: DatabaseSync): void {
+    if (this.storage_maintenance_deferred_paths.has(identity_key)) {
       return;
     }
     try {
@@ -560,7 +638,7 @@ export class ProjectDatabase {
       db.exec("VACUUM");
     } catch {
       // 物理回收不改变业务数据语义。当前实例暂缓后续整理，已提交的迁移事实继续有效。
-      this.storage_maintenance_deferred_paths.add(normalized_path);
+      this.storage_maintenance_deferred_paths.add(identity_key);
     }
   }
 
@@ -573,7 +651,7 @@ export class ProjectDatabase {
       throw database_error(error, record.normalized_path, "close");
     } finally {
       if (!record.db.isOpen) {
-        this.connection_records.delete(record.normalized_path);
+        this.connection_records.delete(record.identity_key);
       }
     }
   }

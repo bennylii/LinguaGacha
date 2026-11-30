@@ -8,6 +8,8 @@ import { ComputeWorkerClient } from "../worker/compute-worker-client";
 import { build_project_committed_change } from "../project/project-committed-change";
 import type { ProjectItemTextReaderPort } from "./cache-types";
 import { CacheManager } from "./cache-manager";
+import { NativeFs } from "../../native/native-fs";
+import { NativePathPolicy } from "../../native/native-path";
 import { build_proofreading_page_row_id } from "../../shared/proofreading/proofreading-types";
 
 type MutableRecord = Record<string, unknown>;
@@ -131,12 +133,14 @@ function create_cache(options: {
   database: ProjectDatabaseAccess;
   logManager?: Pick<LogManager, "warning" | "error"> | null;
   worker?: ComputeWorkerClient;
+  nativeFs?: NativeFs;
   createTextReader?: (projectPath: string) => ProjectItemTextReaderPort;
 }): CacheManager {
   return new CacheManager({
     database: options.database as unknown as ProjectDatabase,
     logManager: options.logManager ?? null,
     workerClient: options.worker ?? create_worker(),
+    ...(options.nativeFs === undefined ? {} : { nativeFs: options.nativeFs }),
     createTextReader: options.createTextReader ?? (() => create_text_reader(options.database)),
   });
 }
@@ -508,5 +512,51 @@ describe("CacheManager", () => {
     expect(database.get_all_items).not.toHaveBeenCalled();
     expect(database.get_rules).not.toHaveBeenCalled();
     expect(database.get_rule_text).not.toHaveBeenCalled();
+  });
+
+  it("首尾空白与 Windows 大小写变体仍正确命中暂停、提交更新与清理", async () => {
+    const win_fs = new NativeFs(new NativePathPolicy("win32"));
+    const items = [create_item({ id: 1, src: "原文" })];
+    const database = create_database({ items });
+    const closed = vi.fn();
+    const cache = create_cache({
+      database,
+      nativeFs: win_fs,
+      createTextReader: () => ({ ...create_text_reader(database), close: closed }),
+    });
+    try {
+      await cache.warmProject("  E:\\Project\\Demo.lg  ");
+      expect(cache.snapshot().projectPath).toBe("E:\\Project\\Demo.lg");
+
+      const resume = await cache.pauseProjectReads("e:\\project\\demo.lg");
+      try {
+        expect(closed).toHaveBeenCalledTimes(1);
+        await expect(cache.items.readItem(1)).rejects.toMatchObject({ code: "runtime.cancelled" });
+      } finally {
+        resume();
+      }
+
+      const meta = { "project_runtime_revision.items": 2 };
+      vi.spyOn(database, "get_all_meta").mockReturnValue(meta);
+      await cache.applyCommittedChange({
+        ...build_project_committed_change(
+          database,
+          {
+            projectPath: "e:\\project\\demo.lg",
+            source: "project_write",
+            qualityStatisticsScope: "none",
+            updatedSections: ["items"],
+          },
+          meta,
+        ),
+        sectionRevisions: { items: 2 },
+      });
+      expect(cache.readSectionRevisions().items).toBe(2);
+
+      cache.clearProject("  e:\\project\\demo.lg  ");
+      expect(cache.snapshot()).toMatchObject({ projectPath: "", freshness: "empty" });
+    } finally {
+      await cache.dispose();
+    }
   });
 });

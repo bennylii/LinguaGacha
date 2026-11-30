@@ -324,14 +324,9 @@ export class ProjectLifecycleService {
         this.native_fs.to_identity_path(previous.projectPath) !==
           this.native_fs.to_identity_path(project_path)
       ) {
-        return await this.finish_project_close(previous.projectPath, async () => {
-          try {
-            return await publish();
-          } catch (error) {
-            await this.restore_after_publish_failure(previous.projectPath);
-            throw error;
-          }
-        });
+        return await this.finish_project_close(previous.projectPath, publish, () =>
+          this.restore_after_publish_failure(previous.projectPath),
+        );
       }
       return await publish();
     } catch (cause) {
@@ -776,28 +771,51 @@ export class ProjectLifecycleService {
   private async finish_project_close<T>(
     project_path: string,
     publish: () => Promise<T>,
+    on_publish_failure?: () => Promise<void>,
   ): Promise<T> {
-    const resume_reads = await this.cache.pauseProjectReads(project_path);
+    const resume_session_reads = this.session_state.suspend_session_reads(project_path);
+    let resume_reads = (): void => undefined;
+    let resume_database_access = (): void => undefined;
     const participant = this.close_participant;
+    let participant_suspended = false;
     try {
-      await participant?.suspend();
+      resume_reads = await this.cache.pauseProjectReads(project_path);
+      if (participant !== null) {
+        participant_suspended = true;
+        await participant.suspend();
+      }
+      // 须在 Agent 收尾写盘完成后再开启存储层屏障，阻止并发读取重开旧库。
+      resume_database_access = this.database.suspend_project_access(project_path);
       await this.database.close_project(project_path);
     } catch (error) {
+      resume_database_access();
       resume_reads();
-      try {
-        await participant?.resume(project_path);
-      } catch (recovery) {
-        this.log_manager.error("工程关闭失败后无法恢复 Agent 会话。", {
-          source: "project",
-          error: recovery,
-        });
+      resume_session_reads();
+      if (participant_suspended && participant !== null) {
+        try {
+          await participant.resume(project_path);
+        } catch (recovery) {
+          this.log_manager.error("工程关闭失败后无法恢复 Agent 会话。", {
+            source: "project",
+            error: recovery,
+          });
+        }
       }
       throw error;
     }
     try {
       return await publish();
-    } finally {
+    } catch (error) {
+      // 发布失败恢复原工程快照前先解除屏障，避免恢复读取被自身拦截。
+      resume_database_access();
       resume_reads();
+      resume_session_reads();
+      await on_publish_failure?.();
+      throw error;
+    } finally {
+      resume_database_access();
+      resume_reads();
+      resume_session_reads();
     }
   }
 
@@ -967,14 +985,14 @@ export class ProjectLifecycleService {
   }
 
   /**
-   * 校验请求体字符串字段，避免空 path 触发 SQLite 静默建库
+   * 校验请求体字符串字段并裁剪首尾空白，避免空 path 建库或与会话路径失配。
    */
   private require_body_string(body: JsonRecord, key: string): string {
     const value = body[key];
     if (typeof value !== "string" || value.trim() === "") {
       throw new AppErrors.AppError("request.validation_failed");
     }
-    return value;
+    return value.trim();
   }
 
   /**

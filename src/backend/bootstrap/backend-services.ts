@@ -371,19 +371,35 @@ export class BackendServices {
     };
     this.project = {
       lifecycle,
-      readManifest: () => {
+      readManifest: async () => {
         const state = session_state.snapshot();
-        return state.loaded
-          ? database.read(state.projectPath, (reader) =>
-              new ProjectDataReader(reader).build_manifest(state),
-            )
-          : Promise.resolve({
-              projectPath: "",
-              project: { path: state.projectPath, loaded: state.loaded },
-              projectRevision: 0,
-              sectionRevisions: build_section_revisions_from_meta({}),
-              counts: { files: 0, items: 0 },
-            });
+        if (!state.loaded) {
+          return {
+            projectPath: "",
+            project: { path: state.projectPath, loaded: state.loaded },
+            projectRevision: 0,
+            sectionRevisions: build_section_revisions_from_meta({}),
+            counts: { files: 0, items: 0 },
+          };
+        }
+        const session = session_state.require_loaded_project_session();
+        session_state.assert_can_read_current_session(
+          session.projectPath,
+          session.sessionRevision,
+          "project_manifest",
+        );
+        const manifest = await database.read(session.projectPath, (reader) =>
+          new ProjectDataReader(reader).build_manifest({
+            loaded: true,
+            projectPath: session.projectPath,
+          }),
+        );
+        session_state.assert_can_read_current_session(
+          session.projectPath,
+          session.sessionRevision,
+          "project_manifest",
+        );
+        return manifest;
       },
 
       summary: new ProjectSummaryService(session_state, options.database),

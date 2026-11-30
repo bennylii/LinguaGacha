@@ -34,7 +34,13 @@ export class ProjectSummaryService {
    * 工作台快照一次读取资产顺序、PDF 摘要、条目状态计数和修订。
    */
   public async read(): Promise<WorkbenchQueryResponse> {
-    const project_path = this.session_state.require_loaded_project_path();
+    const session = this.session_state.require_loaded_project_session();
+    const project_path = session.projectPath;
+    this.session_state.assert_can_read_current_session(
+      project_path,
+      session.sessionRevision,
+      "project_summary_read",
+    );
     // 资产、PDF、状态计数和修订必须来自同一数据库批次，避免提交窗口内拼出新旧事实。
     const snapshot = await this.database.read(project_path, (reader) => {
       const files = reader.get_all_asset_records(project_path).map((asset): ProjectFileRecord => ({
@@ -49,6 +55,11 @@ export class ProjectSummaryService {
         section_revisions: build_section_revisions_from_meta(reader.get_all_meta(project_path)),
       };
     });
+    this.session_state.assert_can_read_current_session(
+      project_path,
+      session.sessionRevision,
+      "project_summary_read",
+    );
     return {
       projectPath: project_path,
       sectionRevisions: snapshot.section_revisions,
@@ -60,9 +71,20 @@ export class ProjectSummaryService {
 
   /** 工程身份随统计返回，供工程切换期间的迟到响应识别。 */
   public async read_translation_stats(): Promise<ProjectTranslationStatsResponse> {
-    const projectPath = this.session_state.require_loaded_project_path();
+    const session = this.session_state.require_loaded_project_session();
+    const projectPath = session.projectPath;
+    this.session_state.assert_can_read_current_session(
+      projectPath,
+      session.sessionRevision,
+      "project_translation_stats",
+    );
     const status_counts = await this.database.read(projectPath, (reader) =>
       reader.read_item_status_counts(projectPath),
+    );
+    this.session_state.assert_can_read_current_session(
+      projectPath,
+      session.sessionRevision,
+      "project_translation_stats",
     );
     const totals = create_project_translation_status_counts();
     // 空路径桶也参与汇总，工程统计与工作台逐文件口径保持分离。

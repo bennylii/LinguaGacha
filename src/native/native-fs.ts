@@ -109,6 +109,13 @@ export class NativeFs {
   }
 
   /**
+   * 返回当前路径策略是否按 Windows 规则处理长路径与大小写身份。
+   */
+  public is_windows(): boolean {
+    return this.path_policy.is_windows();
+  }
+
+  /**
    * 判断路径是否存在。缺失和不可访问都按 false 处理，匹配 Node existsSync 语义。
    */
   public exists(target_path: string): boolean {

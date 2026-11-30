@@ -175,16 +175,27 @@ export class ProjectContentService {
 
   /** 预览只发现来源并分配目标名称，内容准备由正式导入持有。 */
   public async preview_import_files(request: JsonRecord): Promise<WorkbenchImportFilesPreview> {
-    const project_path = this.session_state.require_loaded_project_path();
+    const session = this.session_state.require_loaded_project_session();
+    const project_path = session.projectPath;
+    const assert_session = () =>
+      this.session_state.assert_can_read_current_session(
+        project_path,
+        session.sessionRevision,
+        "preview_import_files",
+      );
+    assert_session();
     const format_service = await this.create_format_service(project_path);
+    assert_session();
     const source_paths = this.normalize_string_list(request["source_paths"]);
     const sources = await format_service.with_source_directories(source_paths, (signal) =>
       format_service.collect_source_file_entries(source_paths, signal),
     );
+    assert_session();
     const snapshot = await this.database.read(project_path, (reader) => ({
       assets: reader.get_all_asset_records(project_path),
       files_revision: get_section_revision(reader.get_all_meta(project_path), "files"),
     }));
+    assert_session();
     const entries = format_service.assign_source_file_paths(sources, snapshot.assets);
     const existing = new Map(
       snapshot.assets.map((asset) => [

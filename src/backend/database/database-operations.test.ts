@@ -18,7 +18,11 @@ import * as preview from "./project-preview";
 import * as migrations from "../migration/database-migrations";
 import { PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY } from "../migration/database-migrations";
 import { ProjectDataReader } from "../project/project-data-reader";
-import { ProjectDatabase, type ProjectDatabaseAccess } from "./database-operations";
+import {
+  ProjectDatabase,
+  build_sqlite_file_uri,
+  type ProjectDatabaseAccess,
+} from "./database-operations";
 
 let temp_dir = "";
 let cleanup_databases: ProjectDatabase[] = [];
@@ -859,5 +863,109 @@ describe("ProjectDatabase", () => {
     ]);
     expect(has_project_sidecar(lg_path)).toBe(false);
     expect(await read_meta(database, lg_path, "target_language", "missing")).toBe("missing");
+  });
+
+  it("build_sqlite_file_uri 正确编码 Windows 盘符、长路径、UNC 与特殊字符且空 authority", () => {
+    const cases: Array<[string, boolean, string]> = [
+      [
+        "C:\\dir # % + & = [1]\\test 中文.lg",
+        true,
+        "file:///C:/dir%20%23%20%25%20%2B%20%26%20%3D%20%5B1%5D/test%20%E4%B8%AD%E6%96%87.lg?mode=rw",
+      ],
+      ["\\\\?\\C:\\dir # %\\a.lg", true, "file:////%3F/C:/dir%20%23%20%25/a.lg?mode=rw"],
+      ["\\\\?\\Volume{1234}\\a #1.lg", true, "file:////%3F/Volume%7B1234%7D/a%20%231.lg?mode=rw"],
+      [
+        "\\\\server\\share\\dir\\a # %.lg",
+        true,
+        "file:////server/share/dir/a%20%23%20%25.lg?mode=rw",
+      ],
+      ["\\\\localhost\\share\\a.lg", true, "file:////localhost/share/a.lg?mode=rw"],
+      ["\\\\服务器\\share\\a.lg", true, "file:////%E6%9C%8D%E5%8A%A1%E5%99%A8/share/a.lg?mode=rw"],
+      [
+        "\\\\?\\UNC\\localhost\\share\\a # %.lg",
+        true,
+        "file:////%3F/UNC/localhost/share/a%20%23%20%25.lg?mode=rw",
+      ],
+      [
+        "\\\\?\\UNC\\服务器\\share\\a.lg",
+        true,
+        "file:////%3F/UNC/%E6%9C%8D%E5%8A%A1%E5%99%A8/share/a.lg?mode=rw",
+      ],
+    ];
+    for (const [native_path, is_windows, expected] of cases) {
+      const uri = build_sqlite_file_uri(native_path, { mode: "rw" }, is_windows);
+      expect(uri.href).toBe(expected);
+      expect(uri.hostname).toBe("");
+    }
+    const posix_uri = build_sqlite_file_uri("/tmp/a # %/demo.lg", { mode: "rw" }, false);
+    expect(posix_uri.searchParams.get("mode")).toBe("rw");
+    expect(posix_uri.pathname).toContain("%23");
+    expect(posix_uri.pathname).toContain("%25");
+  });
+
+  it("read 走 query 模式：缺失文件不建库不建目录，特殊字符长路径可往返打开", async () => {
+    const database = create_database();
+    const missing_dir = project_path("missing-read-dir");
+    const missing = path.join(missing_dir, "absent.lg");
+
+    await expect(
+      database.read(missing, (reader) => reader.get_all_meta(missing)),
+    ).rejects.toMatchObject({
+      code: "project.not_found",
+      public_details: { filename: "absent.lg" },
+    });
+    expect(fs.existsSync(missing)).toBe(false);
+    expect(fs.existsSync(missing_dir)).toBe(false);
+
+    const special_dir = path.join(temp_dir, "dir # % + & = [1] 中文");
+    fs.mkdirSync(special_dir, { recursive: true });
+    const special_lg = path.join(special_dir, "test # % + & = [1] 中文.lg");
+    await database.create_project(special_lg, "special");
+    expect(await read_meta(database, special_lg, "name", "")).toBe("special");
+    await database.close_project(special_lg);
+    expect(has_project_sidecar(special_lg)).toBe(false);
+  });
+
+  it("suspend_project_access 阻断非 checkpoint 访问并按路径身份匹配，放行关闭与恢复后重读", async () => {
+    const { database, lg_path } = await create_database_project("suspend-access");
+    await database.transaction(lg_path, (writer) => writer.set_meta(lg_path, "probe", "ok"));
+    await database.close_project(lg_path);
+    expect(has_project_sidecar(lg_path)).toBe(false);
+
+    const resume_first = database.suspend_project_access(lg_path);
+    const resume_second = database.suspend_project_access(lg_path);
+    try {
+      await expect(database.get_all_meta(lg_path)).rejects.toMatchObject({
+        code: "runtime.cancelled",
+        diagnostic_context: expect.objectContaining({ reason: "project_checkpoint_in_progress" }),
+      });
+      await expect(database.read_project_preview(lg_path)).rejects.toMatchObject({
+        code: "runtime.cancelled",
+      });
+      if (process.platform === "win32") {
+        const alternate_case = path.join(
+          path.dirname(lg_path),
+          path.basename(lg_path).toUpperCase(),
+        );
+        await expect(database.get_all_meta(alternate_case)).rejects.toMatchObject({
+          code: "runtime.cancelled",
+        });
+      }
+      expect(has_project_sidecar(lg_path)).toBe(false);
+      await database.close_project(lg_path);
+      expect(has_project_sidecar(lg_path)).toBe(false);
+
+      // 嵌套暂停计数：重复调用第一个恢复闭包不会提前放开第二个暂停。
+      resume_first();
+      resume_first();
+      await expect(database.get_all_meta(lg_path)).rejects.toMatchObject({
+        code: "runtime.cancelled",
+      });
+    } finally {
+      resume_first();
+      resume_second();
+    }
+
+    expect(await read_meta(database, lg_path, "probe", "")).toBe("ok");
   });
 });

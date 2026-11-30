@@ -1456,6 +1456,82 @@ describe("ProjectLifecycleService", () => {
     },
   );
 
+  it("关闭后发布窗口内阻断并发数据库读取，不残留 WAL 副文件", async () => {
+    const root = create_temp_dir();
+    const a = path.join(root, "a.lg");
+    const database = new ProjectDatabase("1.0.0");
+    const worker = new ComputeWorkerClient({ execution: { kind: "in_process" } });
+    const cache = new CacheManager({ database, logManager: null, workerClient: worker });
+    const session_state = create_session_state();
+    const publish_entered = Promise.withResolvers<void>();
+    const release_publish = Promise.withResolvers<void>();
+    const unsubscribe = session_state.subscribe_change(async (change) => {
+      if (change.loaded) return; // 只在卸载清空会话的发布处暂停。
+      publish_entered.resolve();
+      await release_publish.promise;
+    });
+    const service = create_service({ database, session_state, cache });
+    let unloading: Promise<unknown> | null = null;
+    try {
+      await database.create_project(a, "a.txt", (writer) => {
+        writer.add_asset(a, "a.txt", Buffer.from("a"), "TXT", null);
+      });
+      await service.load_project({ path: a });
+      await database.transaction(a, (writer) => writer.set_meta(a, "probe", "wal"));
+      unloading = service.unload_project();
+      await publish_entered.promise;
+
+      await expect(database.get_all_meta(a)).rejects.toMatchObject({
+        code: "runtime.cancelled",
+        diagnostic_context: expect.objectContaining({ reason: "project_checkpoint_in_progress" }),
+      });
+      for (const suffix of ["-wal", "-shm"]) {
+        expect(fs.existsSync(a + suffix)).toBe(false);
+      }
+
+      release_publish.resolve();
+      await unloading;
+      for (const suffix of ["-wal", "-shm"]) {
+        expect(fs.existsSync(a + suffix)).toBe(false);
+      }
+    } finally {
+      release_publish.resolve();
+      await unloading?.catch(() => undefined);
+      unsubscribe();
+      await cache.dispose();
+      await worker.dispose();
+      await database.close();
+    }
+  });
+
+  it("入口路径含首尾空白时与会话及缓存身份一致，卸载后缓存清空", async () => {
+    const root = create_temp_dir();
+    const a = path.join(root, "a.lg");
+    const database = new ProjectDatabase("1.0.0");
+    const worker = new ComputeWorkerClient({ execution: { kind: "in_process" } });
+    const cache = new CacheManager({ database, logManager: null, workerClient: worker });
+    const session_state = create_session_state();
+    const service = create_service({ database, session_state, cache });
+    try {
+      await database.create_project(a, "a.txt", (writer) => {
+        writer.add_asset(a, "a.txt", Buffer.from("a"), "TXT", null);
+      });
+      const loaded = await service.load_project({ path: `  ${a}  ` });
+      expect(loaded.project).toMatchObject({ path: a, loaded: true });
+      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a });
+      expect(cache.snapshot()).toMatchObject({ projectPath: a, freshness: "fresh" });
+
+      await service.unload_project();
+      expect(cache.snapshot()).toMatchObject({ projectPath: "", freshness: "empty" });
+      expect(session_state.snapshot()).toEqual({ loaded: false, projectPath: "" });
+      for (const suffix of ["-wal", "-shm"]) expect(fs.existsSync(a + suffix)).toBe(false);
+    } finally {
+      await cache.dispose();
+      await worker.dispose();
+      await database.close();
+    }
+  });
+
   // 每个用例独占临时目录，隔离工程和来源文件。
   function create_temp_dir(): string {
     const temp_dir = fs.mkdtempSync(path.join(os.tmpdir(), "linguagacha-project-lifecycle-"));
@@ -1569,6 +1645,7 @@ describe("ProjectLifecycleService", () => {
       set_items: vi.fn(() => []),
       upsert_meta_entries: vi.fn(),
       patch_item_translation_fields: vi.fn(),
+      suspend_project_access: vi.fn(() => () => {}),
       close_project,
     } as unknown as TestProjectDatabase;
   }
