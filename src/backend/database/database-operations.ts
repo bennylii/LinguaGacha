@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { compare_app_version, parse_app_version } from "../../shared/app-version";
 import type { ProjectPreview } from "../../shared/project-preview";
 import type { JsonRecord } from "../../domain/json";
@@ -31,7 +32,7 @@ const PROJECT_FILE_SUFFIXES = ["", SQLITE_WAL_SUFFIX, "-shm"] as const; // 替�
  * `write` 启用写入。`query` 在调用方确认前禁止写入。
  * `read_only` 关闭时不会合并 WAL，也不会清理自己创建的副文件。
  */
-type ProjectConnectionMode = "write" | "query" | "read_only";
+type ProjectConnectionMode = "write" | "query" | "read_only" | "checkpoint";
 /** 关闭失败的连接仍由数据库层持有，以便再次回收。 */
 interface ProjectDatabaseConnectionRecord {
   readonly normalized_path: string;
@@ -81,12 +82,34 @@ export class ProjectDatabase {
     if (errors.length)
       throw new AggregateError(errors, "Failed to close project database connections.");
   }
-  /** 排在工程在途操作之后关闭，避免卸载截断事务。 */
+  /** 工程可能没有缓存连接，但已提交 WAL 仍可能没有回写。独立排队并显式确认结果。 */
   public async close_project(project_path: string): Promise<void> {
-    await this.schedule(project_path, async () => {
-      const record = this.connection_records.get(path.resolve(project_path));
-      if (record) this.close_connection_record(record);
-    });
+    await this.use_connection(
+      project_path,
+      async ({ db, normalized_path }) => {
+        const checkpoint = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+        const busy = checkpoint?.["busy"];
+        const log = checkpoint?.["log"];
+        const checkpointed = checkpoint?.["checkpointed"];
+        if (
+          busy === 0 &&
+          ((log === 0 && checkpointed === 0) || (log === -1 && checkpointed === -1))
+        ) {
+          return; // WAL 已截空；非 WAL 工程则没有待回写帧。
+        }
+        throw new AppErrors.AppError(busy === 1 ? "database.busy" : "runtime.internal_invariant", {
+          diagnostic_context: {
+            operation: "checkpoint_on_close",
+            project: AppErrors.summarize_log_error_path(normalized_path),
+            ...(typeof busy === "number" ? { busy } : {}),
+            ...(typeof log === "number" ? { log } : {}),
+            ...(typeof checkpointed === "number" ? { checkpointed } : {}),
+          },
+        });
+      },
+      false,
+      "checkpoint",
+    );
   }
   /** 同一工程批次先查询版本，确认满足后才启用写入和迁移。 */
   public async prepare(
@@ -410,7 +433,7 @@ export class ProjectDatabase {
         public_details: { filename: path.basename(project_path) },
       });
     }
-    const record = this.open_project_record(path.resolve(project_path), mode === "read_only");
+    const record = this.open_project_record(path.resolve(project_path), mode);
     let result: { ok: true; value: T } | { ok: false; error: unknown };
     try {
       if (mode === "query") record.db.exec("PRAGMA query_only=ON");
@@ -451,16 +474,29 @@ export class ProjectDatabase {
    */
   private open_project_record(
     normalized_path: string,
-    read_only = false,
+    mode: ProjectConnectionMode,
   ): ProjectDatabaseConnectionRecord {
     const cached = this.connection_records.get(normalized_path);
     if (cached !== undefined) this.close_connection_record(cached);
     let record: ProjectDatabaseConnectionRecord | undefined;
     try {
-      this.native_fs.make_dir(path.dirname(normalized_path));
-      const db = new DatabaseSync(this.native_fs.to_native_path(normalized_path), {
-        timeout: SQLITE_BUSY_TIMEOUT_MS,
-        readOnly: read_only,
+      const native_path = this.native_fs.to_native_path(normalized_path);
+      let filename: string | URL = native_path;
+      if (mode === "checkpoint") {
+        // 可写但禁止创建，即使排队检查后文件又被移走。UNC 用路径表示，SQLite 不接受远端 URI authority。
+        const uri = pathToFileURL(native_path);
+        if (uri.hostname !== "") {
+          uri.pathname = `//${uri.hostname}${uri.pathname}`;
+          uri.hostname = "";
+        }
+        uri.searchParams.set("mode", "rw");
+        filename = uri;
+      } else {
+        this.native_fs.make_dir(path.dirname(normalized_path));
+      }
+      const db = new DatabaseSync(filename, {
+        timeout: mode === "checkpoint" ? 0 : SQLITE_BUSY_TIMEOUT_MS, // 关闭遇到外部竞争立即交给用户重试。
+        readOnly: mode === "read_only",
       });
       record = {
         normalized_path,
@@ -471,7 +507,13 @@ export class ProjectDatabase {
       this.connection_records.set(normalized_path, record);
       return record;
     } catch (error) {
-      const failure = database_error(error, normalized_path, "open");
+      const failure =
+        mode === "checkpoint" && !this.native_fs.exists(normalized_path)
+          ? new AppErrors.AppError("project.not_found", {
+              cause: error,
+              public_details: { filename: path.basename(normalized_path) },
+            })
+          : database_error(error, normalized_path, "open");
       if (record !== undefined) {
         try {
           this.close_connection_record(record);

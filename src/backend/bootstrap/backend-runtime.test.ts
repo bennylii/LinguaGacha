@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { AppError } from "../../shared/error";
 import type { AgentImageHost } from "../../shared/agent-image";
 
 import type {
@@ -257,6 +258,29 @@ describe("run_backend_runtime", () => {
       }),
     ).not.toThrow();
     await expect(proxy).rejects.toBe(reason);
+  });
+
+  it("回写失败返回失败回执，并关闭控制端口", async () => {
+    const port = create_port();
+    runtime_mocks.stop.mockRejectedValueOnce(new AppError("database.busy"));
+    await run_backend_runtime({
+      appRoot: "E:/app",
+      builtinRoot: "E:/app/builtin",
+      moduleUrl: import.meta.url,
+      workspaceRuntimeDirectory: RUNTIME_DIRECTORY,
+      port,
+    });
+
+    port.emit({ type: "stop", requestId: "stop-busy" });
+    await vi.waitFor(() => expect(port.close).toHaveBeenCalledOnce());
+    expect(port.messages).toContainEqual({
+      type: "response",
+      requestId: "stop-busy",
+      result: {
+        ok: false,
+        error: expect.objectContaining({ context: { code: "database.busy", public_details: {} } }),
+      },
+    });
   });
 
   it("runtime 关闭时拒绝尚未结算的保存请求", async () => {

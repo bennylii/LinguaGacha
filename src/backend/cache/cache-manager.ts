@@ -85,6 +85,7 @@ export class CacheManager implements CacheReadPort {
   private section_revisions: ProjectDataSectionRevisions = {}; // 对外暴露的 section revision 快照。
   private item_count = 0; // 条目只按窗口读取，计数随完整快照和全量替换推进。
   private text_reader: ProjectItemTextReaderPort | null = null; // 校对同步正文按需打开只读连接。
+  private paused_read_path: string | null = null; // 工程收尾期间禁止缓存消费者重开旧句柄。
   private readonly create_text_reader: (projectPath: string) => ProjectItemTextReaderPort;
   public readonly items: CacheReadPort["items"];
   public readonly files = new FileCache(() => this.recover_if_needed());
@@ -127,7 +128,8 @@ export class CacheManager implements CacheReadPort {
       ((projectPath) => new ProjectItemTextReader(projectPath, { nativeFs: native_fs }));
     this.items = {
       readItem: (itemId) => this.read_item(itemId),
-      readBatches: (budget, project) => this.read_item_batches(budget, project),
+      readBatches: (budget, project) =>
+        this.read_item_batches(this.project_path, this.epoch, budget, project),
     };
     const text_source: ProofreadingTextSource = {
       // 正文只在窗口、搜索、排序和上下文组装时读取；评估修订前进后拒绝混用旧评估。
@@ -154,7 +156,10 @@ export class CacheManager implements CacheReadPort {
           text_source,
           read_files: () => this.files.readFileEntries(),
         }),
-      readPages: (projectPath) => this.database.read_pdf_documents(projectPath),
+      readPages: async (projectPath) => {
+        this.assert_project_reads_active(projectPath);
+        return await this.database.read_pdf_documents(projectPath);
+      },
     });
     this.qualityStatistics = new QualityRuleStatisticsCache({
       cache: this,
@@ -214,12 +219,33 @@ export class CacheManager implements CacheReadPort {
     this.section_revisions = {};
   }
 
+  /** 保留公开缓存事实，暂停旧工程的分批读取并撤下长寿命正文句柄。 */
+  public async pauseProjectReads(project_path: string): Promise<() => void> {
+    if (this.project_path !== project_path) return () => {};
+    this.paused_read_path = project_path;
+    const resume = () => {
+      this.paused_read_path = null;
+    };
+    try {
+      await this.proofreading.settle_project_sync();
+      this.close_text_reader();
+      return resume;
+    } catch (error) {
+      resume();
+      throw error;
+    }
+  }
+
   /**
    * 组合根关闭时释放校对查询会话和正文只读连接；数据库与 worker 由外层负责。
    */
   public async dispose(): Promise<void> {
-    this.close_text_reader();
-    await this.proofreading.dispose();
+    this.paused_read_path = this.project_path;
+    try {
+      await this.proofreading.dispose();
+    } finally {
+      this.close_text_reader();
+    }
   }
 
   /**
@@ -265,6 +291,7 @@ export class CacheManager implements CacheReadPort {
     budget: ItemBatchBudget,
   ): Promise<ProjectItemWindow> {
     if (this.project_path === "") throw new AppError("project.not_loaded");
+    this.assert_project_reads_active(this.project_path);
     return this.database.read_items_window(this.project_path, after_item_id, budget);
   }
 
@@ -275,6 +302,7 @@ export class CacheManager implements CacheReadPort {
   public readTranslationItems(): Promise<ProjectItemPublicRecord[]> {
     this.recover_if_needed();
     if (this.project_path === "") throw new AppError("project.not_loaded");
+    this.assert_project_reads_active(this.project_path);
     return this.database.read(this.project_path, (reader) =>
       new ProjectDataReader(reader).read_items_snapshot(
         this.project_path,
@@ -290,6 +318,7 @@ export class CacheManager implements CacheReadPort {
     this.recover_if_needed();
     const project_path = this.project_path;
     if (project_path === "") throw new AppError("project.not_loaded");
+    this.assert_project_reads_active(project_path);
     const records = await this.database.read(project_path, (reader) =>
       new ProjectDataReader(reader).build_item_records_by_ids(project_path, [item_id]),
     );
@@ -306,22 +335,22 @@ export class CacheManager implements CacheReadPort {
    * 每个窗口单独取得数据库读取作用域，批次之间允许提交推进；游标跨作用域时用工程身份拒绝混读。
    */
   private async *read_item_batches<T>(
+    project_path: string,
+    epoch: number,
     budget: ItemBatchBudget,
     project: ItemBatchProjection<T>,
   ): AsyncIterableIterator<T[]> {
     this.recover_if_needed();
-    const project_path = this.project_path;
     if (project_path === "") throw new AppError("project.not_loaded");
     let after_item_id = 0;
     while (true) {
+      this.assert_project_reads_active(project_path);
+      this.assert_batch_epoch(epoch);
       const window = await this.database.read(project_path, (reader) =>
         new ProjectDataReader(reader).read_item_window(project_path, after_item_id, budget),
       );
-      if (project_path !== this.project_path) {
-        throw new AppError("runtime.cancelled", {
-          diagnostic_context: { reason: "stale_item_batch_cursor" },
-        });
-      }
+      this.assert_project_reads_active(project_path);
+      this.assert_batch_epoch(epoch);
       if (window.items.length === 0) return;
       after_item_id = window.next_item_id;
       // 投影先于隔离复制，完整记录只在当前窗口内借读。
@@ -338,14 +367,30 @@ export class CacheManager implements CacheReadPort {
   /** 构造正文读取器不打开连接；首次正文读取才建立只读句柄。 */
   private require_text_reader(): ProjectItemTextReaderPort {
     if (this.project_path === "") throw new AppError("project.not_loaded");
+    this.assert_project_reads_active(this.project_path);
     if (this.text_reader === null) this.text_reader = this.create_text_reader(this.project_path);
     return this.text_reader;
   }
 
   private close_text_reader(): void {
-    const reader = this.text_reader;
+    this.text_reader?.close();
     this.text_reader = null;
-    reader?.close();
+  }
+
+  private assert_batch_epoch(epoch: number): void {
+    if (epoch !== this.epoch) {
+      throw new AppError("runtime.cancelled", {
+        diagnostic_context: { reason: "stale_item_batch_cursor" },
+      });
+    }
+  }
+
+  private assert_project_reads_active(project_path: string): void {
+    if (project_path === this.paused_read_path) {
+      throw new AppError("runtime.cancelled", {
+        diagnostic_context: { reason: "project_checkpoint_in_progress" },
+      });
+    }
   }
 
   /**

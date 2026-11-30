@@ -25,9 +25,12 @@ export function database_error(error: unknown, project_path: string, operation: 
   );
 }
 
-/** 收尾失败保留两个原因；已提交错误的恢复信息不能被关闭异常覆盖。 */
+/** 收尾失败保留两个原因；提交状态和关闭回写的 busy 不能被关闭异常覆盖。 */
 export function database_cleanup_error(error: unknown, cleanup: unknown): AppError {
-  if (is_app_error(error) && error.code === "data.committed_sync_failed") {
+  if (
+    is_app_error(error) &&
+    (error.code === "data.committed_sync_failed" || error.code === "database.busy")
+  ) {
     return new AppError(error.code, {
       message: error.message,
       cause: new AggregateError([error, cleanup], "Database operation and cleanup failed."),

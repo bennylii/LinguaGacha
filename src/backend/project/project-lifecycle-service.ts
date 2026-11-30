@@ -85,6 +85,11 @@ type ProjectSettingsAlignment = {
   changed: Record<AppPrefilterSettingKey, boolean>;
 };
 
+type ProjectCloseParticipant = {
+  suspend: () => Promise<void>;
+  resume: (project_path: string) => Promise<void>;
+};
+
 /**
  * 承载 项目轻生命周期公开接口，公开 loaded/path 与 .lg 写入边界都在这里收口
  */
@@ -99,7 +104,12 @@ export class ProjectLifecycleService {
 
   private readonly log_manager: LogManager; // 记录生命周期解析失败和诊断，响应体不扩大公开协议
 
-  private readonly cache: Pick<CacheManager, "installProject" | "clearProject" | "languages">; // 安装已提交事实，失败会阻断 loaded。
+  private readonly cache: Pick<
+    CacheManager,
+    "installProject" | "clearProject" | "languages" | "pauseProjectReads"
+  >;
+
+  private close_participant: ProjectCloseParticipant | null = null; // GUI Agent 会话收尾可能需要最后一次写入。
 
   private readonly write_store: ProjectWriteStore; // loaded 工程任务输入统一交给运行期唯一写入口
 
@@ -120,7 +130,7 @@ export class ProjectLifecycleService {
     app_setting_service: AppSettingService,
     paths: AppPathService,
     log_manager: LogManager,
-    cache: Pick<CacheManager, "installProject" | "clearProject" | "languages">,
+    cache: ProjectLifecycleService["cache"],
     write_store: ProjectWriteStore,
     private readonly pdf_execution: PDFExecution,
     native_fs: NativeFs = default_native_fs,
@@ -142,6 +152,11 @@ export class ProjectLifecycleService {
       log_manager,
       native_fs,
     );
+  }
+
+  /** GUI 装配后，先结算 Agent 对旧工程的写入，再确认主文件完整。 */
+  public bind_project_close_participant(participant: ProjectCloseParticipant): void {
+    this.close_participant = participant;
   }
 
   /**
@@ -298,9 +313,27 @@ export class ProjectLifecycleService {
     snapshot: ProjectDataSnapshot,
   ): Promise<JsonRecord> {
     try {
-      this.cache.installProject(project_path, snapshot);
-      await this.session_state.mark_loaded(project_path);
-      return this.build_loaded_project_response(project_path, snapshot.languages);
+      const publish = async () => {
+        this.cache.installProject(project_path, snapshot);
+        await this.session_state.mark_loaded(project_path);
+        return this.build_loaded_project_response(project_path, snapshot.languages);
+      };
+      const previous = this.session_state.snapshot();
+      if (
+        previous.loaded &&
+        this.native_fs.to_identity_path(previous.projectPath) !==
+          this.native_fs.to_identity_path(project_path)
+      ) {
+        return await this.finish_project_close(previous.projectPath, async () => {
+          try {
+            return await publish();
+          } catch (error) {
+            await this.restore_after_publish_failure(previous.projectPath);
+            throw error;
+          }
+        });
+      }
+      return await publish();
     } catch (cause) {
       if (AppErrors.is_app_error(cause) && cause.code === "data.committed_sync_failed") throw cause;
       throw new AppErrors.AppError("data.committed_sync_failed", {
@@ -689,9 +722,10 @@ export class ProjectLifecycleService {
     return await this.runtime_gate.run_project_write(async () => {
       const state = this.session_state.snapshot();
       if (state.loaded && state.projectPath !== "") {
-        this.cache.clearProject(state.projectPath);
-        await this.session_state.clear();
-        await this.database.close_project(state.projectPath);
+        await this.finish_project_close(state.projectPath, async () => {
+          this.cache.clearProject(state.projectPath);
+          await this.session_state.clear();
+        });
       } else {
         await this.session_state.clear();
       }
@@ -702,6 +736,69 @@ export class ProjectLifecycleService {
         },
       };
     });
+  }
+
+  /** B 已提交但发布未完成：用 A 的已提交事实恢复缓存、Agent 和登记，不重放 B。 */
+  private async restore_after_publish_failure(project_path: string): Promise<void> {
+    try {
+      const snapshot = await this.database.read(project_path, (reader) =>
+        new ProjectDataReader(reader).read_snapshot(project_path),
+      );
+      this.cache.installProject(project_path, snapshot);
+      await this.session_state.mark_loaded(project_path);
+    } catch (error) {
+      // 无法恢复时宁可卸载，也不留下指向不同工程的缓存与会话。
+      const failures = [error];
+      try {
+        this.cache.clearProject();
+      } catch (cleanup) {
+        failures.push(cleanup);
+      }
+      try {
+        await this.session_state.clear();
+      } catch (cleanup) {
+        failures.push(cleanup);
+      }
+      this.log_manager.error("切换工程失败后无法恢复原会话。", {
+        source: "project",
+        error: new AggregateError(failures, "Project session recovery failed."),
+      });
+    }
+  }
+
+  /** Gateway、Agent 与缓存均已停止，不再有写入或正文读取可重开句柄。 */
+  public async checkpoint_project_on_shutdown(): Promise<void> {
+    const { loaded, projectPath } = this.session_state.snapshot();
+    if (loaded) await this.database.close_project(projectPath);
+  }
+
+  /** 到 checkpoint 成功之前，不撤下 A 的缓存事实、公开状态或登记。 */
+  private async finish_project_close<T>(
+    project_path: string,
+    publish: () => Promise<T>,
+  ): Promise<T> {
+    const resume_reads = await this.cache.pauseProjectReads(project_path);
+    const participant = this.close_participant;
+    try {
+      await participant?.suspend();
+      await this.database.close_project(project_path);
+    } catch (error) {
+      resume_reads();
+      try {
+        await participant?.resume(project_path);
+      } catch (recovery) {
+        this.log_manager.error("工程关闭失败后无法恢复 Agent 会话。", {
+          source: "project",
+          error: recovery,
+        });
+      }
+      throw error;
+    }
+    try {
+      return await publish();
+    } finally {
+      resume_reads();
+    }
   }
 
   /**

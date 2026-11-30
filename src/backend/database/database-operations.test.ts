@@ -113,29 +113,33 @@ afterEach(async () => {
   fs.rmSync(temp_dir, { recursive: true, force: true });
 });
 
-it("真实 Electron 的预览和高版本确认等待保持单文件及原始字节", async () => {
-  await build({
-    configFile: false,
-    logLevel: "silent",
-    build: {
-      outDir: path.join(temp_dir, "bundle"),
-      lib: {
-        entry: path.resolve("src/backend/database/database-operations.ts"),
-        formats: ["es"],
-        fileName: () => "database.mjs",
+it(
+  "真实 Electron 的预览不改原文件，关闭显式回写 WAL 且不创建缺失文件",
+  { timeout: 45_000 },
+  async () => {
+    await build({
+      configFile: false,
+      logLevel: "silent",
+      build: {
+        outDir: path.join(temp_dir, "bundle"),
+        lib: {
+          entry: path.resolve("src/backend/database/database-operations.ts"),
+          formats: ["es"],
+          fileName: () => "database.mjs",
+        },
+        rolldownOptions: { external: [/^node:/u], platform: "node" },
+        minify: false,
       },
-      rolldownOptions: { external: [/^node:/u], platform: "node" },
-      minify: false,
-    },
-  });
-  const entry = path.join(temp_dir, "probe.mjs");
-  fs.writeFileSync(
-    entry,
-    `
+    });
+    const entry = path.join(temp_dir, "probe.mjs");
+    fs.writeFileSync(
+      entry,
+      `
     import assert from 'node:assert/strict';
     import fs from 'node:fs';
+    import { DatabaseSync } from 'node:sqlite';
     import { ProjectDatabase } from ${JSON.stringify(pathToFileURL(path.join(temp_dir, "bundle/database.mjs")).href)};
-    const file = ${JSON.stringify(path.join(temp_dir, "electron.lg"))};
+    const file = ${JSON.stringify(path.join(temp_dir, "electron # %.lg"))};
     const database = new ProjectDatabase('1.0.0');
     try {
       await database.create_project(file, 'electron');
@@ -150,20 +154,48 @@ it("真实 Electron 的预览和高版本确认等待保持单文件及原始字
       check();
       await assert.rejects(database.prepare(file), {code: 'project.newer_app_version'});
       check();
-      console.log('project-query-ok', JSON.stringify(process.versions));
+      // 保持一个空闲连接，避免其关闭时自动回写掩盖待验证的显式 checkpoint。
+      const holder = new DatabaseSync(file);
+      try {
+        const reader = new DatabaseSync(file, { readOnly: true });
+        try {
+          reader.exec('BEGIN');
+          reader.prepare('SELECT COUNT(*) FROM meta').get();
+          await database.transaction(file, writer => writer.set_meta(file, 'electron_checkpoint', 'saved'));
+          await assert.rejects(database.close_project(file), { code: 'database.busy' });
+          assert.deepEqual(fs.readFileSync(file), original);
+        } finally {
+          reader.close();
+        }
+        await database.close_project(file);
+        fs.copyFileSync(file, file + '.copy');
+        assert.equal((await database.get_all_meta(file + '.copy')).electron_checkpoint, 'saved');
+        const copy = new DatabaseSync(file + '.copy', { readOnly: true });
+        try {
+          assert.equal(copy.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+        } finally {
+          copy.close();
+        }
+      } finally {
+        holder.close();
+      }
+      await assert.rejects(database.close_project(file + '.missing'), { code: 'project.not_found' });
+      assert.equal(fs.existsSync(file + '.missing'), false);
+      console.log('project-checkpoint-ok', JSON.stringify(process.versions));
     } finally {
       await database.close();
     }
   `,
-  );
-  const executable = createRequire(import.meta.url)("electron") as string;
-  const result = await promisify(execFile)(executable, [entry], {
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-    timeout: 30_000,
-    windowsHide: true,
-  });
-  expect(result.stdout).toContain("project-query-ok");
-});
+    );
+    const executable = createRequire(import.meta.url)("electron") as string;
+    const result = await promisify(execFile)(executable, [entry], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+      timeout: 30_000,
+      windowsHide: true,
+    });
+    expect(result.stdout).toContain("project-checkpoint-ok");
+  },
+);
 
 describe("ProjectDatabase", () => {
   it("查询批次拒绝写 SQL，成功与失败都释放连接", async () => {
@@ -521,6 +553,49 @@ describe("ProjectDatabase", () => {
       database.export_snapshot(project_path("missing.lg"), missing_output),
     ).rejects.toMatchObject({ code: "project.not_found" });
     expect(fs.existsSync(missing_output)).toBe(false);
+  });
+
+  it("工程关闭遇到 WAL 读事务时报告 busy，活跃快照和重试后的主文件都包含最新提交", async () => {
+    const { database, lg_path } = await create_database_project("checkpoint # %");
+    const live_copy = project_path("active-copy.lg");
+    const snapshot = project_path("active-snapshot.lg");
+    const closed_copy = project_path("closed-copy.lg");
+    {
+      using reader = new DatabaseSync(lg_path, { readOnly: true });
+      reader.exec("BEGIN");
+      expect(
+        reader.prepare("SELECT value FROM meta WHERE key = 'checkpoint_probe'").get(),
+      ).toBeUndefined();
+      await database.transaction(lg_path, (writer) =>
+        writer.set_meta(lg_path, "checkpoint_probe", "saved"),
+      );
+      fs.copyFileSync(lg_path, live_copy);
+      using stale = new DatabaseSync(live_copy);
+      expect(
+        stale.prepare("SELECT value FROM meta WHERE key = 'checkpoint_probe'").get(),
+      ).toBeUndefined();
+      await database.export_snapshot(lg_path, snapshot);
+      expect(has_project_sidecar(snapshot)).toBe(false);
+      expect(await read_meta(database, snapshot, "checkpoint_probe", null)).toBe("saved");
+      await expect(database.close_project(lg_path)).rejects.toMatchObject({
+        code: "database.busy",
+      });
+      expect(await read_meta(database, lg_path, "checkpoint_probe", null)).toBe("saved");
+    }
+    await database.close_project(lg_path);
+    fs.copyFileSync(lg_path, closed_copy);
+    expect(await read_meta(database, closed_copy, "checkpoint_probe", null)).toBe("saved");
+    using reopened = new DatabaseSync(closed_copy, { readOnly: true });
+    expect(reopened.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+  });
+
+  it("收尾不创建已经移走的工程", async () => {
+    const database = create_database();
+    const missing = project_path("missing-checkpoint.lg");
+    await expect(database.close_project(missing)).rejects.toMatchObject({
+      code: "project.not_found",
+    });
+    expect(fs.existsSync(missing)).toBe(false);
   });
 
   it("替换失败时被覆盖工程连同遗留 WAL 原样归位，成功后新工程不重放旧 WAL", async () => {

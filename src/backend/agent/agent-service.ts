@@ -964,6 +964,16 @@ export class AgentService {
     }
     return this.ack();
   }
+  /** 旧工程回写前落盘 SDK 写入并关闭入口；公开工程尚未切换。 */
+  public suspend_project_chat(): Promise<void> {
+    return this.transition(() => this.close_chat("project_change"));
+  }
+
+  /** 回写失败时恢复同一持久化对话，不重放已结算的操作。 */
+  public resume_project_chat(project_path: string): Promise<void> {
+    return this.transition(() => this.open_project(project_path));
+  }
+
   /** 先解除外部订阅，再等待当前清理与执行退出。 */
   public async dispose(): Promise<void> {
     if (this.disposed) return;

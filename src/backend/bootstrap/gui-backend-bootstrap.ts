@@ -222,6 +222,10 @@ export class GuiBackendBootstrap {
         publish: (topic, payload) => event_stream.publish(topic, payload),
       });
       this.agent = agent;
+      services.project.lifecycle.bind_project_close_participant({
+        suspend: () => agent.suspend_project_chat(),
+        resume: (project_path) => agent.resume_project_chat(project_path),
+      });
       await agent.load_resources();
       resources.settings.set_stream_publisher(event_stream);
       const gateway = new ApiGatewayServer({
@@ -314,7 +318,7 @@ export class GuiBackendBootstrap {
     const gateway = this.gateway;
     this.gateway = null;
     // Gateway 停止受理时同步取消在途接口测试与文件操作，排空须等到目录恢复结束。
-    await Promise.all([
+    const [gateway_stopped, , file_operations_stopped] = await Promise.all([
       this.run_stage(failures, trace, deadline, "gateway.stop", async () => await gateway?.stop()),
       this.run_stage(
         failures,
@@ -335,7 +339,7 @@ export class GuiBackendBootstrap {
     this.resources?.settings.set_stream_publisher(null);
     const agent = this.agent;
     this.agent = null;
-    await this.run_stage(
+    const agent_stopped = await this.run_stage(
       failures,
       trace,
       deadline,
@@ -363,7 +367,10 @@ export class GuiBackendBootstrap {
       trace,
       deadline,
       "services.dispose",
-      async () => await services?.dispose(),
+      async () =>
+        await services?.dispose({
+          checkpointLoadedProject: gateway_stopped && file_operations_stopped && agent_stopped,
+        }),
     );
 
     const resources = this.resources;
@@ -389,19 +396,20 @@ export class GuiBackendBootstrap {
     deadline: number,
     stage: string,
     operation: () => Promise<void>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const started_at = Date.now();
     const budget = Math.min(SHUTDOWN_STAGE_TIMEOUT_MS, deadline - started_at);
     if (budget <= 0) {
       // 总预算耗尽后不再启动新阶段，剩余资源随 worker 终止一并回收。
       trace(`${stage}.skipped`, { reason: "shutdown_budget_exhausted" });
       failures.push(new Error(`Shutdown budget exhausted before ${stage}.`));
-      return;
+      return false;
     }
     trace(`${stage}.begin`, { budget_ms: budget });
     try {
       await with_timeout(stage, operation(), budget);
       trace(`${stage}.end`, { elapsed_ms: Date.now() - started_at });
+      return true;
     } catch (error) {
       trace(`${stage}.failed`, {
         elapsed_ms: Date.now() - started_at,
@@ -409,6 +417,7 @@ export class GuiBackendBootstrap {
         error: error instanceof Error ? error.message : String(error),
       });
       failures.push(error);
+      return false;
     }
   }
 }

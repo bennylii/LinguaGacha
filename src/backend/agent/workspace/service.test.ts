@@ -835,7 +835,7 @@ describe("AgentWorkspaceService", () => {
     await fixture.service.run(VALID_WORKSPACE_SCRIPT, new AbortController().signal);
   });
 
-  it("并行落盘失败会等待其它写入结算后再清理半成品", async () => {
+  it.each(["异步写入", "同步创建"])("并行落盘遇到%s失败时等待其它写入再清理", async (mode) => {
     const native_fs = new NativeFs();
     let release_delayed_write = (): void => undefined;
     const delayed_write_release = new Promise<void>((resolve) => {
@@ -848,21 +848,28 @@ describe("AgentWorkspaceService", () => {
     let delayed_write_pending = false;
     let cleanup_started_while_write_pending = false;
     const original_write_file = native_fs.write_file.bind(native_fs);
-    vi.spyOn(native_fs, "write_file").mockImplementation(async (file_path, content) => {
+    const failure = new Error("snapshot write failed");
+    vi.spyOn(native_fs, "write_file").mockImplementation((file_path, content) => {
       const normalized_path = file_path.replaceAll("\\", "/");
       if (normalized_path.endsWith(AGENT_WORKSPACE_CONTRACT.datasets.items!.reference)) {
         delayed_write_pending = true;
         mark_delayed_write_started();
-        await delayed_write_release;
-        await original_write_file(file_path, content);
-        delayed_write_pending = false;
-        return;
+        return delayed_write_release.then(async () => {
+          await original_write_file(file_path, content);
+          delayed_write_pending = false;
+        });
       }
-      if (file_path.endsWith(AGENT_WORKSPACE_PATHS.contract)) {
-        await delayed_write_started;
-        throw new Error("contract write failed");
+      if (mode === "异步写入" && file_path.endsWith(AGENT_WORKSPACE_PATHS.contract)) {
+        return delayed_write_started.then(() => {
+          throw failure;
+        });
       }
-      await original_write_file(file_path, content);
+      if (
+        mode === "同步创建" &&
+        normalized_path.endsWith(AGENT_WORKSPACE_CHANGE_PATHS.items.updates)
+      )
+        throw failure;
+      return original_write_file(file_path, content);
     });
     const original_remove_async = native_fs.remove_async.bind(native_fs);
     vi.spyOn(native_fs, "remove_async").mockImplementation(async (target_path, options) => {
@@ -872,14 +879,12 @@ describe("AgentWorkspaceService", () => {
     const fixture = await create_fixture(temp_dir, native_fs);
 
     const environment_files = fs.readdirSync(fixture.workspace_root);
-    const script = run_workspace(fixture);
+    const failed = expect(run_workspace(fixture)).rejects.toMatchObject({ cause: failure });
     await delayed_write_started;
     await new Promise<void>((resolve) => setImmediate(resolve));
     release_delayed_write();
 
-    await expect(script).rejects.toMatchObject({
-      cause: expect.objectContaining({ message: "contract write failed" }),
-    });
+    await failed;
     expect(cleanup_started_while_write_pending).toBe(false);
     expect(fs.readdirSync(fixture.workspace_root).sort()).toEqual([...environment_files].sort());
   });
@@ -915,6 +920,115 @@ describe("AgentWorkspaceService", () => {
     expect(
       read_json(path.join(fixture.active_path(), AGENT_WORKSPACE_PATHS.projectMeta)),
     ).toMatchObject({ counts: { items: 1 } });
+  });
+
+  it.each([
+    { phase: "open", dataset: "warnings", errno: "ENOENT", code: "file.not_found" },
+    { phase: "create", dataset: "itemExtra", errno: "EACCES", code: "file.io_failed" },
+    { phase: "write", dataset: "itemExtra", errno: "ENOSPC", code: "file.io_failed" },
+    { phase: "close", dataset: "pages", errno: "EIO", code: "file.io_failed" },
+  ] as const)("JSONL $phase 失败时收回句柄、保留旧快照并允许重试", async (test) => {
+    const native_fs = new NativeFs();
+    const fixture = await create_fixture(temp_dir, native_fs);
+    await run_workspace(fixture);
+    const entries = path.join(fixture.active_path(), AGENT_WORKSPACE_PATHS.items);
+    const extra = path.join(fixture.active_path(), AGENT_WORKSPACE_PATHS.itemExtra);
+    const previous_entries = fs.readFileSync(entries, "utf-8");
+    const previous_extra = fs.readFileSync(extra, "utf-8");
+    const staging = path.join(fixture.workspace_root, AGENT_WORKSPACE_SNAPSHOT_STAGING);
+    const target = path.join(staging, AGENT_WORKSPACE_PATHS[test.dataset]);
+    const original_create = native_fs.create_write_stream.bind(native_fs);
+    const original_remove = native_fs.remove_async.bind(native_fs);
+    const streams: fs.WriteStream[] = [];
+    const closed_at_cleanup: boolean[] = [];
+    const failure = Object.assign(new Error(`fixture ${test.phase} failed`), {
+      code: test.errno,
+      syscall: test.phase === "create" ? "open" : test.phase,
+      path: target,
+    });
+    const create = vi.spyOn(native_fs, "create_write_stream").mockImplementation((file_path) => {
+      let stream: fs.WriteStream;
+      if (file_path === target) {
+        if (test.phase === "create") throw failure;
+        if (test.phase === "open") {
+          stream = fs.createWriteStream(path.join(temp_dir, "missing-parent", "warnings.jsonl"));
+        } else if (test.phase === "write") {
+          let first_write = true;
+          stream = fs.createWriteStream(file_path, {
+            fs: {
+              open: fs.open,
+              close: fs.close,
+              write: (fd, data, offset, length, position, callback) => {
+                if (first_write) {
+                  first_write = false;
+                  fs.write(fd, data, offset, length, position, callback);
+                  return;
+                }
+                setImmediate(() => callback(failure, 0));
+              },
+            },
+          });
+        } else {
+          native_fs.make_dir(path.dirname(file_path));
+          stream = fs.createWriteStream(file_path, {
+            fs: {
+              open: fs.open,
+              write: fs.write,
+              close: (fd, callback) => fs.close(fd, (error) => callback(error ?? failure)),
+            },
+          });
+        }
+      } else if (
+        test.phase === "create" &&
+        file_path === path.join(staging, AGENT_WORKSPACE_PATHS.items)
+      ) {
+        // 把可能被旧实现遗留的句柄放在暂存目录外，防止夹具清理掩盖失败原因。
+        stream = original_create(path.join(temp_dir, "first-stream.jsonl"));
+      } else {
+        stream = original_create(file_path);
+      }
+      streams.push(stream);
+      return stream;
+    });
+    const remove = vi.spyOn(native_fs, "remove_async").mockImplementation(async (file, options) => {
+      if (file === staging && streams.length > 0) {
+        closed_at_cleanup.push(...streams.map((stream) => stream.closed));
+      }
+      await original_remove(file, options);
+    });
+
+    try {
+      fixture.items.reverse();
+      fixture.snapshot.sectionRevisions.items = 2;
+      await expect(run_workspace(fixture)).rejects.toMatchObject({
+        code: test.code,
+        public_details: { phase: "prepare_snapshot" },
+        cause: test.phase === "open" ? expect.objectContaining({ code: test.errno }) : failure,
+      });
+      expect(fixture.run).toHaveBeenCalledOnce();
+      expect(closed_at_cleanup).toHaveLength(streams.length);
+      expect(closed_at_cleanup).not.toContain(false);
+      expect(fs.existsSync(staging)).toBe(false);
+      expect(fs.readFileSync(entries, "utf-8")).toBe(previous_entries);
+      expect(fs.readFileSync(extra, "utf-8")).toBe(previous_extra);
+    } finally {
+      create.mockRestore();
+      remove.mockRestore();
+      for (const stream of streams) {
+        if (!stream.closed) {
+          await new Promise<void>((resolve) => {
+            stream.once("close", resolve);
+            stream.destroy();
+          });
+        }
+      }
+    }
+
+    await run_workspace(fixture);
+    expect(fixture.run).toHaveBeenCalledTimes(2);
+    for (const file of [entries, extra]) {
+      expect(read_jsonl(file).map((row) => row["item_id"])).toEqual([2, 1]);
+    }
   });
 
   it("替换快照中途失败会清空混合结果并允许重建", async () => {

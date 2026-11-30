@@ -176,16 +176,19 @@ export async function run_backend_runtime(args: {
       if (message.type === "stop") {
         trace("stop_requested", { request_id: message.requestId });
         reject_pending_host_requests(new Error("Backend runtime is closed."));
-        await with_timeout(
-          "bootstrap.stop",
-          bootstrap.stop(),
-          // 关闭本身已在各阶段内限时，这里只兜住 stop 管道本身不结算的极端情况。
-          SHUTDOWN_TOTAL_TIMEOUT_MS + SHUTDOWN_STAGE_TIMEOUT_MS,
-        ).catch((error: unknown) => {
+        try {
+          await with_timeout(
+            "bootstrap.stop",
+            bootstrap.stop(),
+            // 关闭本身已在各阶段内限时，这里只兜住 stop 管道本身不结算的极端情况。
+            SHUTDOWN_TOTAL_TIMEOUT_MS + SHUTDOWN_STAGE_TIMEOUT_MS,
+          );
+          respond(message.requestId, { ok: true, data: null });
+        } catch (error) {
           trace("stop_failed", { message: error instanceof Error ? error.message : String(error) });
-        });
+          respond(message.requestId, { ok: false, error: to_log_error(error) });
+        }
         trace("stop_responded");
-        respond(message.requestId, { ok: true, data: null });
         args.port.close?.();
         return;
       }

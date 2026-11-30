@@ -56,16 +56,17 @@ export class ProjectItemTextReader {
     this.chunks.clear();
   }
 
-  /** 释放只读连接；关闭失败的底层句柄不再复用。 */
+  /** 释放只读连接；仍打开的句柄保留给下一次收尾重试。 */
   public close(): void {
     this.invalidate();
     const db = this.db;
-    this.db = null;
     if (db === null || !db.isOpen) return;
     try {
       db.close();
     } catch (error) {
       throw database_error(error, this.project_path, "close_item_text_reader");
+    } finally {
+      if (!db.isOpen) this.db = null;
     }
   }
 

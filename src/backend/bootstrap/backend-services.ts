@@ -529,13 +529,8 @@ export class BackendServices {
   /**
    * 组合根释放运行态资源。Bootstrap 关闭数据库和日志。
    */
-  public async dispose(): Promise<void> {
+  public async dispose(options: { checkpointLoadedProject?: boolean } = {}): Promise<void> {
     const errors: unknown[] = [];
-    try {
-      await this.instances.stop();
-    } catch (error) {
-      errors.push(error);
-    }
     const file_operations = this.stop_file_operations();
     const remote_workspace = this.remote.workspace.dispose().catch((error: unknown) => {
       errors.push(error);
@@ -568,6 +563,14 @@ export class BackendServices {
     }
     try {
       await this.cache_manager.dispose();
+      if (options.checkpointLoadedProject && errors.length === 0) {
+        await this.project.lifecycle.checkpoint_project_on_shutdown();
+      }
+    } catch (error) {
+      errors.push(error);
+    }
+    try {
+      await this.instances.stop();
     } catch (error) {
       errors.push(error);
     }

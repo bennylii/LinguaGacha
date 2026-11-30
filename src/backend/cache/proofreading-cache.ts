@@ -244,8 +244,7 @@ export class ProofreadingCache {
 
   /** 组合根关闭时停止同步并等待生产会话目录删除完成。 */
   public async dispose(): Promise<void> {
-    this.cancel_sync();
-    await this.sync_settled;
+    await this.settle_project_sync();
     const current_path = this.synced_state?.projectId;
     if (this.fixed_query_port !== null && current_path !== undefined) {
       this.fixed_query_port.dispose_project(current_path);
@@ -260,6 +259,12 @@ export class ProofreadingCache {
     this.unavailable_key = null;
     this.unavailable_error = null;
     this.rebuild_attempted_key = null;
+  }
+
+  /** 停止派发当前同步的源库读取，等在途批次释放连接和游标。 */
+  public async settle_project_sync(): Promise<void> {
+    this.cancel_sync();
+    await this.sync_settled;
   }
 
   /** 文本依赖变化只撤销评估身份，独立的文件和页面事实可继续复用。 */

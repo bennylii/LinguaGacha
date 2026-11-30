@@ -28,6 +28,9 @@ import { adapt_project_change } from "./project-write-event-adapter";
 import { RuntimeOperationGate } from "../runtime-operation-gate";
 import { ProjectWriteStore } from "./project-write-store";
 import { create_item } from "../../domain/item";
+import { CacheManager } from "../cache/cache-manager";
+import { ComputeWorkerClient } from "../worker/compute-worker-client";
+import { ProjectDataReader } from "./project-data-reader";
 import {
   DEFAULT_PROJECT_LANGUAGE_SETTINGS,
   type ProjectLanguageSettings,
@@ -1242,11 +1245,13 @@ describe("ProjectLifecycleService", () => {
 
   it("高版本打开在业务写入前释放占用并保留当前会话，确认后可重试", async () => {
     const project_path = path.join(create_temp_dir(), "newer.lg");
+    const current_path = path.join(path.dirname(project_path), "current.lg");
     const database = new ProjectDatabase("1.0.0");
-    const session_state = create_session_state({ loaded: true, projectPath: "current.lg" });
+    const session_state = create_session_state({ loaded: true, projectPath: current_path });
     const project_event_handler = vi.fn();
     const service = create_service({ database, session_state, project_event_handler });
     try {
+      await database.create_project(current_path, "current");
       await database.create_project(project_path, "newer");
       await database.transaction(project_path, (writer) =>
         writer.set_meta(project_path, "target_app_version", "2.0.0"),
@@ -1256,7 +1261,7 @@ describe("ProjectLifecycleService", () => {
         code: "project.newer_app_version",
         public_details: { target_app_version: "2.0.0", current_app_version: "1.0.0" },
       });
-      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: "current.lg" });
+      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: current_path });
       expect(project_event_handler).not.toHaveBeenCalled();
       expect(fs.readFileSync(project_path)).toEqual(before);
       await service.load_project({ path: project_path, confirmed_target_app_version: "2.0.0" });
@@ -1290,7 +1295,7 @@ describe("ProjectLifecycleService", () => {
     }
   });
 
-  it("unload 先发布内部卸载事件，再清理会话和 database 缓存", async () => {
+  it("unload 确认数据库回写后才清空缓存和会话", async () => {
     const calls: string[] = [];
     const project_path = "E:/Project/demo.lg";
     const database = create_database({ calls });
@@ -1312,7 +1317,7 @@ describe("ProjectLifecycleService", () => {
       },
     });
 
-    expect(calls).toEqual(["cache", "closeProject"]);
+    expect(calls).toEqual(["closeProject", "cache"]);
     expect(database.close_project).toHaveBeenCalledWith(project_path);
   });
 
@@ -1327,6 +1332,108 @@ describe("ProjectLifecycleService", () => {
 
     expect(database.close_project).not.toHaveBeenCalled();
   });
+
+  it.each(["unload", "load", "create"] as const)(
+    "%s 遇到 A 的 WAL 读事务时不发布新状态，重试后只复制主文件也有最新译文和修订",
+    async (operation) => {
+      const root = create_temp_dir();
+      const a = path.join(root, "a.lg");
+      const b = path.join(root, "b.lg");
+      const copy = path.join(root, "a-copy.lg");
+      const source = write_file(path.join(root, "source.txt"), "source");
+      const database = new ProjectDatabase("1.0.0");
+      const worker = new ComputeWorkerClient({ execution: { kind: "in_process" } });
+      const cache = new CacheManager({ database, logManager: null, workerClient: worker });
+      const session_state = create_session_state();
+      const service = create_service({ database, session_state, cache });
+      try {
+        await service.create_project_commit({ path: a, source_paths: [source] });
+        const [item] = await cache.readTranslationItems();
+        const item_id = item!.item_id;
+        const expired_cursor = cache.items.readBatches(
+          { max_items: 1, max_bytes: 4096 },
+          (row) => row,
+        );
+        if (operation === "load") {
+          await database.create_project(b, "B", (writer) =>
+            writer.set_meta(b, "updated_at", "before"),
+          );
+        }
+        const checkpoint = database.close_project.bind(database);
+        const close_project = vi
+          .spyOn(database, "close_project")
+          .mockImplementation(async (target) => {
+            expect(target).toBe(a);
+            expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a });
+            await expect(cache.items.readItem(item_id)).rejects.toMatchObject({
+              code: "runtime.cancelled",
+            });
+            await checkpoint(target);
+          });
+        let revision = 0;
+        {
+          using reader = new DatabaseSync(a, { readOnly: true });
+          reader.exec("BEGIN");
+          reader.prepare("SELECT count(*) FROM items").get();
+          revision = await database.transaction(a, (writer) => {
+            writer.patch_item_translation_fields(a, [
+              { item_id, next: { dst: "最新译文", name_dst: null, status: "PROCESSED" } },
+            ]);
+            return Number(writer.bump_section_revisions(a, ["items"]).items);
+          });
+          const transaction = vi.spyOn(database, "transaction");
+          const create = vi.spyOn(database, "create_project");
+          const publish = vi.fn();
+          session_state.subscribe_change(publish);
+          if (operation === "unload") {
+            await expect(service.unload_project()).rejects.toMatchObject({ code: "database.busy" });
+          } else {
+            const switching =
+              operation === "load"
+                ? service.load_project({ path: b })
+                : service.create_project_commit({ path: b, source_paths: [source] });
+            await expect(switching).rejects.toMatchObject({
+              code: "data.committed_sync_failed",
+              public_details: { committed: true, action: "reload_project" },
+            });
+            if (operation === "load") {
+              expect(transaction.mock.calls.filter(([target]) => target === b)).toHaveLength(1);
+              expect((await database.get_all_meta(b)).updated_at).not.toBe("before");
+            } else {
+              expect(create).toHaveBeenCalledOnce();
+              const items = await database.read(b, (db) => db.get_all_items(b));
+              expect(items).toEqual([expect.objectContaining({ src: "source" })]);
+            }
+          }
+          expect(publish).not.toHaveBeenCalled();
+          expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a });
+          expect(cache.snapshot().projectPath).toBe(a);
+          await expect(cache.items.readItem(item_id)).resolves.toMatchObject({ dst: "最新译文" });
+        }
+        if (operation === "unload") {
+          await service.unload_project();
+          expect(session_state.snapshot()).toEqual({ loaded: false, projectPath: "" });
+        } else {
+          await service.load_project({ path: b }); // 恢复已提交事实，不重新创建 B。
+          expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: b });
+        }
+        expect(close_project).toHaveBeenCalledTimes(2);
+        await expect(expired_cursor.next()).rejects.toMatchObject({ code: "runtime.cancelled" });
+        fs.copyFileSync(a, copy);
+        const snapshot = await database.read(copy, (db) => ({
+          item: db.get_all_items(copy)[0],
+          revision: new ProjectDataReader(db).read_snapshot(copy).section_revisions.items,
+        }));
+        expect(snapshot).toMatchObject({ item: { dst: "最新译文" }, revision });
+        using copied = new DatabaseSync(copy, { readOnly: true });
+        expect(copied.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+      } finally {
+        await cache.dispose();
+        await worker.dispose();
+        await database.close();
+      }
+    },
+  );
 
   // 每个用例独占临时目录，隔离工程和来源文件。
   function create_temp_dir(): string {
@@ -1353,6 +1460,7 @@ describe("ProjectLifecycleService", () => {
       error: ReturnType<typeof vi.fn>;
     };
     project_event_handler?: CacheLifecycleHandler;
+    cache?: ConstructorParameters<typeof ProjectLifecycleService>[7];
     task_busy?: boolean;
     remote_import?: RemoteNovelImportPort;
   }): ProjectLifecycleService {
@@ -1370,13 +1478,14 @@ describe("ProjectLifecycleService", () => {
         builtinRoot: path.join(app_root, "builtin"),
       }),
       options.log_manager ?? create_log_manager(),
-      {
+      options.cache ?? {
         installProject: (projectPath, snapshot) => {
           languages = snapshot.languages;
           return project_event_handler({ projectPath, snapshot });
         },
         clearProject: (projectPath) => project_event_handler({ projectPath: projectPath ?? "" }),
         languages: { readBlock: () => languages } as never,
+        pauseProjectReads: async () => () => {},
       },
       new ProjectWriteStore(options.database, () => undefined, null),
       create_pdf_execution(),

@@ -528,67 +528,76 @@ export class AgentWorkspaceService {
         : [];
       await this.native_fs.make_dir_async(this.work_path);
       let item_count = 0;
-      const item_write = this.options.database.read_items_in_asset_order(
-        project_path,
-        async (items) => {
-          item_count = await write_item_jsonl_pair(
-            this.native_fs,
-            path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.items),
-            path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.itemExtra),
-            items,
-          );
-        },
-      );
-      // 所有并行写入必须结算后再清理。否则迟到写入会在失败目录删除后复活半成品。
-      const write_results = await Promise.allSettled([
-        ...Object.entries(AGENT_WORKSPACE_REFERENCES).map(([relative_path, content]) =>
-          this.native_fs.write_file(path.join(this.snapshot_staging_path, relative_path), content),
+      const write_tasks = [
+        () =>
+          this.options.database.read_items_in_asset_order(project_path, async (items) => {
+            item_count = await write_item_jsonl_pair(this.open_snapshot_jsonl, items);
+          }),
+        ...Object.entries(AGENT_WORKSPACE_REFERENCES).map(
+          ([relative_path, content]) =>
+            () =>
+              this.native_fs.write_file(
+                path.join(this.snapshot_staging_path, relative_path),
+                content,
+              ),
         ),
-        write_jsonl_file(
-          this.native_fs,
-          path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.pages),
-          pdf_documents.flatMap(({ file_path, document }) =>
-            document.pages.map((page) => ({
-              file_path,
-              fp: agent_workspace_page_fingerprint(file_path, document.digest, page),
-              digest: document.digest,
-              ...page,
-            })),
-          ) as unknown as JsonRecord[],
-        ),
-        write_json_file(
-          this.native_fs,
-          path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.contract),
-          AGENT_WORKSPACE_CONTRACT,
-        ),
-        write_json_file(
-          this.native_fs,
-          path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.prompts),
-          Object.fromEntries(
-            Object.entries(prompts).map(([kind, text]) => [
-              kind,
-              project_agent_workspace_prompt(kind as "translation", text),
-            ]),
-          ),
-        ),
-        ...QUALITY_RULE_KINDS.map((kind) =>
+        () =>
           write_jsonl_file(
+            this.open_snapshot_jsonl,
+            AGENT_WORKSPACE_PATHS.pages,
+            pdf_documents.flatMap(({ file_path, document }) =>
+              document.pages.map((page) => ({
+                file_path,
+                fp: agent_workspace_page_fingerprint(file_path, document.digest, page),
+                digest: document.digest,
+                ...page,
+              })),
+            ) as unknown as JsonRecord[],
+          ),
+        () =>
+          write_json_file(
             this.native_fs,
-            path.join(this.snapshot_staging_path, AGENT_WORKSPACE_QUALITY_ENTRY_PATHS[kind]),
-            map_iterable(quality_entries[kind], (entry, index) =>
-              project_agent_workspace_quality_entry(kind, entry, index),
+            path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.contract),
+            AGENT_WORKSPACE_CONTRACT,
+          ),
+        () =>
+          write_json_file(
+            this.native_fs,
+            path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.prompts),
+            Object.fromEntries(
+              Object.entries(prompts).map(([kind, text]) => [
+                kind,
+                project_agent_workspace_prompt(kind as "translation", text),
+              ]),
             ),
           ),
+        ...QUALITY_RULE_KINDS.map(
+          (kind) => () =>
+            write_jsonl_file(
+              this.open_snapshot_jsonl,
+              AGENT_WORKSPACE_QUALITY_ENTRY_PATHS[kind],
+              map_iterable(quality_entries[kind], (entry, index) =>
+                project_agent_workspace_quality_entry(kind, entry, index),
+              ),
+            ),
         ),
-        ...all_change_paths().map((relative_path) =>
-          this.native_fs.write_file(path.join(this.snapshot_staging_path, relative_path), ""),
+        ...all_change_paths().map(
+          (relative_path) => () =>
+            this.native_fs.write_file(path.join(this.snapshot_staging_path, relative_path), ""),
         ),
-        item_write,
-      ] as const);
-      const write_failure = write_results.find(
-        (result): result is PromiseRejectedResult => result.status === "rejected",
+      ];
+      // 同步构造失败也按任务结算；等所有写入收尾再删暂存，避免迟到写入复活半成品。
+      const write_failures: unknown[] = [];
+      await Promise.all(
+        write_tasks.map(async (write) => {
+          try {
+            await write();
+          } catch (error) {
+            write_failures.push(error);
+          }
+        }),
       );
-      if (write_failure !== undefined) throw write_failure.reason;
+      if (write_failures.length > 0) throw write_failures[0];
       const project_meta: JsonRecord = {
         ...language,
         glossary_enabled: quality_block.glossary.enabled,
@@ -663,15 +672,19 @@ export class AgentWorkspaceService {
     }
   }
 
+  private readonly open_snapshot_jsonl: OpenJsonlWriter = (relative_path) =>
+    create_jsonl_line_writer(
+      this.native_fs,
+      path.join(this.snapshot_staging_path, relative_path),
+      (error) => this.log_snapshot_cleanup_failure(error),
+    );
+
   /** 分页读取 warning 并即时写入暂存文件，页面完成前不占用条目流连接。 */
   private async write_warning_pages_to_staging(
     project_path: string,
     start_snapshot: CacheSnapshot,
   ): Promise<WorkspaceWarningPage> {
-    const writer = create_jsonl_line_writer(
-      this.native_fs,
-      path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.warnings),
-    );
+    const writer = this.open_snapshot_jsonl(AGENT_WORKSPACE_PATHS.warnings);
     let total: number | null = null;
     let offset = 0;
     let last_result: WorkspaceWarningPage | undefined;
@@ -709,7 +722,7 @@ export class AgentWorkspaceService {
       }
       await writer.close();
     } catch (error) {
-      await writer.destroy();
+      await writer.destroy(error);
       throw error;
     }
     if (last_result === undefined) {
@@ -1445,58 +1458,82 @@ function* map_iterable<T>(
 type JsonlLineWriter = Readonly<{
   write(value: JsonRecord): Promise<void>;
   close(): Promise<void>;
-  destroy(): Promise<void>;
+  destroy(primary_error: unknown): Promise<void>;
 }>;
 
-function create_jsonl_line_writer(native_fs: NativeFs, file_path: string): JsonlLineWriter {
+type OpenJsonlWriter = (relative_path: string) => JsonlLineWriter;
+
+function create_jsonl_line_writer(
+  native_fs: NativeFs,
+  file_path: string,
+  log_cleanup_failure: (error: unknown) => void,
+): JsonlLineWriter {
   const stream = native_fs.create_write_stream(file_path);
+  // open 或 write 可能在调用方等待查询或另一条流时失败；建流时就监听并接收拒绝。
+  const completion = finished(stream).then(
+    () => ({ ok: true as const }),
+    (error: unknown) => ({ ok: false as const, error }),
+  );
+  // finished 可以因 error 先结算。文件句柄释放后才允许 Windows 清理暂存目录。
+  const closed = new Promise<void>((resolve) => stream.once("close", resolve));
+  const settled = Promise.all([completion, closed]);
   return {
     write: (value) =>
       new Promise<void>((resolve, reject) => {
+        if (stream.errored !== null) {
+          reject(stream.errored);
+          return;
+        }
         stream.write(`${JsonTool.stringifyStrict(value)}\n`, (error) => {
           if (error === null || error === undefined) resolve();
-          else reject(error);
+          else reject(stream.errored ?? error);
         });
       }),
     close: async () => {
       stream.end();
-      await finished(stream);
+      const [result] = await settled;
+      if (!result.ok) throw result.error;
     },
-    destroy: async () => {
+    destroy: async (primary_error) => {
       stream.destroy();
-      // 失败路径也要等待文件句柄释放，Windows 上才能立即删除暂存目录。
-      await finished(stream).catch(() => undefined);
+      const [result] = await settled;
+      if (result.ok || result.error === primary_error) return;
+      const error = result.error;
+      // 主动销毁未结束的流会报告提前关闭；这不是另一次清理故障。
+      if (error instanceof Error && "code" in error && error.code === "ERR_STREAM_PREMATURE_CLOSE")
+        return;
+      log_cleanup_failure(error);
     },
   };
 }
 
 /** JSONL 逐条严格序列化到流，空集合仍会创建固定文件。 */
 async function write_jsonl_file(
-  native_fs: NativeFs,
-  file_path: string,
+  open_writer: OpenJsonlWriter,
+  relative_path: string,
   values: Iterable<JsonRecord>,
 ): Promise<void> {
-  const writer = create_jsonl_line_writer(native_fs, file_path);
+  const writer = open_writer(relative_path);
   try {
     for (const value of values) await writer.write(value);
     await writer.close();
   } catch (error) {
-    await writer.destroy();
+    await writer.destroy(error);
     throw error;
   }
 }
 
 /** 单次条目流同时写主条目与来源上下文，避免再次保存完整条目数组。 */
 async function write_item_jsonl_pair(
-  native_fs: NativeFs,
-  entries_path: string,
-  extra_path: string,
+  open_writer: OpenJsonlWriter,
   items: Iterable<JsonRecord>,
 ): Promise<number> {
-  const entries = create_jsonl_line_writer(native_fs, entries_path);
-  const extra = create_jsonl_line_writer(native_fs, extra_path);
+  let entries: JsonlLineWriter | undefined;
+  let extra: JsonlLineWriter | undefined;
   let count = 0;
   try {
+    entries = open_writer(AGENT_WORKSPACE_PATHS.items);
+    extra = open_writer(AGENT_WORKSPACE_PATHS.itemExtra);
     for (const item of items) {
       await entries.write(project_agent_workspace_item(item));
       // 来源上下文可能较大，独立成文件避免增加主条目文件的读取成本。
@@ -1510,7 +1547,7 @@ async function write_item_jsonl_pair(
     await extra.close();
     return count;
   } catch (error) {
-    await Promise.all([entries.destroy(), extra.destroy()]);
+    await Promise.all([entries?.destroy(error), extra?.destroy(error)]);
     throw error;
   }
 }

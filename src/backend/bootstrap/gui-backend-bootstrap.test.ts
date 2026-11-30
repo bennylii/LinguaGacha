@@ -10,12 +10,16 @@ import { create_workspace_runtime_fixture } from "../../test/agent-workspace-fix
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BackendResources } from "./backend-resources";
 import { BackendServices } from "./backend-services";
 import { AgentService } from "../agent/agent-service";
+import { AgentChat } from "../agent/agent-chat";
+import { AgentWorkspaceService } from "../agent/workspace/service";
+import { ProjectDatabase } from "../database/database-operations";
 import { WebSearchService } from "../agent/web-search-service";
 import { ApiGatewayServer } from "../api/api-gateway-server";
 
@@ -31,6 +35,114 @@ describe("GuiBackendBootstrap 集成", () => {
     check_catalog = vi.spyOn(PiModelCatalog.prototype, "check").mockResolvedValue(undefined);
   });
   afterEach(() => vi.restoreAllMocks());
+
+  it.each([false, true])("退出回写包含 Agent 最后一次写入，busy 时仍清理：%s", async (busy) => {
+    using temp = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "lg-checkpoint-shutdown-"));
+    const options = create_options(temp.path);
+    const bootstrap = new GuiBackendBootstrap(options);
+    const database = new ProjectDatabase("1.2.3");
+    const project = path.join(temp.path, "test # %.lg");
+    const source = path.join(temp.path, "source.txt");
+    const register = new AppPathService(options).get_user_data_path(
+      "instances",
+      `${process.pid}.json`,
+    );
+    const original_fetch = globalThis.fetch;
+    fs.writeFileSync(source, "source");
+    try {
+      const { backendServices, apiBaseUrl } = await bootstrap.start();
+      await backendServices.project.lifecycle.create_project_commit({
+        path: project,
+        source_paths: [source],
+      });
+      expect(fs.existsSync(register)).toBe(true);
+      const close = AgentChat.prototype.close;
+      const closing_chat = vi
+        .spyOn(AgentChat.prototype, "close")
+        .mockImplementationOnce(async function (this: AgentChat) {
+          await close.call(this);
+          // 模拟 SDK 收尾的最后一次持久化，使用真实 SQLite 写入且不调用模型。
+          await database.transaction(project, (writer) =>
+            writer.set_meta(project, "final_agent_write", "saved"),
+          );
+        });
+      {
+        using reader = new DatabaseSync(project, { readOnly: true });
+        if (busy) {
+          reader.exec("BEGIN");
+          reader.prepare("SELECT count(*) FROM meta").get();
+          await expect(bootstrap.stop()).rejects.toMatchObject({
+            errors: [{ errors: [{ code: "database.busy" }] }],
+          });
+          expect((await database.get_all_meta(project)).final_agent_write).toBe("saved");
+        } else {
+          await expect(bootstrap.stop()).resolves.toBeUndefined();
+          const copy = path.join(temp.path, "copy.lg");
+          fs.copyFileSync(project, copy);
+          expect((await database.get_all_meta(copy)).final_agent_write).toBe("saved");
+          using copied = new DatabaseSync(copy, { readOnly: true });
+          expect(copied.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+        }
+      }
+      expect(closing_chat).toHaveBeenCalledOnce();
+      expect(bootstrap.isStopped()).toBe(true);
+      expect(fs.existsSync(register)).toBe(false);
+      expect(globalThis.fetch).toBe(original_fetch);
+      await expect(fetch(apiBaseUrl + "/api/health")).rejects.toThrow();
+    } finally {
+      await bootstrap.stop();
+      await database.close();
+    }
+  });
+
+  it("busy 与发布失败均恢复 A 的持久化对话，成功切换后才使用 B 的对话", async () => {
+    using temp = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "lg-checkpoint-agent-switch-"));
+    const bootstrap = new GuiBackendBootstrap(create_options(temp.path));
+    const database = new ProjectDatabase("1.2.3");
+    const a = path.join(temp.path, "a.lg");
+    const b = path.join(temp.path, "b.lg");
+    const source = path.join(temp.path, "source.txt");
+    fs.writeFileSync(source, "source");
+    try {
+      const { backendServices, apiBaseUrl } = await bootstrap.start();
+      const lifecycle = backendServices.project.lifecycle;
+      const get_chat_id = async (): Promise<string> => {
+        const response = await (await fetch(apiBaseUrl + "/api/agent/snapshot")).json();
+        expect(response).toMatchObject({ ok: true, data: { chatId: expect.any(String) } });
+        return response.data.chatId;
+      };
+      await lifecycle.create_project_commit({ path: a, source_paths: [source] });
+      const original_chat = await get_chat_id();
+      expect(original_chat).not.toBe("inactive");
+      {
+        using reader = new DatabaseSync(a, { readOnly: true });
+        reader.exec("BEGIN");
+        reader.prepare("SELECT count(*) FROM meta").get();
+        await database.transaction(a, (writer) => writer.set_meta(a, "switch_probe", "saved"));
+        await expect(
+          lifecycle.create_project_commit({ path: b, source_paths: [source] }),
+        ).rejects.toMatchObject({
+          code: "data.committed_sync_failed",
+        });
+        expect(await get_chat_id()).toBe(original_chat);
+      }
+      // A 已回写，但 B 的 Agent 发布失败；真实会话订阅者须一起回到 A。
+      vi.spyOn(AgentWorkspaceService.prototype, "activate_chat").mockRejectedValueOnce(
+        new Error("test publish failure"),
+      );
+      await expect(lifecycle.load_project({ path: b })).rejects.toMatchObject({
+        code: "data.committed_sync_failed",
+      });
+      expect(await get_chat_id()).toBe(original_chat);
+      expect(await backendServices.project.readManifest()).toMatchObject({ projectPath: a });
+      await lifecycle.load_project({ path: b });
+      expect(await get_chat_id()).not.toBe(original_chat);
+      expect(await backendServices.project.readManifest()).toMatchObject({ projectPath: b });
+    } finally {
+      await bootstrap.stop();
+      await database.close();
+    }
+  });
 
   it.each(["create", "import"])(
     "%s 固化原稿期间阻止同目录字体、预览与输出，结束后可重试",
