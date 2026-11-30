@@ -1414,10 +1414,31 @@ describe("ProjectLifecycleService", () => {
           await service.unload_project();
           expect(session_state.snapshot()).toEqual({ loaded: false, projectPath: "" });
         } else {
+          let fail_b_publish = true;
+          let restored_item_dst: string | null | undefined;
+          const unsubscribe_restore_probe = session_state.subscribe_change(async (change) => {
+            if (change.projectPath === b && fail_b_publish) {
+              fail_b_publish = false;
+              throw new Error("publish b failed");
+            }
+            if (change.projectPath === a) {
+              restored_item_dst = (await cache.items.readItem(item_id))?.dst;
+            }
+          });
+          try {
+            await expect(service.load_project({ path: b })).rejects.toMatchObject({
+              code: "data.committed_sync_failed",
+              public_details: { committed: true, action: "reload_project" },
+            });
+            expect(restored_item_dst).toBe("最新译文");
+            expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a });
+          } finally {
+            unsubscribe_restore_probe();
+          }
           await service.load_project({ path: b }); // 恢复已提交事实，不重新创建 B。
           expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: b });
         }
-        expect(close_project).toHaveBeenCalledTimes(2);
+        expect(close_project).toHaveBeenCalledTimes(operation === "unload" ? 2 : 3);
         await expect(expired_cursor.next()).rejects.toMatchObject({ code: "runtime.cancelled" });
         fs.copyFileSync(a, copy);
         const snapshot = await database.read(copy, (db) => ({

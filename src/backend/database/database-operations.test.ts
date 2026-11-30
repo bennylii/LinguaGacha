@@ -598,6 +598,35 @@ describe("ProjectDatabase", () => {
     expect(fs.existsSync(missing)).toBe(false);
   });
 
+  it("超过 Windows 传统路径上限的长路径工程关闭时仍能显式回写 WAL 且不创建缺失文件", async () => {
+    const database = create_database();
+    const native = new NativeFs();
+    const deep_dir = path.join(temp_dir, "a".repeat(120), "b".repeat(120), "中文 # % space");
+    const lg_path = path.join(deep_dir, "long # %.lg");
+    const closed_copy = project_path("long-closed-copy.lg");
+    const missing = path.join(deep_dir, "missing.lg");
+    try {
+      expect(lg_path.length).toBeGreaterThan(260);
+      await database.create_project(lg_path, "long-checkpoint");
+      await database.transaction(lg_path, (writer) =>
+        writer.set_meta(lg_path, "checkpoint_probe", "saved"),
+      );
+      await database.close_project(lg_path);
+      native.copy_file(lg_path, closed_copy);
+      expect(await read_meta(database, closed_copy, "checkpoint_probe", null)).toBe("saved");
+      await expect(database.close_project(missing)).rejects.toMatchObject({
+        code: "project.not_found",
+      });
+      expect(native.exists(missing)).toBe(false);
+    } finally {
+      await database.close();
+      await native.remove_async(path.join(temp_dir, "a".repeat(120)), {
+        recursive: true,
+        force: true,
+      });
+    }
+  });
+
   it("替换失败时被覆盖工程连同遗留 WAL 原样归位，成功后新工程不重放旧 WAL", async () => {
     const { lg_path } = await create_database_project("replace-old");
     const target_path = create_crashed_project(lg_path, "replace-target.lg");

@@ -177,6 +177,7 @@ export class CacheManager implements CacheReadPort {
   /** 仅安装已提交快照，生命周期准备失败时不得调用。 */
   public installProject(project_path: string, snapshot: ProjectDataSnapshot): void {
     this.close_text_reader();
+    this.paused_read_path = null;
     this.project_path = project_path;
     this.epoch += 1;
     this.freshness = "recoverable_error"; // 安装中断后，下次读取必须重建全部基础事实。
@@ -205,6 +206,7 @@ export class CacheManager implements CacheReadPort {
       return;
     }
     this.close_text_reader();
+    this.paused_read_path = null;
     this.project_path = "";
     this.epoch += 1;
     this.freshness = "empty";
@@ -224,7 +226,9 @@ export class CacheManager implements CacheReadPort {
     if (this.project_path !== project_path) return () => {};
     this.paused_read_path = project_path;
     const resume = () => {
-      this.paused_read_path = null;
+      if (this.paused_read_path === project_path) {
+        this.paused_read_path = null;
+      }
     };
     try {
       await this.proofreading.settle_project_sync();

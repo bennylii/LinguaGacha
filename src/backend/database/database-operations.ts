@@ -483,9 +483,14 @@ export class ProjectDatabase {
       const native_path = this.native_fs.to_native_path(normalized_path);
       let filename: string | URL = native_path;
       if (mode === "checkpoint") {
-        // 可写但禁止创建，即使排队检查后文件又被移走。UNC 用路径表示，SQLite 不接受远端 URI authority。
+        // 可写但禁止创建，即使排队检查后文件又被移走。保留 Windows 命名空间长路径并将 UNC 折叠为路径（SQLite 不接受远端 URI authority）。
         const uri = pathToFileURL(native_path);
-        if (uri.hostname !== "") {
+        if (native_path.startsWith("\\\\?\\UNC\\")) {
+          uri.pathname = `//?/UNC/${uri.hostname}${uri.pathname}`;
+          uri.hostname = "";
+        } else if (native_path.startsWith("\\\\?\\")) {
+          uri.pathname = `//?${uri.pathname}`;
+        } else if (uri.hostname !== "") {
           uri.pathname = `//${uri.hostname}${uri.pathname}`;
           uri.hostname = "";
         }

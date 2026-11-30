@@ -18,6 +18,7 @@ import { BackendResources } from "./backend-resources";
 import { BackendServices } from "./backend-services";
 import { AgentService } from "../agent/agent-service";
 import { AgentChat } from "../agent/agent-chat";
+import { AgentRuntimeLog } from "../agent/agent-runtime-log";
 import { AgentWorkspaceService } from "../agent/workspace/service";
 import { ProjectDatabase } from "../database/database-operations";
 import { WebSearchService } from "../agent/web-search-service";
@@ -105,6 +106,7 @@ describe("GuiBackendBootstrap 集成", () => {
     fs.writeFileSync(source, "source");
     try {
       const { backendServices, apiBaseUrl } = await bootstrap.start();
+      const reset_log = vi.spyOn(AgentRuntimeLog.prototype, "reset");
       const lifecycle = backendServices.project.lifecycle;
       const get_chat_id = async (): Promise<string> => {
         const response = await (await fetch(apiBaseUrl + "/api/agent/snapshot")).json();
@@ -138,6 +140,7 @@ describe("GuiBackendBootstrap 集成", () => {
       await lifecycle.load_project({ path: b });
       expect(await get_chat_id()).not.toBe(original_chat);
       expect(await backendServices.project.readManifest()).toMatchObject({ projectPath: b });
+      expect(reset_log).toHaveBeenCalledWith("project");
     } finally {
       await bootstrap.stop();
       await database.close();
