@@ -260,7 +260,14 @@ export class BackendRuntimeClient {
     this.start_reject = null;
     for (const pending of this.pending.values()) pending.reject(error);
     this.pending.clear();
-    if (!this.stopped && this.ready) this.options.onUnexpectedExit(error);
+    if (!this.stopped && this.ready) {
+      // 退出原因只会出现在这里；原生对话框不进入业务日志，留档退出码或 worker 异常栈。
+      this.trace("worker_exit", {
+        message: error.message,
+        stack: error.stack ?? null,
+      });
+      this.options.onUnexpectedExit(error);
+    }
   }
 }
 

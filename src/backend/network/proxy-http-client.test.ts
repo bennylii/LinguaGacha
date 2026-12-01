@@ -1,8 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => {
-  const direct_dispatchers: Array<{ close: ReturnType<typeof vi.fn> }> = [];
-  const proxy_dispatchers: Array<{ uri: string; close: ReturnType<typeof vi.fn> }> = [];
+  const direct_dispatchers: Array<{
+    close: ReturnType<typeof vi.fn>;
+    options: { allowH2?: boolean } | undefined;
+  }> = [];
+  const proxy_dispatchers: Array<{
+    uri: string;
+    close: ReturnType<typeof vi.fn>;
+    options: { allowH2?: boolean } | undefined;
+  }> = [];
   return {
     direct_dispatchers,
     proxy_dispatchers,
@@ -14,9 +21,11 @@ vi.mock("undici", () => {
   /** 记录直连池实例和释放行为。 */
   class Agent {
     public readonly close = vi.fn(async () => undefined);
+    public readonly options: { allowH2?: boolean } | undefined;
 
-    /** 登记直连池，供测试观察释放。 */
-    public constructor() {
+    /** 登记直连池及其选项，供测试观察释放与协议范围。 */
+    public constructor(options?: { allowH2?: boolean }) {
+      this.options = options;
       mocks.direct_dispatchers.push(this);
     }
   }
@@ -24,10 +33,16 @@ vi.mock("undici", () => {
   class ProxyAgent {
     public readonly uri: string;
     public readonly close = vi.fn(async () => undefined);
+    public readonly options: { allowH2?: boolean } | undefined;
 
-    /** 记录代理地址与对应连接池。 */
-    public constructor(uri: string) {
-      this.uri = uri;
+    /** 记录代理地址、对应连接池及协议范围；两种代理构造签名都归一为 URI 加选项。 */
+    public constructor(
+      source: string | { uri: string; allowH2?: boolean },
+      options?: { allowH2?: boolean },
+    ) {
+      const allow_h2 = typeof source === "string" ? options?.allowH2 : source.allowH2;
+      this.uri = typeof source === "string" ? source : source.uri;
+      this.options = allow_h2 === undefined ? undefined : { allowH2: allow_h2 };
       mocks.proxy_dispatchers.push(this);
     }
   }
@@ -122,6 +137,25 @@ describe("ProxyHttpClient", () => {
       expect.objectContaining({ dispatcher: mocks.proxy_dispatchers[0], redirect: "error" }),
       expect.objectContaining({ dispatcher: mocks.proxy_dispatchers[1], redirect: "error" }),
     ]);
+  });
+
+  it("所有连接池只协商 HTTP/1.1，避免 h2 空闲会话终止 backend runtime", async () => {
+    const client = new ProxyHttpClient({
+      resolveProxy: vi.fn(async (url) =>
+        url.endsWith("/a") ? "PROXY 127.0.0.1:7890" : "SOCKS5 127.0.0.1:1080",
+      ),
+    });
+
+    await client.fetch("https://api.example/a");
+    await client.fetch("https://api.example/b");
+    await client.fetch("http://127.0.0.1:8080/v1/chat");
+
+    expect(mocks.direct_dispatchers[0]?.options).toEqual({ allowH2: false });
+    expect(mocks.proxy_dispatchers.map(({ options }) => options)).toEqual([
+      { allowH2: false },
+      { allowH2: false },
+    ]);
+    await client.dispose();
   });
 
   it("loopback 明确直连且不查询应用代理", async () => {

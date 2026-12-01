@@ -16,6 +16,11 @@ type FetchGlobals = Pick<
   "fetch" | "Request" | "Response" | "Headers" | "FormData"
 >;
 
+// Undici 8 默认在 ALPN 中附带 h2；h2 会话空闲超时会以未处理的 InformationalError
+// 销毁底层 socket，直接退出持有该连接池的 backend runtime worker。远端 HTTP 不需要
+// 多路复用，所有连接池显式只协商 HTTP/1.1。
+const HTTP1_ONLY_DISPATCHER = { allowH2: false } as const;
+
 // fetch 与其对象构造器必须来自同一 Undici 版本，避免 Node 内置版本的品牌和 dispatcher 协议差异。
 const FETCH_CONSTRUCTORS = {
   Request: UndiciRequest,
@@ -60,7 +65,7 @@ export class ProxyHttpClient {
     this.redirects = options.redirects ?? "error";
     this.on_transport_failure = options.onTransportFailure ?? null;
     this.resolver = resolver;
-    this.direct_dispatcher = new Agent();
+    this.direct_dispatcher = new Agent(HTTP1_ONLY_DISPATCHER);
   }
 
   /** 普通远端 HTTP 共用此 Fetch，专用安全下载链路显式选择自己的 dispatcher。 */
@@ -138,7 +143,15 @@ export class ProxyHttpClient {
     const existing = this.proxy_dispatchers.get(key);
     if (existing !== undefined) return existing;
     const dispatcher =
-      route.kind === "socks5" ? new Socks5ProxyAgent(route.uri) : new ProxyAgent(route.uri);
+      route.kind === "socks5"
+        ? new Socks5ProxyAgent(route.uri, HTTP1_ONLY_DISPATCHER)
+        : new ProxyAgent({
+            uri: route.uri,
+            ...HTTP1_ONLY_DISPATCHER,
+            // HTTPS 代理的 CONNECT 外层连接由 Undici 的 proxyTls 单独建连，顶层
+            // allowH2 不会传给它；只给该路径补 HTTP/1.1 限制。
+            ...(route.uri.startsWith("https:") ? { proxyTls: HTTP1_ONLY_DISPATCHER } : {}),
+          });
     this.proxy_dispatchers.set(key, dispatcher);
     return dispatcher;
   }
