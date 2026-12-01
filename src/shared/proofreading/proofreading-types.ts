@@ -150,8 +150,38 @@ export type ProofreadingTextIdentity = {
   revisions: ProofreadingRevisions;
 };
 
+/** 字面量搜索在原始 JSON 文本上可安全排除非命中行的预过滤参数。 */
+export type ProofreadingItemTextLiteralPrefilter = Readonly<{
+  /** 已按 `case_sensitive` 规范化、NFKC 安全且不含需 JSON 转义字符的字面量列表。 */
+  keywords: readonly string[];
+  case_sensitive: boolean;
+}>;
+
+/** 字面量预过滤批量读取结果；缺失 id 仍显式上报，保持与常规读取一致的契约。 */
+export type ProofreadingPrefilteredItemTexts = Readonly<{
+  candidates: ReadonlyMap<number, ProofreadingItemText>;
+  missing_item_id: number | null;
+}>;
+
 export type ProofreadingTextSource = {
   readItemText(item_id: number, identity: ProofreadingTextIdentity): ProofreadingItemText | null;
+  /**
+   * 稀疏 id 批量读取，warning 页按全库分散的命中行取正文，逐条读会反复展开大区间。
+   * 共享 reader 只按单条读取；会话端口在实现该能力时优先使用。
+   */
+  readItemTexts?(
+    item_ids: readonly number[],
+    identity: ProofreadingTextIdentity,
+  ): ReadonlyMap<number, ProofreadingItemText>;
+  /**
+   * 字面量搜索专用批量预过滤读取：在原始 JSON 文本上安全跳过确定不命中的行，
+   * 仅解析潜在候选与无法预过滤的行；调用方再按字段范围做精确校验。
+   */
+  readItemTextsForLiteralSearch?(
+    item_ids: readonly number[],
+    prefilter: ProofreadingItemTextLiteralPrefilter,
+    identity: ProofreadingTextIdentity,
+  ): ProofreadingPrefilteredItemTexts;
 };
 
 // 上下文视图只跨层传输连续阅读需要的字段，不携带列表警告和压缩投影。

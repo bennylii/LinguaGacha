@@ -45,8 +45,33 @@ type NormalizedText = {
 
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
+/**
+ * ASCII 与常见 CJK/假名/韩文音节区在 NFKC 及德语/希腊语特殊折叠下均为恒等变换，
+ * 且不包含任何组合附标；满足条件时可安全跳过 `.normalize("NFKC")` 与三轮 `replaceAll`。
+ */
+export function is_nfkc_safe_text(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (
+      code < 0x80 ||
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0x3041 && code <= 0x3096) ||
+      (code >= 0x30a1 && code <= 0x30fa) ||
+      (code >= 0xac00 && code <= 0xd7a3) ||
+      (code >= 0x3001 && code <= 0x301f)
+    ) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 /** 全仓字面量匹配的唯一规范化规则；大小写标志只控制 casefold。 */
 export function normalize_literal_text(text: string, case_sensitive: boolean): string {
+  if (is_nfkc_safe_text(text)) {
+    return case_sensitive ? text : text.toLowerCase();
+  }
   const normalized = text.normalize("NFKC");
   return case_sensitive ? normalized : fold_literal_text(normalized);
 }

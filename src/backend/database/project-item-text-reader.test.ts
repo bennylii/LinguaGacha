@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { create_item } from "../../domain/item";
@@ -92,6 +93,23 @@ describe("ProjectItemTextReader", () => {
     expect(reader.readItemText(1)?.dst).toBe("新译一");
   });
 
+  it("稀疏 id 批量读取只返回命中行，并直接读取已提交事实", async () => {
+    const lg_path = await create_project_with_items();
+    const reader = create_reader(lg_path, { chunkRows: 2, maxChunks: 1 });
+    const batch = reader.readItemTexts([3, 1, 1, 99, 0, Number.NaN]);
+    expect([...batch.keys()]).toEqual([1, 3]);
+    expect(batch.get(1)?.dst).toBe("译一");
+    expect(batch.get(3)?.dst).toBe("译三");
+    expect(reader.readItemTexts([]).size).toBe(0);
+
+    await database.transaction(lg_path, (writer) =>
+      writer.patch_item_translation_fields(lg_path, [
+        { item_id: 1, next: { dst: "批量新译一", name_dst: null, status: "NONE" } },
+      ]),
+    );
+    expect(reader.readItemTexts([1]).get(1)?.dst).toBe("批量新译一"); // 批量读取不经过分块缓存。
+  });
+
   it("失效、关闭后重新读取最新事实，关闭空闲读取器不报错", async () => {
     const lg_path = await create_project_with_items();
     const reader = create_reader(lg_path);
@@ -116,5 +134,46 @@ describe("ProjectItemTextReader", () => {
     const idle = create_reader(lg_path);
     idle.close();
     idle.close();
+  });
+
+  it("字面量搜索预过滤跳过确定不命中行，对含 \\u 转义与非 NFKC 行保守解析，并按输入序上报缺失 id", async () => {
+    const lg_path = await create_project_with_items();
+    await database.close_project(lg_path);
+    {
+      using raw = new DatabaseSync(lg_path);
+      // 条目 1 写入 \u 转义，条目 2 写入全角字符，条目 3 保持普通文本。
+      raw
+        .prepare("UPDATE items SET data = ? WHERE id = 1")
+        .run('{"src":"\\u0061lpha","dst":"译一","name_src":null,"name_dst":null}');
+      raw
+        .prepare("UPDATE items SET data = ? WHERE id = 2")
+        .run('{"src":"ＡＬＰＨＡ","dst":"译二","name_src":null,"name_dst":null}');
+    }
+
+    const reader = create_reader(lg_path);
+    const insensitive = reader.readItemTextsForLiteralSearch([3, 2, 1], {
+      keywords: ["alpha"],
+      case_sensitive: false,
+    });
+    expect(insensitive.missing_item_id).toBeNull();
+    expect(insensitive.candidates.has(3)).toBe(false); // 纯文本且不含 alpha，安全跳过解析。
+    expect(insensitive.candidates.get(1)?.src).toBe("alpha");
+    expect(insensitive.candidates.get(2)?.src).toBe("ＡＬＰＨＡ");
+
+    const sensitive = reader.readItemTextsForLiteralSearch([1, 2, 3], {
+      keywords: ["Alpha"],
+      case_sensitive: true,
+    });
+    expect(sensitive.missing_item_id).toBeNull();
+    expect(sensitive.candidates.has(3)).toBe(false);
+    expect(sensitive.candidates.has(1)).toBe(true); // 含 \u 保守解析，由上层按大小写精确过滤。
+    expect(sensitive.candidates.has(2)).toBe(true); // 含全角非 NFKC 安全字符，保守解析。
+
+    const missing = reader.readItemTextsForLiteralSearch([3, 99, 0], {
+      keywords: ["译三"],
+      case_sensitive: false,
+    });
+    expect(missing.missing_item_id).toBe(99);
+    expect(missing.candidates.get(3)?.dst).toBe("译三");
   });
 });

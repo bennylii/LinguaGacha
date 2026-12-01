@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { compile_literal_patterns, normalize_literal_text } from "./literal-matcher";
+import {
+  compile_literal_patterns,
+  is_nfkc_safe_text,
+  normalize_literal_text,
+} from "./literal-matcher";
 
 describe("共享字面量匹配器", () => {
   it("同批区分大小写规则，并按输入 key 顺序保留重复文本身份", () => {
@@ -170,5 +174,24 @@ describe("共享字面量匹配器", () => {
         { key: "same", text: "b", case_sensitive: false },
       ]),
     ).toThrow("Duplicate literal pattern key");
+  });
+
+  it("NFKC 安全快路径与完整 NFKC/casefold 规则保持一致", () => {
+    expect(is_nfkc_safe_text("Hello世界かなカナ한글、。「」")).toBe(true);
+    expect(is_nfkc_safe_text("ＡＢＣ")).toBe(false);
+    expect(is_nfkc_safe_text("Straße")).toBe(false);
+    expect(is_nfkc_safe_text("ος")).toBe(false);
+    expect(is_nfkc_safe_text("e\u0301")).toBe(false);
+
+    for (const sample of ["Hello世界かなカナ한글", "ＡＢＣ", "Straße", "ΟΣ ος", "ㄱㅏ"]) {
+      const expected_sensitive = sample.normalize("NFKC");
+      const expected_insensitive = expected_sensitive
+        .replaceAll("ẞ", "ss")
+        .replaceAll("ß", "ss")
+        .toLowerCase()
+        .replaceAll("ς", "σ");
+      expect(normalize_literal_text(sample, true)).toBe(expected_sensitive);
+      expect(normalize_literal_text(sample, false)).toBe(expected_insensitive);
+    }
   });
 });

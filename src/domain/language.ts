@@ -185,6 +185,70 @@ const LANGUAGE_WRITING_SYSTEMS: Readonly<Record<LanguageCode, readonly WritingSy
 
 const CJK_WRITING_SYSTEMS = new Set<WritingSystemCode>(["HAN", "KANA", "HANGUL"]);
 
+// 预扫正则只描述书写系统范围，字素与豁免规则仍由完整分类器裁决。
+const WRITING_SYSTEM_SCRIPT_EXTENSION_SOURCES: Readonly<Record<WritingSystemCode, string>> = {
+  HAN: "\\p{Script_Extensions=Han}",
+  KANA: "\\p{Script_Extensions=Hiragana}\\p{Script_Extensions=Katakana}",
+  HANGUL: "\\p{Script_Extensions=Hangul}",
+  LATIN: "\\p{Script_Extensions=Latin}",
+  CYRILLIC: "\\p{Script_Extensions=Cyrillic}",
+  ARABIC: "\\p{Script_Extensions=Arabic}",
+  THAI: "\\p{Script_Extensions=Thai}",
+};
+
+const TARGET_LANGUAGE_RESIDUE_CANDIDATE_PATTERNS = new Map<TargetLanguageCode, RegExp>();
+
+// 只有这些书写系统把 Script_Extensions 内的组合标记当作辅助字符；
+// 目标书写系统可能与其它系统共享同一标记，不能仅凭目标 Script_Extensions 放行。
+const AUXILIARY_MARK_WRITING_SYSTEMS = ["HANGUL", "ARABIC", "THAI"] as const;
+
+/** 构造按目标语言放行正文、拦截其它书写系统的保守预扫。 */
+function build_target_language_residue_candidate_pattern(
+  language_code: TargetLanguageCode,
+): RegExp {
+  const target_writing_systems = LANGUAGE_WRITING_SYSTEMS[language_code];
+  const target_sources = target_writing_systems
+    .map((code) => WRITING_SYSTEM_SCRIPT_EXTENSION_SOURCES[code])
+    .join("");
+  const other_sources = WRITING_SYSTEM_CODES.filter(
+    (code) => !target_writing_systems.includes(code),
+  )
+    .map((code) => WRITING_SYSTEM_SCRIPT_EXTENSION_SOURCES[code])
+    .join("");
+  // 非目标书写系统的组合附标即使同时带有目标 Script_Extensions 也可能是残留，
+  // 例如 EN 目标下 `n\u0303` 的 U+0303 同时属于 Latin 与 Thai。
+  const other_auxiliary_sources = AUXILIARY_MARK_WRITING_SYSTEMS.filter(
+    (code) => !target_writing_systems.includes(code),
+  )
+    .map((code) => `(?=\\p{M})${WRITING_SYSTEM_SCRIPT_EXTENSION_SOURCES[code]}`)
+    .join("|");
+  // 目标书写系统外的任何字母都可能是残留；非字母只检查已登记书写系统的附标，
+  // 未登记书写系统的非字母内容在完整分类中保持中性。
+  return new RegExp(
+    `(?:(?![${target_sources}])\\p{L})` +
+      `|(?:(?![\\p{L}])(?![${target_sources}])[${other_sources}])` +
+      (other_auxiliary_sources === "" ? "" : `|(?:${other_auxiliary_sources})`),
+    "u",
+  );
+}
+
+/**
+ * 外文残留的保守预扫：返回 `true` 时仍须由完整字素分类裁决。
+ * 返回 `false` 保证每个码点都不会归入残留分类，可安全跳过逐字素分类；
+ * 宁可多命中中性内容，也不能漏掉完整分类器会报告的字符。
+ */
+export function has_target_language_residue_candidate(
+  text: string,
+  language_code: TargetLanguageCode,
+): boolean {
+  let pattern = TARGET_LANGUAGE_RESIDUE_CANDIDATE_PATTERNS.get(language_code);
+  if (pattern === undefined) {
+    pattern = build_target_language_residue_candidate_pattern(language_code);
+    TARGET_LANGUAGE_RESIDUE_CANDIDATE_PATTERNS.set(language_code, pattern);
+  }
+  return pattern.test(text);
+}
+
 /** Script_Extensions 可同时属于多个书写系统，调用方据此判断与目标语言是否有交集。 */
 function matching_writing_systems(
   character: string,

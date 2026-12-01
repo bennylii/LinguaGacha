@@ -5,6 +5,9 @@ import {
   type TextRange,
 } from "./literal-matcher";
 
+// 少量字面量关键词直接做一次规范化 + 原生 `includes`，避免 Aho–Corasick 逐字符状态转移开销。
+const SMALL_LITERAL_KEYWORD_LIMIT = 8;
+
 // 文本模式只区分用户输入的普通文本和显式正则，避免调用点自造第三种解释
 type TextPatternMode = "literal" | "regex";
 
@@ -130,17 +133,33 @@ export function create_text_keywords_matcher(args: {
   }
 
   if (!args.is_regex) {
-    // 单关键词只判断包含关系，沿用相同规范化，避免承担多模式逐字符扫描的成本。
-    if (keywords.length === 1) {
-      const keyword = keywords[0]!;
+    // 少量关键词只判断包含关系，沿用相同规范化，避免承担多模式逐字符扫描的成本。
+    if (keywords.length <= SMALL_LITERAL_KEYWORD_LIMIT) {
       const case_sensitive = args.case_sensitive === true;
-      const normalized = normalize_literal_text(keyword.normalized, case_sensitive);
-      const matches = (value: string): boolean =>
-        normalize_literal_text(value, case_sensitive).includes(normalized);
+      const compiled = keywords.map((keyword) => ({
+        raw: keyword.raw,
+        normalized: normalize_literal_text(keyword.normalized, case_sensitive),
+      }));
+      const matches = (value: string): boolean => {
+        const normalized_value = normalize_literal_text(value, case_sensitive);
+        for (let index = 0; index < compiled.length; index += 1) {
+          if (normalized_value.includes(compiled[index]!.normalized)) return true;
+        }
+        return false;
+      };
+      const match = (value: string): string[] => {
+        const normalized_value = normalize_literal_text(value, case_sensitive);
+        const matched: string[] = [];
+        for (let index = 0; index < compiled.length; index += 1) {
+          const entry = compiled[index]!;
+          if (normalized_value.includes(entry.normalized)) matched.push(entry.raw);
+        }
+        return matched;
+      };
       return {
         keywords: public_keywords,
         invalid_regex: null,
-        match: (value) => (matches(value) ? [keyword.raw] : []),
+        match,
         matches,
       };
     }
@@ -223,12 +242,15 @@ export function normalize_text_keywords(args: {
 }
 
 /**
- * 用独立 RegExp 实例执行匹配，隔离 global / sticky lastIndex 对复用模式的影响
+ * 隔离 global / sticky lastIndex 对复用模式的影响；无状态正则直接复用原实例。
  */
 export function matches_text_pattern(text: string, pattern: CompiledTextPattern): boolean {
-  return pattern.kind === "literal"
-    ? pattern.matcher.matches(text)
-    : clone_text_pattern_regexp(pattern).test(text);
+  if (pattern.kind === "literal") return pattern.matcher.matches(text);
+  const regexp =
+    pattern.regexp.global || pattern.regexp.sticky
+      ? clone_text_pattern_regexp(pattern)
+      : pattern.regexp;
+  return regexp.test(text);
 }
 
 /**

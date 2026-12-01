@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { PDFDocumentRecord, PDFPageTranslation } from "../../shared/pdf";
 import type { GlossaryApplication } from "../../shared/quality/glossary";
@@ -203,6 +203,86 @@ function create_status_fixture(statuses: readonly string[], start_item_id = 40):
     warnings: [],
     glossary_applications: [],
   }));
+}
+
+/** 生成超过选择性预取上限的确定性条目；用于覆盖宽自然序回退路径。 */
+function create_wide_items(args: {
+  count: number;
+  file_path: string;
+  start_item_id?: number;
+  row_number_offset?: number;
+}): FixtureItem[] {
+  return Array.from({ length: args.count }, (_, index) => ({
+    item: create_item({
+      item_id: (args.start_item_id ?? 1) + index,
+      file_path: args.file_path,
+      row_number: (args.row_number_offset ?? 0) + index + 1,
+      src: `src-${args.file_path}-${index}`,
+      dst: `dst-${args.file_path}-${index}`,
+      status: "PROCESSED",
+    }),
+    warnings: [],
+    glossary_applications: [],
+  }));
+}
+
+/**
+ * 上下文夹具覆盖跨内部路径同位置、稀疏 ID、空目标、长空白区、文件首尾和相邻页面。
+ * 自然序按位置再按条目 ID；空正文不进入候选，但扫描时仍占用位置。
+ */
+function create_context_fixture(): {
+  entries: FixtureItem[];
+  files: ProofreadingQueryAdapterFile[];
+} {
+  const entries: FixtureItem[] = [
+    { internal: "part-a.txt", item_id: 1050, row_number: 1, src: "A1" },
+    { internal: "part-b.txt", item_id: 1051, row_number: 1, src: "B1" },
+    { internal: "part-a.txt", item_id: 900000, row_number: 2, src: "   " },
+    { internal: "part-a.txt", item_id: 1052, row_number: 3, src: "A3" },
+    { internal: "part-b.txt", item_id: 1053, row_number: 3, src: "   " },
+    { internal: "part-b.txt", item_id: 1054, row_number: 4, src: "B4" },
+    { internal: "part-c.txt", item_id: 1055, row_number: 5, src: "C5" },
+    ...Array.from({ length: 30 }, (_, index) => ({
+      internal: "part-c.txt",
+      item_id: 1056 + index,
+      row_number: 6 + index,
+      src: "   ",
+    })),
+    { internal: "part-c.txt", item_id: 1086, row_number: 36, src: "C36" },
+    { internal: "part-c.txt", item_id: 1087, row_number: 37, src: "C37" },
+  ].map((entry) => ({
+    item: create_item({
+      item_id: entry.item_id,
+      file_path: "multi.txt",
+      internal_file_path: entry.internal,
+      row_number: entry.row_number,
+      src: entry.src,
+      dst: `译${entry.item_id}`,
+      status: "PROCESSED",
+    }),
+    warnings: [],
+    glossary_applications: [],
+  }));
+  entries.push({
+    item: create_item({
+      item_id: 2000,
+      file_path: "other.txt",
+      row_number: 1,
+      src: "O1",
+      dst: "译2000",
+      status: "PROCESSED",
+    }),
+    warnings: [],
+    glossary_applications: [],
+  });
+  return {
+    entries,
+    files: [
+      { file_path: "multi.txt", kind: "item" },
+      { file_path: "other.txt", kind: "item" },
+      { file_path: "b.pdf", kind: "page" },
+    ],
+  };
 }
 
 function create_pages(): PDFDocumentRecord[] {
@@ -650,6 +730,7 @@ describe("proofreading-query-adapter", () => {
     expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(
       PROOFREADING_QUERY_ADAPTER_SCHEMA_VERSION,
     );
+    expect(db.prepare("PRAGMA synchronous").get()?.synchronous).toBe(0);
     expect(adapter.read_default_filters()).toEqual({
       outcomes: [
         "NO_WARNING",
@@ -935,6 +1016,650 @@ describe("proofreading-query-adapter", () => {
     expect(adapter.read_items_by_row_ids([PAGE_ROW_ID(2), "999"])).toEqual([]);
   });
 
+  it("选择性 outcome 预取去重、复用文件与术语条件，并在发布时跳过重复计数", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_fixture();
+    const pages = create_pages();
+    const { reader, sync } = create_reader_oracle(entries, pages);
+    const adapter = create_adapter(db, entries, pages);
+    const prepare = vi.spyOn(db, "prepare");
+    const normalize_sql = (sql: string) => sql.replace(/\s+/g, " ").trim();
+    const prefetch_queries = () =>
+      prepare.mock.calls.filter(([sql]) => {
+        const text = normalize_sql(sql);
+        return (
+          (text.includes("INDEXED BY query_row_outcome_code") ||
+            text.includes("INDEXED BY query_glossary_entry_miss")) &&
+          text.includes("JOIN query_row rp ON rp.generation_key = ? AND rp.row_key = k.row_key")
+        );
+      }).length;
+    const glossary_prefetch_queries = () =>
+      prepare.mock.calls.filter(([sql]) => {
+        const text = normalize_sql(sql);
+        return (
+          text.includes("INDEXED BY query_glossary_entry_miss") &&
+          text.includes("JOIN query_row rp ON rp.generation_key = ? AND rp.row_key = k.row_key")
+        );
+      }).length;
+    const filtered_count_queries = () =>
+      prepare.mock.calls.filter(([sql]) =>
+        normalize_sql(sql).includes("SELECT COUNT(*) AS count FROM query_row rp"),
+      ).length;
+
+    const cases: Array<{
+      name: string;
+      filters: Partial<ProofreadingFilterOptions>;
+      expected: string[];
+      driver?: "outcome" | "glossary";
+    }> = [
+      {
+        name: "重叠结果按行去重",
+        filters: { outcomes: ["GLOSSARY", "TEXT_PRESERVE", "GLOSSARY"] },
+        expected: ["10", "15"],
+        driver: "outcome",
+      },
+      {
+        name: "复用文件与内部路径条件",
+        filters: {
+          outcomes: ["GLOSSARY", "TEXT_PRESERVE"],
+          files: {
+            mode: "selected",
+            values: [{ file_path: "a.txt", internal_file_path: "chapter-1.txt" }],
+          },
+        },
+        expected: ["10"],
+        driver: "outcome",
+      },
+      {
+        name: "复用术语 miss 条件",
+        filters: {
+          outcomes: ALL_OUTCOMES,
+          glossary_entry_ids: ["hp"],
+          include_without_glossary_miss: false,
+        },
+        expected: ["10", "12", "15"],
+        driver: "glossary",
+      },
+      {
+        name: "命中为空时发布空视图",
+        filters: {
+          outcomes: ["GLOSSARY"],
+          files: {
+            mode: "selected",
+            values: [{ file_path: "z.txt", internal_file_path: null }],
+          },
+        },
+        expected: [],
+        driver: "outcome",
+      },
+    ];
+
+    for (const test_case of cases) {
+      const prefetch_before = prefetch_queries();
+      const glossary_prefetch_before = glossary_prefetch_queries();
+      const count_before = filtered_count_queries();
+      // 批大小为 1，确认预取成员仍按自然序分块写入。
+      const view = adapter.create_list_view(
+        { filters: test_case.filters, sort_state: null, window_count: 100 },
+        1,
+      );
+      expect(view.row_ids, test_case.name).toEqual(test_case.expected);
+      expect(view.row_count, test_case.name).toBe(test_case.expected.length);
+      expect(prefetch_queries(), test_case.name).toBe(prefetch_before + 1);
+      if (test_case.driver === "glossary") {
+        expect(glossary_prefetch_queries(), test_case.name).toBe(glossary_prefetch_before + 1);
+      }
+      // 预取已给出成员数，发布不再执行整代筛选计数。
+      expect(filtered_count_queries(), test_case.name).toBe(count_before);
+      const reader_filters = with_filters(sync.defaultFilters, test_case.filters);
+      expect(read_reader_ids(reader, reader_filters), test_case.name).toEqual(test_case.expected);
+    }
+  });
+
+  it("相同查询身份且事实未变化时复用活动视图，事实或查询变化后重建", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_fixture();
+    const pages = create_pages();
+    const { sync } = create_reader_oracle(entries, pages);
+    const adapter = create_adapter(db, entries, pages);
+    const filters = with_filters(sync.defaultFilters, { outcomes: ALL_OUTCOMES });
+    const query: ProofreadingQueryAdapterViewQuery = {
+      filters,
+      sort_state: null,
+      window_start: 0,
+      window_count: 3,
+    };
+    const view_count = () =>
+      Number(db.prepare("SELECT COUNT(*) AS count FROM query_view").get()?.count ?? 0);
+
+    const first = adapter.create_list_view(query, 1);
+    expect(adapter.read_reusable_list_view(query)).toEqual(first);
+    expect(view_count()).toBe(1);
+
+    // 窗口位置不属于查询身份，复用视图按本次请求切片。
+    const shifted = adapter.read_reusable_list_view({
+      ...query,
+      window_start: 1,
+      window_count: 2,
+    });
+    expect(shifted).toMatchObject({ view_id: first.view_id, window_start: 1 });
+    expect(shifted?.row_ids).toEqual(first.row_ids.slice(1, 3));
+
+    // 筛选或排序变化不能复用同一批成员。
+    expect(
+      adapter.read_reusable_list_view({
+        ...query,
+        filters: with_filters(sync.defaultFilters, { outcomes: ["GLOSSARY"] }),
+      }),
+    ).toBeNull();
+    expect(
+      adapter.read_reusable_list_view({
+        ...query,
+        sort_state: { column_id: "file", direction: "descending" },
+      }),
+    ).toBeNull();
+
+    // 行事实推进后当前身份失效，下一次发布退役旧视图。
+    adapter.apply_item_delta(to_evaluated_record(entries[0]!));
+    expect(adapter.read_reusable_list_view(query)).toBeNull();
+    const rebuilt = adapter.create_list_view(query, 1);
+    expect(rebuilt.view_id).not.toBe(first.view_id);
+    expect(adapter.read_list_window({ view_id: first.view_id, start: 0, count: 3 })).toEqual({
+      view_id: "",
+      row_count: 0,
+      window_start: 0,
+      row_ids: [],
+    });
+
+    // 正文身份只约束需要正文的搜索/排序查询。
+    using search_db = new DatabaseSync(":memory:");
+    const search_adapter = create_adapter(
+      search_db,
+      entries,
+      pages,
+      FILES,
+      create_text_ports(entries, pages),
+    );
+    const search_query: ProofreadingQueryAdapterViewQuery = {
+      filters,
+      sort_state: null,
+      search: create_search(["HP"]),
+      window_count: 100,
+    };
+    const search_view = search_adapter.create_list_view(search_query);
+    expect(search_adapter.read_reusable_list_view(search_query)).toEqual(search_view);
+    search_adapter.update_text_identity({
+      projectId: "adapter.lg",
+      revisions: { files: 0, items: 2, quality: 1, proofreading: 0 },
+    });
+    expect(search_adapter.read_reusable_list_view(search_query)).toBeNull();
+  });
+
+  it("全选 outcome 时排序与搜索跳过预取，选择性结果集在排序与搜索中复用预取并保持结果一致", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_fixture();
+    const pages = create_pages();
+    const { reader, sync } = create_reader_oracle(entries, pages);
+    const adapter = create_adapter(db, entries, pages);
+    const prepare = vi.spyOn(db, "prepare");
+    const prefetch_queries = () =>
+      prepare.mock.calls.filter(([sql]) => {
+        const text = sql.replace(/\s+/g, " ").trim();
+        return (
+          text.includes("INDEXED BY query_row_outcome_code") &&
+          text.includes("JOIN query_row rp ON rp.generation_key = ? AND rp.row_key = k.row_key")
+        );
+      }).length;
+    const filters = with_filters(sync.defaultFilters, { outcomes: ALL_OUTCOMES });
+
+    const sort_state: ProofreadingSortState = { column_id: "file", direction: "descending" };
+    const sorted = adapter.create_list_view({ filters, sort_state, window_count: 100 });
+    expect(sorted.row_ids).toEqual(
+      read_reader_view(reader, filters, { sort_state, window_count: 100 }).row_ids,
+    );
+    // 全选 outcome 时不收窄结果集，文件降序直接走覆盖索引分组批写，不触发 outcome 预取。
+    expect(prefetch_queries()).toBe(0);
+
+    // 选择性 outcome（如仅警告）在文件/状态排序下复用预取并在内存定序，结果与 oracle 一致。
+    const selective_filters = with_filters(sync.defaultFilters, {
+      outcomes: ["GLOSSARY", "TEXT_PRESERVE"],
+    });
+    const selective_file_sorted = adapter.create_list_view({
+      filters: selective_filters,
+      sort_state,
+      window_count: 100,
+    });
+    expect(selective_file_sorted.row_ids).toEqual(
+      read_reader_view(reader, selective_filters, { sort_state, window_count: 100 }).row_ids,
+    );
+    expect(prefetch_queries()).toBe(1);
+
+    const status_sort: ProofreadingSortState = { column_id: "status", direction: "descending" };
+    const selective_status_sorted = adapter.create_list_view({
+      filters: selective_filters,
+      sort_state: status_sort,
+      window_count: 100,
+    });
+    expect(selective_status_sorted.row_ids).toEqual(
+      read_reader_view(reader, selective_filters, {
+        sort_state: status_sort,
+        window_count: 100,
+      }).row_ids,
+    );
+    expect(prefetch_queries()).toBe(2);
+
+    using search_db = new DatabaseSync(":memory:");
+    const search_adapter = create_adapter(
+      search_db,
+      entries,
+      pages,
+      FILES,
+      create_text_ports(entries, pages),
+    );
+    const search_prepare = vi.spyOn(search_db, "prepare");
+    const search_prefetch_queries = () =>
+      search_prepare.mock.calls.filter(([sql]) => {
+        const text = sql.replace(/\s+/g, " ").trim();
+        return (
+          text.includes("INDEXED BY query_row_outcome_code") &&
+          text.includes("JOIN query_row rp ON rp.generation_key = ? AND rp.row_key = k.row_key")
+        );
+      }).length;
+    const search = create_search(["HP"]);
+    const searched = search_adapter.create_list_view({
+      filters,
+      sort_state: null,
+      search,
+      window_count: 100,
+    });
+    expect(searched.row_ids).toEqual(
+      read_reader_search_view(reader, filters, "HP", { window_count: 100 }).window_rows.map(
+        (row) => row.row_id,
+      ),
+    );
+    expect(search_prefetch_queries()).toBe(0);
+
+    // 选择性 outcome 叠加搜索时复用预取候选，避免扫整代。
+    const selective_searched = search_adapter.create_list_view({
+      filters: selective_filters,
+      sort_state: null,
+      search,
+      window_count: 100,
+    });
+    expect(selective_searched.row_ids).toEqual(
+      read_reader_search_view(reader, selective_filters, "HP", {
+        window_count: 100,
+      }).window_rows.map((row) => row.row_id),
+    );
+    expect(search_prefetch_queries()).toBe(1);
+  });
+
+  it("纯 SQL 选择性视图在自然序、文件排序与状态排序下一次落盘并与 reader 一致，失败可回滚重试", () => {
+    using db = new DatabaseSync(":memory:");
+    const base_entries = create_fixture();
+    const extended_entries: FixtureItem[] = [
+      ...base_entries,
+      {
+        item: create_item({
+          item_id: 901,
+          file_path: "empty.txt",
+          row_number: 1,
+          src: "HP custom beta",
+          dst: "custom beta",
+          status: "CUSTOM_BETA",
+        }),
+        warnings: [GLOSSARY_WARNING],
+        glossary_applications: [],
+      },
+      {
+        item: create_item({
+          item_id: 902,
+          file_path: "a.txt",
+          row_number: 99,
+          src: "HP custom alpha",
+          dst: "custom alpha",
+          status: "CUSTOM_ALPHA",
+        }),
+        warnings: [GLOSSARY_WARNING],
+        glossary_applications: [],
+      },
+    ];
+    const pages = create_pages();
+    const { reader, sync } = create_reader_oracle(extended_entries, pages);
+    const adapter = create_adapter(db, extended_entries, pages);
+    const prepare = vi.spyOn(db, "prepare");
+    const normalize_sql = (sql: string) => sql.replace(/\s+/g, " ").trim();
+
+    const filter_cases: Array<{
+      name: string;
+      filters: ProofreadingFilterOptions;
+      single_outcome?: boolean;
+    }> = [
+      {
+        name: "单 outcome 免探针与 DISTINCT",
+        filters: with_filters(sync.defaultFilters, { outcomes: ["GLOSSARY"] }),
+        single_outcome: true,
+      },
+      {
+        name: "多 outcome 去重合并",
+        filters: with_filters(sync.defaultFilters, { outcomes: ["GLOSSARY", "TEXT_PRESERVE"] }),
+      },
+      {
+        name: "术语缺失索引驱动",
+        filters: with_filters(sync.defaultFilters, {
+          outcomes: ALL_OUTCOMES,
+          glossary_entry_ids: ["hp"],
+          include_without_glossary_miss: false,
+        }),
+      },
+    ];
+    const sort_cases: Array<ProofreadingSortState | null> = [
+      null,
+      { column_id: "file", direction: "ascending" },
+      { column_id: "file", direction: "descending" },
+      { column_id: "status", direction: "ascending" },
+      { column_id: "status", direction: "descending" },
+    ];
+
+    for (const filter_case of filter_cases) {
+      for (const sort_state of sort_cases) {
+        prepare.mockClear();
+        const view = adapter.create_list_view({
+          filters: filter_case.filters,
+          sort_state,
+          window_count: 100,
+        });
+        const expected = read_reader_view(reader, filter_case.filters, {
+          sort_state,
+          window_count: 100,
+        });
+        expect(view.row_ids, `${filter_case.name} / ${JSON.stringify(sort_state)}`).toEqual(
+          expected.row_ids,
+        );
+        expect(view.row_count).toBe(expected.row_count);
+
+        const sqls = prepare.mock.calls.map(([sql]) => normalize_sql(sql));
+        const sql_inserts = sqls.filter(
+          (sql) =>
+            sql.startsWith("INSERT INTO query_view_member") && sql.includes("ROW_NUMBER() OVER"),
+        );
+        const row_inserts = sqls.filter(
+          (sql) =>
+            sql.startsWith("INSERT INTO query_view_member") && sql.includes("VALUES (?, ?, ?)"),
+        );
+        expect(sql_inserts).toHaveLength(1);
+        expect(row_inserts).toHaveLength(0);
+        if (filter_case.single_outcome) {
+          expect(sql_inserts[0]).not.toContain("DISTINCT");
+          expect(sqls.some((sql) => sql.includes("LIMIT 32769"))).toBe(false);
+        }
+      }
+    }
+
+    // 选择性驱动与文件条件交集为空时，纯 SQL 单次落盘直接发布空视图。
+    const empty_filters = with_filters(sync.defaultFilters, {
+      outcomes: ["GLOSSARY"],
+      files: { mode: "selected", values: [{ file_path: "z.txt", internal_file_path: null }] },
+    });
+    const empty_view = adapter.create_list_view({
+      filters: empty_filters,
+      sort_state: null,
+      window_count: 100,
+    });
+    expect(empty_view.row_count).toBe(0);
+    expect(empty_view.row_ids).toEqual([]);
+
+    // 纯 SQL 写入失败时整批回滚，移除故障后同一候选可继续写完并发布。
+    const single_filters = with_filters(sync.defaultFilters, { outcomes: ["GLOSSARY"] });
+    const candidate = adapter.begin_list_view({
+      filters: single_filters,
+      sort_state: { column_id: "status", direction: "descending" },
+      window_count: 100,
+    });
+    db.exec(`CREATE TRIGGER fail_selective_insert BEFORE INSERT ON query_view_member
+      BEGIN SELECT RAISE(ABORT, 'injected_selective_failure'); END`);
+    expect(() => candidate.append_batch()).toThrow();
+    expect(candidate.is_complete()).toBe(false);
+    db.exec("DROP TRIGGER fail_selective_insert");
+
+    const written = candidate.append_batch();
+    const expected_after_retry = read_reader_view(reader, single_filters, {
+      sort_state: { column_id: "status", direction: "descending" },
+      window_count: 100,
+    });
+    expect(written).toBe(expected_after_retry.row_count);
+    expect(candidate.is_complete()).toBe(true);
+    expect(candidate.publish().row_ids).toEqual(expected_after_retry.row_ids);
+  });
+
+  it("超过预取上限的宽结果集回退整代扫描并保持成员一致", () => {
+    // 场景 1：单个 outcome 本身超 32,768，按 outcome_counts O(1) 跳过探针与去重计数。
+    using single_db = new DatabaseSync(":memory:");
+    const single_count = 32_769;
+    const single_entries: FixtureItem[] = [
+      ...Array.from({ length: single_count }, (_, index) => ({
+        item: create_item({
+          item_id: index + 1,
+          file_path: "z.txt",
+          row_number: index + 1,
+          src: `src-${index}`,
+          dst: `dst-${index}`,
+          status: "PROCESSED",
+        }),
+        warnings: [GLOSSARY_WARNING],
+        glossary_applications: [],
+      })),
+      {
+        item: create_item({
+          item_id: single_count + 1,
+          file_path: "z.txt",
+          row_number: single_count + 1,
+          src: "clean",
+          dst: "clean",
+          status: "PROCESSED",
+        }),
+        warnings: [],
+        glossary_applications: [],
+      },
+    ];
+    const single_adapter = create_adapter(single_db, single_entries, []);
+    const single_prepare = vi.spyOn(single_db, "prepare");
+    const normalize_sql = (sql: string) => sql.replace(/\s+/g, " ").trim();
+    const count_calls = (spy: typeof single_prepare, predicate: (sql: string) => boolean) =>
+      spy.mock.calls.filter(([sql]) => predicate(normalize_sql(sql))).length;
+
+    const single_view = single_adapter.create_list_view({
+      filters: { outcomes: ["GLOSSARY"] },
+      sort_state: null,
+      window_count: 100,
+    });
+    expect(single_view.row_count).toBe(single_count);
+    expect(single_view.row_ids).toHaveLength(100);
+    expect(single_view.row_ids[0]).toBe("1");
+    expect(single_view.row_ids.at(-1)).toBe("100");
+    expect(
+      count_calls(single_prepare, (sql) =>
+        sql.includes("SELECT DISTINCT o.row_key FROM query_row_outcome o"),
+      ),
+    ).toBe(0);
+
+    // 场景 2：两个 outcome 各自 <= 32,768 但并集超限，探针截停并回退覆盖索引扫描。
+    using union_db = new DatabaseSync(":memory:");
+    const half = 20_000;
+    const union_entries: FixtureItem[] = [
+      ...Array.from({ length: half }, (_, index) => ({
+        item: create_item({
+          item_id: index + 1,
+          file_path: "z.txt",
+          row_number: index + 1,
+          src: `src-a-${index}`,
+          dst: `dst-a-${index}`,
+          status: "PROCESSED",
+        }),
+        warnings: [GLOSSARY_WARNING],
+        glossary_applications: [],
+      })),
+      ...Array.from({ length: half }, (_, index) => ({
+        item: create_item({
+          item_id: half + index + 1,
+          file_path: "z.txt",
+          row_number: half + index + 1,
+          src: `src-b-${index}`,
+          dst: `dst-b-${index}`,
+          status: "PROCESSED",
+        }),
+        warnings: [TEXT_PRESERVE_WARNING],
+        glossary_applications: [],
+      })),
+      {
+        item: create_item({
+          item_id: half * 2 + 1,
+          file_path: "z.txt",
+          row_number: half * 2 + 1,
+          src: "clean",
+          dst: "clean",
+          status: "PROCESSED",
+        }),
+        warnings: [],
+        glossary_applications: [],
+      },
+    ];
+    const union_adapter = create_adapter(union_db, union_entries, []);
+    const union_prepare = vi.spyOn(union_db, "prepare");
+    const union_view = union_adapter.create_list_view({
+      filters: { outcomes: ["GLOSSARY", "TEXT_PRESERVE"] },
+      sort_state: null,
+      window_count: 100,
+    });
+    expect(union_view.row_count).toBe(half * 2);
+    expect(union_view.row_ids).toHaveLength(100);
+    expect(union_view.row_ids[0]).toBe("1");
+    expect(union_view.row_ids.at(-1)).toBe("100");
+    // 探针发现并集超过上限后不再执行预取回表；多警告计数按 query_row_outcome 去重统计一次。
+    expect(
+      count_calls(union_prepare, (sql) =>
+        sql.includes("SELECT DISTINCT o.row_key FROM query_row_outcome o"),
+      ),
+    ).toBe(1);
+    expect(
+      count_calls(
+        union_prepare,
+        (sql) =>
+          sql.includes("SELECT rp.file_order AS file_order") &&
+          sql.includes("JOIN query_row rp ON rp.generation_key = ? AND rp.row_key = k.row_key"),
+      ),
+    ).toBe(0);
+    expect(
+      count_calls(union_prepare, (sql) =>
+        sql.includes("SELECT COUNT(DISTINCT o.row_key) AS count FROM query_row_outcome o"),
+      ),
+    ).toBe(1);
+  }, 60_000);
+
+  it("行计数从 outcome 成员去重后关联行事实，与完整有序身份一致", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_fixture();
+    const pages = create_pages();
+    const { reader, sync } = create_reader_oracle(entries, pages);
+    const adapter = create_adapter(db, entries, pages);
+    const defaults = sync.defaultFilters;
+    const prepare = vi.spyOn(db, "prepare");
+    const normalize_sql = (sql: string) => sql.replace(/\s+/g, " ").trim();
+
+    const cases: Array<{ name: string; filters: Partial<ProofreadingFilterOptions> }> = [
+      { name: "默认筛选", filters: {} },
+      { name: "全部 outcome", filters: { outcomes: ALL_OUTCOMES } },
+      {
+        name: "重叠 outcome 按行去重",
+        filters: { outcomes: ["GLOSSARY", "TEXT_PRESERVE", "GLOSSARY"] },
+      },
+      { name: "空 outcome 选择", filters: { outcomes: [] } },
+      {
+        name: "文件内部路径",
+        filters: {
+          outcomes: ALL_OUTCOMES,
+          files: {
+            mode: "selected",
+            values: [{ file_path: "a.txt", internal_file_path: "chapter-1.txt" }],
+          },
+        },
+      },
+      {
+        name: "无匹配文件",
+        filters: {
+          outcomes: ALL_OUTCOMES,
+          files: {
+            mode: "selected",
+            values: [{ file_path: "empty.txt", internal_file_path: null }],
+          },
+        },
+      },
+      {
+        name: "术语缺失",
+        filters: {
+          outcomes: ALL_OUTCOMES,
+          glossary_entry_ids: ["hp"],
+          include_without_glossary_miss: false,
+        },
+      },
+      {
+        name: "保留无缺失并含页面",
+        filters: {
+          outcomes: ALL_OUTCOMES,
+          glossary_entry_ids: [],
+          include_without_glossary_miss: true,
+        },
+      },
+      {
+        name: "空术语且不保留",
+        filters: {
+          outcomes: ALL_OUTCOMES,
+          glossary_entry_ids: [],
+          include_without_glossary_miss: false,
+        },
+      },
+      {
+        name: "未知术语",
+        filters: {
+          outcomes: ALL_OUTCOMES,
+          glossary_entry_ids: ["not-synced"],
+          include_without_glossary_miss: false,
+        },
+      },
+    ];
+
+    for (const test_case of cases) {
+      const ids = adapter.read_row_ids({ filters: test_case.filters, sort_state: null });
+      expect(
+        adapter.read_row_count({ filters: test_case.filters, sort_state: null }),
+        test_case.name,
+      ).toBe(ids.length);
+      expect(
+        read_reader_ids(reader, with_filters(defaults, test_case.filters)),
+        test_case.name,
+      ).toEqual(ids);
+    }
+
+    const count_shapes = prepare.mock.calls
+      .map(([sql]) => normalize_sql(sql))
+      .filter((sql) => sql.includes("SELECT COUNT(*) AS count FROM ("));
+    expect(count_shapes.length).toBeGreaterThan(0);
+    expect(
+      count_shapes.every(
+        (sql) =>
+          sql.includes("SELECT DISTINCT o.row_key AS row_key FROM query_row_outcome o") ||
+          sql.includes("SELECT DISTINCT g.row_key AS row_key FROM query_glossary g"),
+      ),
+    ).toBe(true);
+    expect(
+      prepare.mock.calls.some(([sql]) =>
+        normalize_sql(sql).includes(
+          "SELECT COUNT(*) AS count FROM query_row rp WHERE rp.generation_key = ? AND EXISTS",
+        ),
+      ),
+    ).toBe(false);
+  });
+
   it("警告摘要、警告分页和筛选面板条件与 reader 一致", () => {
     using db = new DatabaseSync(":memory:");
     const entries = create_fixture();
@@ -1110,6 +1835,355 @@ describe("proofreading-query-adapter", () => {
     ).toEqual(baseline_panel);
   });
 
+  it("面板无文件筛选用结果行减术语缺失计数，文件筛选保留逐行聚合", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_fixture();
+    const pages = create_pages();
+    const { reader, sync } = create_reader_oracle(entries, pages);
+    const adapter = create_adapter(db, entries, pages);
+    const defaults = sync.defaultFilters;
+    const normalize_sql = (sql: string) => sql.replace(/\s+/g, " ").trim();
+    const prepare = vi.spyOn(db, "prepare");
+    const sqls = () => prepare.mock.calls.map(([sql]) => normalize_sql(sql));
+    const count_shape = () =>
+      sqls().filter(
+        (sql) =>
+          sql.includes("FROM query_row_outcome o") &&
+          sql.includes("COUNT(DISTINCT o.row_key) AS count"),
+      );
+    const miss_index_shape = () =>
+      sqls().filter((sql) => sql.includes("INDEXED BY query_glossary_row_miss"));
+    const scan_shape = () =>
+      sqls().filter((sql) => sql.includes("COALESCE(SUM(CASE WHEN rp.kind_rank = 1"));
+
+    const mixed_filters: Partial<ProofreadingFilterOptions> = {
+      outcomes: ["NONE", "NO_WARNING", "GLOSSARY", "TEXT_PRESERVE"],
+    };
+    expect(adapter.read_filter_panel(mixed_filters)).toEqual(
+      reader.build_filter_panel({ filters: with_filters(defaults, mixed_filters) }),
+    );
+    expect(count_shape()).toHaveLength(1);
+    expect(miss_index_shape()).toHaveLength(2);
+    expect(scan_shape()).toHaveLength(0);
+
+    prepare.mockClear();
+    const selected_filters: Partial<ProofreadingFilterOptions> = {
+      outcomes: ["NONE", "NO_WARNING"],
+      files: { mode: "selected", values: [{ file_path: "b.pdf", internal_file_path: null }] },
+    };
+    expect(adapter.read_filter_panel(selected_filters)).toEqual(
+      reader.build_filter_panel({ filters: with_filters(defaults, selected_filters) }),
+    );
+    expect(count_shape()).toHaveLength(0);
+    expect(miss_index_shape()).toHaveLength(1);
+    expect(scan_shape()).toHaveLength(1);
+  });
+
+  it("warning 连续分页缓存命中行键，随机页、增量与文件重排后重新查询且保持自然顺序", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_fixture();
+    const adapter = create_adapter(db, entries, create_pages());
+    const prepare = vi.spyOn(db, "prepare");
+    const query = { warning_types: ["GLOSSARY", "TEXT_PRESERVE"], offset: 0, limit: 1 };
+    const first = adapter.read_warning_page(query);
+    expect(first.rows.map((row) => row.item_id)).toEqual([10]);
+    expect(first.total_item_count).toBe(2);
+    const second = adapter.read_warning_page({ ...query, offset: 1 });
+    expect(second.rows.map((row) => row.item_id)).toEqual([15]);
+    const member_fetch_queries = () =>
+      prepare.mock.calls.filter(([sql]) => {
+        const normalized = sql.replace(/\s+/g, " ");
+        return (
+          normalized.includes("SELECT rp.row_key AS row_key FROM ( SELECT DISTINCT o.row_key") &&
+          normalized.includes("INDEXED BY query_row_outcome_code")
+        );
+      }).length;
+    // 连续分页复用首轮 outcome 索引缓存的行键，第二页不再重复扫描成员或重算总数。
+    expect(member_fetch_queries()).toBe(1);
+    expect(adapter.read_warning_page({ ...query, offset: 0 }).rows).toEqual(first.rows);
+    expect(member_fetch_queries()).toBe(2);
+    const original = to_evaluated_record(entries[0]!);
+    adapter.apply_item_delta({ ...original, warnings: [], glossary_applications: [] });
+    expect(adapter.read_warning_page({ ...query, offset: 1 })).toEqual({
+      total_item_count: 1,
+      rows: [],
+    });
+    expect(member_fetch_queries()).toBe(3);
+    adapter.apply_item_delta(original);
+    adapter.read_warning_page(query);
+    adapter.sync_files([...FILES].reverse());
+    prepare.mockClear();
+    expect(
+      adapter.read_warning_page({ ...query, offset: 1 }).rows.map((row) => row.item_id),
+    ).toEqual([15]);
+    expect(member_fetch_queries()).toBe(1);
+    const changed_filter = adapter.read_warning_page({
+      ...query,
+      warning_types: ["TEXT_PRESERVE"],
+      offset: 1,
+    });
+    expect(changed_filter).toEqual({ total_item_count: 1, rows: [] });
+    expect(member_fetch_queries()).toBe(2);
+  });
+
+  it("warning 游标以完整自然序续读，不按 item_id 大小或上一页长度猜测", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_fixture();
+    entries[0]!.item.row_number = 8;
+    entries[3]!.item.row_number = 8;
+    entries.push({ ...entries[0]!, item: { ...entries[0]!.item, item_id: 9 } });
+    const adapter = create_adapter(db, entries, []);
+    const query = { warning_types: ["GLOSSARY"], offset: 0, limit: 1 };
+    const ids = [];
+    for (let offset = 0; offset < 3; offset += 1) {
+      const page = adapter.read_warning_page({ ...query, offset, limit: offset === 2 ? 5 : 1 });
+      expect(page.total_item_count).toBe(3);
+      ids.push(...page.rows.map((row) => row.item_id));
+    }
+    expect(ids).toEqual([9, 10, 15]);
+  });
+
+  it("warning 页成员按自然序游标加 EXISTS 选择，密集多 outcome 与文件筛选同序", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries: FixtureItem[] = Array.from({ length: 1_200 }, (_, index) => {
+      const file_path = index % 2 === 0 ? "a.txt" : "z.txt";
+      const warnings: ProofreadingWarning[] = [
+        index % 2 === 0
+          ? { code: "GLOSSARY", target_field: "dst" }
+          : { code: "PUNCTUATION_MISMATCH", target_field: "dst" },
+      ];
+      if (index % 3 === 0 && index % 2 !== 0) {
+        warnings.push({ code: "GLOSSARY", target_field: "dst" });
+      }
+      return {
+        item: create_item({
+          item_id: index + 1,
+          file_path,
+          row_number: Math.floor(index / 4) + 1,
+          src: `src-${index}`,
+          dst: `dst-${index}`,
+          status: "PROCESSED",
+        }),
+        warnings,
+        glossary_applications: [],
+      };
+    });
+    const { reader } = create_reader_oracle(entries, []);
+    const adapter = create_adapter(db, entries, []);
+    const prepare = vi.spyOn(db, "prepare");
+    const warning_types: ProofreadingWarningCode[] = ["GLOSSARY", "PUNCTUATION_MISMATCH"];
+    const reader_query = {
+      warning_types,
+      keywords: [],
+      scope: "all" as const,
+      statuses: ["PROCESSED"],
+    };
+    const expected_all = reader.read_warning_page({
+      ...reader_query,
+      offset: 0,
+      limit: entries.length,
+    });
+    expect(expected_all.total_item_count).toBe(entries.length);
+
+    const collect_ids = (
+      read_page: (offset: number, limit: number) => readonly { row_id: string }[],
+    ): string[] => {
+      const ids: string[] = [];
+      for (let offset = 0; offset < expected_all.total_item_count; offset += 100) {
+        ids.push(...read_page(offset, 100).map((row) => row.row_id));
+      }
+      return ids;
+    };
+    const expected_ids = expected_all.items.map((item) => item.row_id);
+    expect(
+      collect_ids((offset, limit) =>
+        adapter
+          .read_warning_page({ warning_types, offset, limit })
+          .rows.map((row) => ({ row_id: String(row.item_id) })),
+      ),
+    ).toEqual(expected_ids);
+
+    const expected_file_ids = reader.read_warning_page({
+      ...reader_query,
+      file_paths: ["a.txt"],
+      offset: 0,
+      limit: entries.length,
+    });
+    expect(
+      adapter
+        .read_warning_page({
+          warning_types,
+          file_paths: ["a.txt"],
+          offset: 0,
+          limit: entries.length,
+        })
+        .rows.map((row) => String(row.item_id)),
+    ).toEqual(expected_file_ids.items.map((item) => item.row_id));
+
+    const member_sqls = prepare.mock.calls
+      .map(([sql]) => sql.replace(/\s+/g, " ").trim())
+      .filter(
+        (sql) =>
+          sql.startsWith("SELECT rp.row_key AS row_key") && sql.includes("ORDER BY rp.file_order"),
+      );
+    // 全量 12 连续页只执行 1 次 outcome 索引成员拉取，文件筛选再执行 1 次，共 2 次。
+    expect(member_sqls).toHaveLength(2);
+    for (const sql of member_sqls) {
+      expect(sql).toContain("INDEXED BY query_row_outcome_code");
+      expect(sql).not.toContain("GROUP BY");
+    }
+    const plan = db
+      .prepare(`EXPLAIN QUERY PLAN ${member_sqls[0]!.replaceAll("?", "NULL")}`)
+      .all()
+      .map((row) => String(row.detail))
+      .join("\n");
+    expect(plan).toContain("COVERING INDEX query_row_outcome_code");
+  });
+
+  it("面板按实际分面依赖复用，返回值隔离且事务回滚不污染计数", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_fixture();
+    const adapter = create_adapter(db, entries, create_pages());
+    const prepare = vi.spyOn(db, "prepare");
+    const outcome_queries = () =>
+      prepare.mock.calls.filter(([sql]) => sql.includes("GROUP BY outcome_key")).length;
+    const term_queries = () =>
+      prepare.mock.calls.filter(([sql]) => sql.includes("GROUP BY g.entry_key")).length;
+    const baseline = adapter.read_filter_panel({});
+    const expected = structuredClone(baseline);
+    baseline.outcome_count_by_code["GLOSSARY"] = -1;
+    baseline.glossary_term_entries[0]!.src = "mutated";
+    baseline.available_outcomes.length = 0;
+    expect(
+      adapter.read_filter_panel({ glossary_entry_ids: [], include_without_glossary_miss: false }),
+    ).toEqual(expected);
+    expect(outcome_queries()).toBe(0);
+    expect(term_queries()).toBe(1);
+    const overlap = adapter.read_filter_panel({
+      outcomes: ["GLOSSARY", "TEXT_PRESERVE", "GLOSSARY"],
+    });
+    expect(overlap.glossary_term_entries).toEqual(expected.glossary_term_entries);
+    expect(adapter.read_filter_panel({ outcomes: ["TEXT_PRESERVE", "GLOSSARY"] })).toEqual(overlap);
+    expect(outcome_queries()).toBe(0);
+    expect(term_queries()).toBe(2);
+    const changed = {
+      ...to_evaluated_record(entries[0]!),
+      status: "NONE",
+      warnings: [],
+      glossary_applications: [],
+    };
+    expect(() => adapter.apply_item_deltas([changed, { ...changed, item_id: 999 }])).toThrow();
+    expect(adapter.read_filter_panel({})).toEqual(expected);
+    expect(outcome_queries()).toBe(0);
+    adapter.apply_item_delta(changed);
+    const fresh = adapter.read_filter_panel({});
+    expect(fresh.outcome_count_by_code["GLOSSARY"]).toBe(1);
+    expect(fresh.glossary_term_entries[0]!.count).toBe(1);
+    expect(fresh.without_glossary_miss_count).toBe(expected.without_glossary_miss_count + 1);
+    expect(outcome_queries()).toBe(1);
+  });
+
+  it("页面增删改、文件同步和新代不会复用旧面板", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_fixture();
+    const pages = create_pages();
+    const adapter = create_adapter(db, entries, pages);
+    const before = adapter.read_filter_panel({});
+    const first = pages[0]!.document.pages[0]!;
+    adapter.apply_page_delta({
+      file_path: "b.pdf",
+      page: { ...first, translation: { kind: "translate", markdown: "translated" } },
+    });
+    const changed = adapter.read_filter_panel({});
+    expect(changed).not.toEqual(before);
+    adapter.delete_pages([{ file_path: "b.pdf", page: first.page }]);
+    expect(adapter.read_filter_panel({})).not.toEqual(changed);
+    adapter.replace_pages([{ file_path: "b.pdf", page: first }]);
+    const expected = create_reader_oracle(entries, [
+      { ...pages[0]!, document: { ...pages[0]!.document, pages: [first] } },
+    ]);
+    expect(adapter.read_filter_panel({})).toEqual(
+      expected.reader.build_filter_panel({ filters: expected.sync.defaultFilters }),
+    );
+    const prepare = vi.spyOn(db, "prepare");
+    adapter.sync_files([...FILES].reverse());
+    adapter.read_filter_panel({});
+    expect(prepare.mock.calls.some(([sql]) => sql.includes("GROUP BY outcome_key"))).toBe(true);
+    const next = new ProofreadingQueryAdapter({ db, generation_id: "generation-2", files: FILES });
+    next.append_items([]);
+    next.commit();
+    expect(next.read_filter_panel({}).outcome_count_by_code).toEqual({});
+  });
+
+  it("面板大文件选择的 JSON 参数不碰撞且集合重排可复用", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = Array.from({ length: 1100 }, (_, index) => ({
+      item: create_item({
+        item_id: index + 1,
+        file_path: `file-${index}.txt`,
+        row_number: 1,
+        src: "src",
+        dst: "dst",
+        status: "PROCESSED",
+      }),
+      warnings: index < 550 ? [GLOSSARY_WARNING] : [],
+      glossary_applications: index < 550 ? [GLOSSARY_HP_MISS] : [],
+    }));
+    const files = entries.map(({ item }) => ({ file_path: item.file_path, kind: "item" as const }));
+    const adapter = create_adapter(db, entries, [], files);
+    const selected = (start: number, end: number): Partial<ProofreadingFilterOptions> => ({
+      files: {
+        mode: "selected",
+        values: files
+          .slice(start, end)
+          .map(({ file_path }) => ({ file_path, internal_file_path: null })),
+      },
+    });
+    const left = adapter.read_filter_panel(selected(0, 550));
+    const right = adapter.read_filter_panel(selected(550, 1100));
+    expect(left.outcome_count_by_code["GLOSSARY"]).toBe(550);
+    expect(right.outcome_count_by_code["NO_WARNING"]).toBe(550);
+    expect(right.glossary_term_entries).toEqual([]);
+    const selection = selected(0, 550);
+    if (selection.files?.mode !== "selected") throw new Error("expected selected files");
+    selection.files = { mode: "selected", values: [...selection.files.values].reverse() };
+    const prepare = vi.spyOn(db, "prepare");
+    expect(adapter.read_filter_panel(selection)).toEqual(left);
+    expect(prepare.mock.calls.some(([sql]) => sql.includes("GROUP BY o.outcome_key"))).toBe(false);
+  });
+
+  it("面板缓存淘汰旧分面，超大术语结果不驻留但完整返回", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_fixture();
+    entries[0]!.glossary_applications = [
+      { ...GLOSSARY_HP_MISS, entry_id: "large", src: "中".repeat(1_100_000) },
+    ];
+    const adapter = create_adapter(db, entries, []);
+    const prepare = vi.spyOn(db, "prepare");
+    for (let repeat = 0; repeat < 2; repeat += 1) {
+      expect(
+        adapter
+          .read_filter_panel({})
+          .glossary_term_entries.find((term) => term.entry_id === "large")!.src,
+      ).toHaveLength(1_100_000);
+    }
+    expect(prepare.mock.calls.filter(([sql]) => sql.includes("GROUP BY g.entry_key"))).toHaveLength(
+      2,
+    );
+    // 淘汰使用普通大小结果；超大分面本来就不驻留，不能拿它构造 LRU 压力。
+    adapter.apply_item_delta(to_evaluated_record(create_fixture()[0]!));
+    const baseline = adapter.read_filter_panel({ outcomes: ["NONE"] });
+    const outcomes = ["NONE", "CUSTOM", "GLOSSARY", "NO_WARNING", "TEXT_PRESERVE"];
+    for (let mask = 0; mask < 32; mask += 1) {
+      adapter.read_filter_panel({
+        outcomes: outcomes.filter((_, index) => (mask & (1 << index)) !== 0),
+      });
+    }
+    prepare.mockClear();
+    expect(adapter.read_filter_panel({ outcomes: ["NONE"] })).toEqual(baseline);
+    expect(prepare.mock.calls.some(([sql]) => sql.includes("GROUP BY g.entry_key"))).toBe(true);
+  });
+
   it("未完成候选拒绝读取，提交后拒绝追加，计数不符时回滚", () => {
     using db = new DatabaseSync(":memory:");
     const entries = create_fixture();
@@ -1147,10 +2221,44 @@ describe("proofreading-query-adapter", () => {
     const adapter = create_adapter(db, entries, pages);
 
     const natural_plan = adapter.explain_list_query({ filters: {}, sort_state: null }).join("\n");
-    expect(natural_plan).toContain("USING INDEX query_row_natural");
-    expect(natural_plan).toContain("COVERING INDEX query_row_outcome_code");
-    // 默认筛选带指定术语，因此术语子查询走部分索引；没带术语时才退回 query_glossary_row。
-    expect(natural_plan).toMatch(/COVERING INDEX query_glossary_(entry_miss|row)/);
+    // 默认筛选由覆盖索引直接完成 outcome_mask 位掩码判断，无需逐行回表或 outcome 子查询。
+    expect(natural_plan).toContain("COVERING INDEX query_row_natural");
+    expect(natural_plan).not.toContain("TEMP B-TREE");
+
+    // 仅选 1 个术语（而本代存在 2 个不同缺失术语）时保留部分覆盖索引子查询。
+    using two_term_db = new DatabaseSync(":memory:");
+    const two_term_entries: FixtureItem[] = [
+      ...entries,
+      {
+        item: create_item({
+          item_id: 21,
+          file_path: "z.txt",
+          row_number: 21,
+          src: "MP",
+          dst: "蓝量",
+          status: "PROCESSED",
+        }),
+        warnings: [GLOSSARY_WARNING],
+        glossary_applications: [
+          {
+            entry_id: "mp",
+            src: "MP",
+            dst: "法力",
+            case_sensitive: false,
+            fields: [{ source_field: "src", target_field: "dst", applied: false }],
+          },
+        ],
+      },
+    ];
+    const two_term_adapter = create_adapter(two_term_db, two_term_entries, pages);
+    const partial_glossary_plan = two_term_adapter
+      .explain_list_query({
+        filters: { glossary_entry_ids: ["hp"], include_without_glossary_miss: true },
+        sort_state: null,
+      })
+      .join("\n");
+    expect(partial_glossary_plan).toContain("COVERING INDEX query_row_natural");
+    expect(partial_glossary_plan).toMatch(/COVERING INDEX query_glossary_(entry_miss|row)/);
 
     const no_glossary_plan = adapter
       .explain_list_query({
@@ -1162,13 +2270,24 @@ describe("proofreading-query-adapter", () => {
     expect(no_glossary_plan).not.toContain("TEMP B-TREE");
     expect(no_glossary_plan).not.toContain("query_glossary");
 
-    const file_plan = adapter
+    const file_asc_plan = adapter
       .explain_list_query({
         filters: {},
         sort_state: { column_id: "file", direction: "ascending" },
       })
       .join("\n");
-    expect(file_plan).toContain("USING INDEX query_row_path_sort");
+    // 文件排序按文件分组扫覆盖索引，升序与降序都不引入 TEMP B-TREE。
+    expect(file_asc_plan).toMatch(/COVERING INDEX query_row_(file|natural)/);
+    expect(file_asc_plan).not.toContain("TEMP B-TREE");
+
+    const file_desc_plan = adapter
+      .explain_list_query({
+        filters: {},
+        sort_state: { column_id: "file", direction: "descending" },
+      })
+      .join("\n");
+    expect(file_desc_plan).toMatch(/COVERING INDEX query_row_(file|natural)/);
+    expect(file_desc_plan).not.toContain("TEMP B-TREE");
 
     const status_plan = adapter
       .explain_list_query({
@@ -1181,7 +2300,7 @@ describe("proofreading-query-adapter", () => {
     const warning_plan = adapter.explain_warning_summary().join("\n");
     expect(warning_plan).toContain("USING COVERING INDEX query_warning_code_key");
 
-    // 带文件筛选时仍应保持自然序索引序扫描，不引入临时排序；file_key 作为残差条件过滤。
+    // 带文件筛选时按文件分组走覆盖索引，不引入临时排序。
     const file_filter_plan = adapter
       .explain_list_query({
         filters: {
@@ -1194,7 +2313,7 @@ describe("proofreading-query-adapter", () => {
       })
       .join("\n");
     expect(file_filter_plan).not.toContain("TEMP B-TREE");
-    expect(file_filter_plan).toMatch(/USING (COVERING )?INDEX query_row_(natural|file)/);
+    expect(file_filter_plan).toMatch(/COVERING INDEX query_row_(natural|file)/);
   });
 
   it("文件对按路径与内部路径分键，排序键在写入前定序", () => {
@@ -1460,6 +2579,79 @@ describe("proofreading-query-adapter", () => {
     );
     expect(status_updates).toBeGreaterThan(0);
     expect(status_updates).toBeLessThanOrEqual(entries.length);
+  });
+
+  it("候选批次按预取、纯 SQL 批写与正文扫描分层设定上限", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_fixture();
+    const pages = create_pages();
+    const adapter = create_adapter(db, entries, pages, FILES, create_text_ports(entries, pages));
+    const filters: Partial<ProofreadingFilterOptions> = { outcomes: ALL_OUTCOMES };
+    const selective_filters: Partial<ProofreadingFilterOptions> = { outcomes: ["GLOSSARY"] };
+    const search = create_search(["A"]);
+    const expect_batch = (
+      query: Parameters<ProofreadingQueryAdapter["begin_list_view"]>[0],
+      batch_size: number,
+    ): void => {
+      const candidate = adapter.begin_list_view(query);
+      expect(candidate.batch_size).toBe(batch_size);
+      candidate.cancel();
+    };
+
+    // 纯 SQL 路径（自然序、文件、状态）使用 16,384；选择性预取使用 32,768；正文搜索/排序保持 1,024。
+    expect_batch({ filters, sort_state: null }, 16_384);
+    expect_batch({ filters, sort_state: { column_id: "file", direction: "ascending" } }, 16_384);
+    expect_batch({ filters, sort_state: { column_id: "status", direction: "ascending" } }, 16_384);
+    expect_batch({ filters: selective_filters, sort_state: null }, 32_768);
+    expect_batch(
+      { filters: selective_filters, sort_state: { column_id: "file", direction: "descending" } },
+      32_768,
+    );
+    expect_batch({ filters, sort_state: null, search }, 1_024);
+    expect_batch({ filters: selective_filters, sort_state: null, search }, 1_024);
+    expect_batch({ filters, sort_state: { column_id: "src", direction: "ascending" } }, 1_024);
+    expect_batch(
+      { filters: selective_filters, sort_state: { column_id: "dst", direction: "descending" } },
+      1_024,
+    );
+  });
+
+  it("同步列表入口的默认批次被候选上限钳制，搜索仍按 1,024 行写入", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_wide_items({ count: 2_500, file_path: "z.txt" });
+    const pages = create_pages();
+    const adapter = create_adapter(db, entries, pages, FILES, create_text_ports(entries, pages));
+    const prepare = vi.spyOn(db, "prepare");
+    const normalize_sql = (sql: string) => sql.replace(/\s+/g, " ").trim();
+    const filters: Partial<ProofreadingFilterOptions> = { outcomes: ALL_OUTCOMES };
+    const insert_count = () =>
+      prepare.mock.calls
+        .map(([sql]) => normalize_sql(sql))
+        .filter((sql) => sql.startsWith("INSERT INTO query_view_member")).length;
+
+    // 不传批次的同步入口原默认 20,000，已超过搜索路径自身的 1,024 上限。
+    const keyword = "-1";
+    const expected_matches = entries.filter((entry) =>
+      `${entry.item.src}\n${entry.item.dst}`.includes(keyword),
+    ).length;
+    const search_view = adapter.create_list_view({
+      filters,
+      sort_state: null,
+      search: create_search([keyword]),
+      window_count: 100,
+    });
+    expect(expected_matches).toBeGreaterThan(1_024);
+    expect(search_view.row_count).toBe(expected_matches);
+    expect(insert_count()).toBe(Math.ceil(expected_matches / 1_024));
+
+    // 显式更大的批次同样被候选上限钳制，调用方不能绕开小批路径。
+    prepare.mockClear();
+    const explicit = adapter.create_list_view(
+      { filters, sort_state: null, search: create_search([keyword]), window_count: 100 },
+      20_000,
+    );
+    expect(explicit.row_count).toBe(expected_matches);
+    expect(insert_count()).toBe(Math.ceil(expected_matches / 1_024));
   });
 
   it("活动视图窗口、行范围、行索引和锚点与 reader 一致且按 ordinal 读取", () => {
@@ -1739,6 +2931,265 @@ describe("proofreading-query-adapter", () => {
     ).toEqual(base_ids);
   });
 
+  it("宽自然序视图按批 INSERT…SELECT 写入，跨批保持自然序且空结果不写成员", () => {
+    using db = new DatabaseSync(":memory:");
+    const pages = create_pages();
+    // 4 个 a.txt 条目共用两个位置，验证同位置按 row_key 兜底。
+    const tied_items: FixtureItem[] = [9003, 9004, 9001, 9002].map((item_id, index) => ({
+      item: create_item({
+        item_id,
+        file_path: "a.txt",
+        row_number: Math.floor(index / 2) + 1,
+        src: `tied-${item_id}`,
+        dst: `tied-${item_id}`,
+        status: "PROCESSED",
+      }),
+      warnings: [],
+      glossary_applications: [],
+    }));
+    // 页面 + 并列条目 + 批量条目合计超过 20,000，真实触发整代自然序回退。
+    const entries = [
+      ...tied_items,
+      ...create_wide_items({ count: 19_992, file_path: "z.txt", start_item_id: 10_000 }),
+    ];
+    const expected_ids = [
+      ...pages[0]!.document.pages.map((page) => PAGE_ROW_ID(page.page)),
+      "9003",
+      "9004",
+      "9001",
+      "9002",
+      ...Array.from({ length: 19_992 }, (_, index) => String(10_000 + index)),
+    ];
+    const adapter = create_adapter(db, entries, pages);
+    const prepare = vi.spyOn(db, "prepare");
+    const normalize_sql = (sql: string) => sql.replace(/\s+/g, " ").trim();
+    const filters: Partial<ProofreadingFilterOptions> = { outcomes: ALL_OUTCOMES };
+
+    const candidate = adapter.begin_list_view({ filters, sort_state: null, window_count: 100 });
+    expect(candidate.batch_size).toBe(16_384);
+    expect(candidate.append_batch(7)).toBe(7);
+    expect(candidate.append_batch(8)).toBe(8);
+    expect(candidate.append_batch(9)).toBe(9);
+    // 显式传入更大的批次也不能绕过候选自己的 16,384 行上限。
+    expect(candidate.append_batch(20_000)).toBe(16_384);
+    expect(candidate.append_batch(20_000)).toBe(expected_ids.length - 24 - 16_384);
+    expect(candidate.is_complete()).toBe(true);
+    expect(candidate.append_batch(1)).toBe(0);
+
+    const insert_sql = prepare.mock.calls
+      .map(([sql]) => normalize_sql(sql))
+      .filter((sql) => sql.startsWith("INSERT INTO query_view_member"));
+    expect(insert_sql).toHaveLength(5);
+    for (const sql of insert_sql) {
+      expect(sql).toContain(
+        "ROW_NUMBER() OVER ( ORDER BY batch.file_order, batch.position, batch.kind_rank, batch.row_key ) - 1",
+      );
+      expect(sql).toContain(
+        "ORDER BY rp.file_order ASC, rp.position ASC, rp.kind_rank ASC, rp.row_key ASC LIMIT ?",
+      );
+      expect(sql).not.toContain("VALUES (?, ?, ?)");
+    }
+    const plan = db
+      .prepare(`EXPLAIN QUERY PLAN ${insert_sql[0]!.replaceAll("?", "NULL")}`)
+      .all()
+      .map((row) => String(row.detail))
+      .join("\n");
+    expect(plan).toContain("query_row_natural");
+    expect(plan).not.toContain("TEMP B-TREE");
+
+    const view = candidate.publish();
+    expect(view.row_count).toBe(expected_ids.length);
+    expect(view.row_ids).toEqual(expected_ids.slice(0, 100));
+    expect(
+      adapter.read_row_ids_range({ view_id: view.view_id, start: 0, count: expected_ids.length }),
+    ).toEqual(expected_ids);
+
+    const empty = adapter.begin_list_view({
+      filters: {
+        outcomes: ALL_OUTCOMES,
+        files: { mode: "selected", values: [{ file_path: "empty.txt", internal_file_path: null }] },
+      },
+      sort_state: null,
+      window_count: 100,
+    });
+    expect(empty.is_complete()).toBe(true);
+    expect(empty.append_batch(4)).toBe(0);
+    expect(empty.publish().row_count).toBe(0);
+  });
+
+  it("自然序批写中断时整批回滚，移除故障后可继续并发布", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_wide_items({ count: 20_001, file_path: "z.txt" });
+    const adapter = create_adapter(db, entries, []);
+    const filters: Partial<ProofreadingFilterOptions> = { outcomes: ALL_OUTCOMES };
+    const member_count = (view_id: string): number =>
+      Number(
+        db
+          .prepare(
+            `SELECT COUNT(*) AS count FROM query_view_member vm
+             JOIN query_view v ON v.view_key = vm.view_key WHERE v.view_id = ?`,
+          )
+          .get(view_id)?.count ?? 0,
+      );
+    const candidate_row_count = (view_id: string): number =>
+      Number(
+        db.prepare("SELECT row_count FROM query_view WHERE view_id = ?").get(view_id)?.row_count ??
+          -1,
+      );
+    const candidate = adapter.begin_list_view({ filters, sort_state: null, window_count: 100 });
+
+    db.exec(`CREATE TRIGGER fail_member_insert BEFORE INSERT ON query_view_member
+      BEGIN SELECT RAISE(ABORT, 'injected member insert failure'); END;`);
+    expect(() => candidate.append_batch(3)).toThrow(
+      expect.objectContaining({
+        code: "runtime.internal_invariant",
+        diagnostic_context: expect.objectContaining({
+          reason: "proofreading_query_adapter_append_view_batch_failed",
+        }),
+      }),
+    );
+    expect(member_count(candidate.view_id)).toBe(0);
+    expect(candidate_row_count(candidate.view_id)).toBe(0);
+
+    db.exec("DROP TRIGGER fail_member_insert");
+    expect(candidate.append_batch(3)).toBe(3);
+    expect(member_count(candidate.view_id)).toBe(3);
+    expect(candidate_row_count(candidate.view_id)).toBe(3);
+
+    // 成员已插入但候选计数更新失败时，插入与计数必须一起回滚。
+    db.exec(`CREATE TRIGGER fail_candidate_count BEFORE UPDATE OF row_count ON query_view
+      WHEN OLD.status = 'candidate'
+      BEGIN SELECT RAISE(ABORT, 'injected candidate count failure'); END;`);
+    expect(() => candidate.append_batch(3)).toThrow(
+      expect.objectContaining({
+        code: "runtime.internal_invariant",
+        diagnostic_context: expect.objectContaining({
+          reason: "proofreading_query_adapter_append_view_batch_failed",
+        }),
+      }),
+    );
+    expect(member_count(candidate.view_id)).toBe(3);
+    expect(candidate_row_count(candidate.view_id)).toBe(3);
+
+    db.exec("DROP TRIGGER fail_candidate_count");
+    while (candidate.append_batch(1_000) > 0) {
+      // 从已提交的游标继续，不重复已回滚的批次。
+    }
+    const view = candidate.publish();
+    expect(view.row_count).toBe(20_001);
+    expect(view.row_ids).toEqual(Array.from({ length: 100 }, (_, index) => String(index + 1)));
+  });
+
+  it("发布拒绝缺员、额外成员、序号缺口和构建后事实变化并保留活动视图", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_fixture();
+    const pages = create_pages();
+    const adapter = create_adapter(db, entries, pages);
+    const filters: Partial<ProofreadingFilterOptions> = { outcomes: ALL_OUTCOMES };
+    const build = () => {
+      const candidate = adapter.begin_list_view({
+        filters,
+        sort_state: null,
+        window_count: 100,
+      });
+      while (candidate.append_batch(3) > 0) {
+        // 构建完整候选。
+      }
+      const view_key = Number(
+        db.prepare("SELECT view_key FROM query_view WHERE view_id = ?").get(candidate.view_id)
+          ?.view_key ?? 0,
+      );
+      const count = Number(
+        db
+          .prepare("SELECT COUNT(*) AS count FROM query_view_member WHERE view_key = ?")
+          .get(view_key)?.count ?? 0,
+      );
+      return { candidate, view_key, count };
+    };
+    const member_count = (view_key: number): number =>
+      Number(
+        db
+          .prepare("SELECT COUNT(*) AS count FROM query_view_member WHERE view_key = ?")
+          .get(view_key)?.count ?? 0,
+      );
+
+    const duplicate = build();
+    const first_member = db
+      .prepare("SELECT row_key FROM query_view_member WHERE view_key = ? AND ordinal = 0")
+      .get(duplicate.view_key) as { row_key: number | bigint } | undefined;
+    expect(first_member).toBeDefined();
+    // 唯一索引阻止重复 row_key 被静默忽略；失败语句不改变候选成员。
+    expect(() =>
+      db
+        .prepare("INSERT INTO query_view_member (view_key, ordinal, row_key) VALUES (?, ?, ?)")
+        .run(duplicate.view_key, duplicate.count, first_member!.row_key),
+    ).toThrow();
+    expect(member_count(duplicate.view_key)).toBe(duplicate.count);
+    const active = duplicate.candidate.publish();
+    expect(active.row_ids).toEqual(NATURAL_IDS);
+
+    const missing = build();
+    db.prepare("DELETE FROM query_view_member WHERE view_key = ? AND ordinal = 0").run(
+      missing.view_key,
+    );
+    expect(() => missing.candidate.publish()).toThrow(
+      expect.objectContaining({
+        diagnostic_context: expect.objectContaining({
+          reason: "proofreading_query_adapter_view_member_invalid",
+        }),
+      }),
+    );
+    expect(
+      adapter.read_list_window({ view_id: active.view_id, start: 0, count: 100 }).row_ids,
+    ).toEqual(NATURAL_IDS);
+
+    const extra = build();
+    db.prepare("INSERT INTO query_view_member (view_key, ordinal, row_key) VALUES (?, ?, ?)").run(
+      extra.view_key,
+      extra.count,
+      999_999,
+    );
+    expect(() => extra.candidate.publish()).toThrow(
+      expect.objectContaining({
+        diagnostic_context: expect.objectContaining({
+          reason: "proofreading_query_adapter_view_member_invalid",
+        }),
+      }),
+    );
+
+    // 删除首行并在尾部补一行：总数不变，但 ordinal 不再从 0 连续到 count - 1。
+    const gap = build();
+    db.prepare("DELETE FROM query_view_member WHERE view_key = ? AND ordinal = 0").run(
+      gap.view_key,
+    );
+    db.prepare("INSERT INTO query_view_member (view_key, ordinal, row_key) VALUES (?, ?, ?)").run(
+      gap.view_key,
+      gap.count,
+      999_998,
+    );
+    expect(() => gap.candidate.publish()).toThrow(
+      expect.objectContaining({
+        diagnostic_context: expect.objectContaining({
+          reason: "proofreading_query_adapter_view_member_invalid",
+        }),
+      }),
+    );
+
+    const stale = build();
+    adapter.apply_item_delta({ ...to_evaluated_record(entries[0]!), status: "CUSTOM" });
+    expect(() => stale.candidate.publish()).toThrow(
+      expect.objectContaining({
+        code: "data.revision_conflict",
+        diagnostic_context: expect.objectContaining({
+          reason: "proofreading_query_adapter_view_candidate_data_changed",
+        }),
+      }),
+    );
+    expect(
+      adapter.read_list_window({ view_id: active.view_id, start: 0, count: 100 }).row_ids,
+    ).toEqual(NATURAL_IDS);
+  });
+
   it("内容增量保留活动视图，页面删除剪除并重排序号，文件结构变化使视图失效", () => {
     using db = new DatabaseSync(":memory:");
     const entries = create_fixture();
@@ -1969,6 +3420,77 @@ describe("proofreading-query-adapter", () => {
     }
   });
 
+  it("上下文按外层路径合并跨内部路径邻项，窄结果与独立预期一致", () => {
+    using db = new DatabaseSync(":memory:");
+    const { entries, files } = create_context_fixture();
+    const adapter = create_adapter(db, entries, create_pages(), files);
+    const ids = (row_id: string, radius = 10) =>
+      adapter.read_context_records(row_id, radius).map((record) => record.item_id);
+
+    // 目标 1055 的前邻跨两个内部路径，空白项和 30 行空白区被跳过，文件边界阻止跨文件。
+    expect(adapter.read_context_records("1055", 10)).toEqual([
+      { item_id: 1050, row_number: 1 },
+      { item_id: 1051, row_number: 1 },
+      { item_id: 1052, row_number: 3 },
+      { item_id: 1054, row_number: 4 },
+      { item_id: 1055, row_number: 5 },
+      { item_id: 1086, row_number: 36 },
+      { item_id: 1087, row_number: 37 },
+    ]);
+    // 空正文目标自身保留，两侧仍只取非空正文条目。
+    expect(ids("900000")).toEqual([1050, 1051, 900000, 1052, 1054, 1055, 1086, 1087]);
+    // 同位置跨内部路径按条目身份稳定排序，目标只出现在自身位置。
+    expect(ids("1051")).toEqual([1050, 1051, 1052, 1054, 1055, 1086, 1087]);
+    // 文件首尾不越界，半径只限制单侧候选数量。
+    expect(ids("1050")).toEqual([1050, 1051, 1052, 1054, 1055, 1086, 1087]);
+    expect(ids("1087")).toEqual([1050, 1051, 1052, 1054, 1055, 1086, 1087]);
+    expect(ids("1055", 1)).toEqual([1054, 1055, 1086]);
+    expect(ids("1055", 0)).toEqual([1055]);
+    // 页面、缺失、非法和负数身份均返回空结果。
+    for (const row_id of [PAGE_ROW_ID(1), "999999", "missing", "0", "-1", "1.5", "01055"]) {
+      expect(adapter.read_context_records(row_id, 10)).toEqual([]);
+    }
+
+    const { reader } = create_reader_oracle(entries, create_pages(), files);
+    for (const row_id of ["1050", "1055", "1087", "900000", "999999", PAGE_ROW_ID(1)]) {
+      expect(adapter.read_context_records(row_id, 10).map((record) => record.item_id)).toEqual(
+        reader.read_context_items({ row_id }).map((item) => Number(item.row_id)),
+      );
+    }
+  });
+
+  it("上下文邻项按文件键范围读取，不再整代 JOIN 或展开评估证据", () => {
+    using db = new DatabaseSync(":memory:");
+    const { entries, files } = create_context_fixture();
+    const adapter = create_adapter(db, entries, create_pages(), files);
+    const prepare = vi.spyOn(db, "prepare");
+
+    const records = adapter.read_context_records("1055", 10);
+    expect(Object.keys(records[0]!)).toEqual(["item_id", "row_number"]);
+
+    // 只观察实际执行的两条邻项 SQL；查询计划不绑定完整 planner 文本。
+    const neighbor_sql = prepare.mock.calls
+      .map(([sql]) => sql)
+      .filter(
+        (sql) =>
+          sql.includes("FROM query_row") &&
+          sql.includes("file_key = ?") &&
+          sql.includes("source_blank = 0"),
+      );
+    expect(neighbor_sql).toHaveLength(2);
+    for (const sql of neighbor_sql) {
+      const parameter_count = (sql.match(/\?/g) ?? []).length;
+      const details = (
+        db
+          .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+          .all(...Array.from({ length: parameter_count }, () => 0)) as { detail: string }[]
+      ).map((row) => row.detail);
+      expect(details.some((detail) => detail.includes("query_row_file"))).toBe(true);
+      expect(details.some((detail) => detail.includes("SCAN query_row"))).toBe(false);
+    }
+    prepare.mockRestore();
+  });
+
   it("新代复制旧页面并删除旧代，结果与 reader 全量重建一致", () => {
     using db = new DatabaseSync(":memory:");
     create_proofreading_query_schema_v2(db);
@@ -1987,6 +3509,7 @@ describe("proofreading-query-adapter", () => {
     first.append_items(entries.map(to_evaluated_record));
     first.append_pages(page_records);
     first.commit({ expected_items: entries.length, expected_pages: page_records.length });
+    const first_panel = first.read_filter_panel({});
     const first_generation = first.read_generation().generation_key;
     const first_view = first.create_list_view({ filters, sort_state: null, window_count: 100 }, 2);
     expect(first_view.row_ids).toEqual(NATURAL_IDS);
@@ -2014,6 +3537,8 @@ describe("proofreading-query-adapter", () => {
     expect(
       second.create_list_view({ filters, sort_state: null, window_count: 100 }, 2).row_ids,
     ).toEqual(first_view.row_ids);
+    // 复制的页面结果行仍计入新代面板；首次面板复用构建期累计计数。
+    expect(second.read_filter_panel({})).toEqual(first_panel);
   });
 
   it("文字搜索沿用共享匹配语义并覆盖原文/译文/姓名/页面/非法正则", () => {
@@ -2724,6 +4249,429 @@ describe("proofreading-query-adapter", () => {
         code: "file.invalid_structure",
         diagnostic_context: expect.objectContaining({
           reason: "proofreading_query_adapter_view_state_missing",
+        }),
+      }),
+    );
+
+    // 缺少 outcome_mask 的旧缓存表触发列校验失败，重建而非静默复用。
+    using missing_mask_db = new DatabaseSync(":memory:");
+    create_proofreading_query_schema_v2(missing_mask_db);
+    missing_mask_db.exec("DROP INDEX query_row_natural");
+    missing_mask_db.exec("DROP INDEX query_row_file");
+    missing_mask_db.exec("ALTER TABLE query_row DROP COLUMN outcome_mask");
+    expect(() => create_proofreading_query_schema_v2(missing_mask_db)).toThrow(
+      expect.objectContaining({
+        code: "file.invalid_structure",
+        diagnostic_context: expect.objectContaining({
+          reason: "proofreading_query_adapter_schema_column_mismatch",
+          table: "query_row",
+        }),
+      }),
+    );
+  });
+
+  it("outcome_mask 覆盖内置结果码，自定义结果码与混合筛选无损回退 EXISTS 并与 reader 一致", () => {
+    using db = new DatabaseSync(":memory:");
+    const base_entries = create_fixture();
+    const custom_entry: FixtureItem = {
+      item: create_item({
+        item_id: 99,
+        file_path: "z.txt",
+        row_number: 99,
+        src: "custom-src",
+        dst: "custom-dst",
+        status: "CUSTOM_STATE",
+      }),
+      warnings: [],
+      glossary_applications: [],
+    };
+    const entries = [...base_entries, custom_entry];
+    const pages = create_pages();
+    const { reader, sync } = create_reader_oracle(entries, pages);
+    const adapter = create_adapter(db, entries, pages);
+    const defaults = sync.defaultFilters;
+
+    const custom_only: Partial<ProofreadingFilterOptions> = { outcomes: ["CUSTOM_STATE"] };
+    const mixed: Partial<ProofreadingFilterOptions> = {
+      outcomes: ["GLOSSARY", "CUSTOM_STATE"],
+    };
+    for (const filters of [custom_only, mixed]) {
+      const expected = read_reader_ids(reader, with_filters(defaults, filters));
+      expect(adapter.read_row_ids({ filters, sort_state: null })).toEqual(expected);
+      expect(adapter.read_row_count({ filters, sort_state: null })).toBe(expected.length);
+      expect(
+        adapter.create_list_view({ filters, sort_state: null, window_count: 100 }).row_ids,
+      ).toEqual(expected);
+      expect(adapter.read_filter_panel(filters)).toEqual(
+        reader.build_filter_panel({ filters: with_filters(defaults, filters) }),
+      );
+    }
+    const mixed_plan = adapter.explain_list_query({ filters: mixed, sort_state: null }).join("\n");
+    expect(mixed_plan).toContain("query_row_outcome");
+  });
+
+  it("文件分组游标在同 path_rank、多内部路径部分/全选与文件降序下与 reader 严格一致", () => {
+    using db = new DatabaseSync(":memory:");
+    const files: ProofreadingQueryAdapterFile[] = [
+      { file_path: "alpha.txt", kind: "item" },
+      { file_path: "ALPHA.txt", kind: "item" },
+      { file_path: "multi.xlsx", kind: "item" },
+    ];
+    const entries: FixtureItem[] = [
+      {
+        item: create_item({
+          item_id: 1,
+          file_path: "alpha.txt",
+          row_number: 1,
+          src: "a1",
+          dst: "a1",
+          status: "PROCESSED",
+        }),
+        warnings: [],
+        glossary_applications: [],
+      },
+      {
+        item: create_item({
+          item_id: 2,
+          file_path: "ALPHA.txt",
+          row_number: 1,
+          src: "A1",
+          dst: "A1",
+          status: "PROCESSED",
+        }),
+        warnings: [GLOSSARY_WARNING],
+        glossary_applications: [],
+      },
+      {
+        item: create_item({
+          item_id: 3,
+          file_path: "multi.xlsx",
+          internal_file_path: "sheet-1",
+          row_number: 2,
+          src: "m1",
+          dst: "m1",
+          status: "PROCESSED",
+        }),
+        warnings: [],
+        glossary_applications: [],
+      },
+      {
+        item: create_item({
+          item_id: 4,
+          file_path: "multi.xlsx",
+          internal_file_path: "sheet-2",
+          row_number: 1,
+          src: "m2",
+          dst: "m2",
+          status: "PROCESSED",
+        }),
+        warnings: [TEXT_PRESERVE_WARNING],
+        glossary_applications: [],
+      },
+      {
+        item: create_item({
+          item_id: 5,
+          file_path: "multi.xlsx",
+          internal_file_path: "sheet-3",
+          row_number: 3,
+          src: "m3",
+          dst: "m3",
+          status: "PROCESSED",
+        }),
+        warnings: [],
+        glossary_applications: [],
+      },
+    ];
+    const { reader, sync } = create_reader_oracle(entries, [], files);
+    const adapter = create_adapter(db, entries, [], files);
+    const defaults = sync.defaultFilters;
+
+    const filter_cases: Array<Partial<ProofreadingFilterOptions>> = [
+      { outcomes: ALL_OUTCOMES },
+      {
+        outcomes: ALL_OUTCOMES,
+        files: {
+          mode: "selected",
+          values: [
+            { file_path: "multi.xlsx", internal_file_path: "sheet-1" },
+            { file_path: "multi.xlsx", internal_file_path: "sheet-2" },
+          ],
+        },
+      },
+      {
+        outcomes: ALL_OUTCOMES,
+        files: {
+          mode: "selected",
+          values: [
+            { file_path: "multi.xlsx", internal_file_path: "sheet-1" },
+            { file_path: "multi.xlsx", internal_file_path: "sheet-2" },
+            { file_path: "multi.xlsx", internal_file_path: "sheet-3" },
+          ],
+        },
+      },
+    ];
+    const sorts: Array<ProofreadingSortState | null> = [
+      null,
+      { column_id: "file", direction: "ascending" },
+      { column_id: "file", direction: "descending" },
+    ];
+    for (const filters of filter_cases) {
+      for (const sort_state of sorts) {
+        const expected = read_reader_view(reader, with_filters(defaults, filters), {
+          sort_state,
+          window_count: 100,
+        }).row_ids;
+        expect(adapter.read_row_ids({ filters, sort_state })).toEqual(expected);
+        // 批大小为 2，覆盖跨组续读与组内游标推进。
+        expect(
+          adapter.create_list_view({ filters, sort_state, window_count: 100 }, 2).row_ids,
+        ).toEqual(expected);
+        const plan = adapter.explain_list_query({ filters, sort_state }).join("\n");
+        expect(plan).not.toContain("TEMP B-TREE");
+      }
+    }
+  });
+
+  it("搜索、正文排序与警告搜索优先调用 readItemTexts 批量读取正文", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_text_fixture().map((entry, index) =>
+      index === 0 ? { ...entry, warnings: [GLOSSARY_WARNING] } : entry,
+    );
+    const pages = create_text_pages();
+    const { sync } = create_reader_oracle(entries, pages, TEXT_FILES);
+    const ports = create_text_ports(entries, pages);
+    const readItemText = vi.fn(ports.text_source.readItemText);
+    const readItemTexts = vi.fn(
+      (item_ids: readonly number[], identity: ProofreadingTextIdentity) => {
+        const map = new Map<number, ProofreadingItemText>();
+        for (const item_id of item_ids) {
+          const value = ports.text_source.readItemText(item_id, identity);
+          if (value !== null) map.set(item_id, value);
+        }
+        return map;
+      },
+    );
+    const adapter = create_adapter(db, entries, pages, TEXT_FILES, {
+      text_source: { readItemText, readItemTexts },
+      text_identity: ports.text_identity,
+      page_text_source: ports.page_text_source,
+    });
+    const filters = with_filters(sync.defaultFilters, { outcomes: ALL_OUTCOMES });
+
+    adapter.create_list_view({
+      filters,
+      sort_state: null,
+      search: create_search(["alpha"]),
+      window_count: 100,
+    });
+    expect(readItemTexts).toHaveBeenCalledTimes(1);
+    expect(readItemText).not.toHaveBeenCalled();
+
+    readItemTexts.mockClear();
+    adapter.create_list_view({
+      filters,
+      sort_state: { column_id: "src", direction: "ascending" },
+      window_count: 100,
+    });
+    expect(readItemTexts).toHaveBeenCalledTimes(1);
+    expect(readItemText).not.toHaveBeenCalled();
+
+    readItemTexts.mockClear();
+    adapter.read_warning_page({
+      warning_types: ["GLOSSARY"],
+      search: create_search(["alpha"]),
+      offset: 0,
+      limit: 10,
+    });
+    expect(readItemTexts).toHaveBeenCalled();
+    expect(readItemText).not.toHaveBeenCalled();
+  });
+
+  it("单选内置非 PROCESSED 状态走 query_row_status_sort 覆盖索引，且视图成员读混合条目与页面严格一致", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = [
+      ...create_fixture(),
+      ...create_status_fixture(["RULE_SKIPPED", "LANGUAGE_SKIPPED", "RULE_SKIPPED"], 40),
+    ];
+    const pages = create_pages();
+    const adapter = create_adapter(db, entries, pages);
+    const { reader } = create_reader_oracle(entries, pages);
+    const defaults = adapter.read_default_filters();
+
+    for (const status of ["RULE_SKIPPED", "LANGUAGE_SKIPPED", "NONE"] as const) {
+      const filters = with_filters(defaults, { outcomes: [status] });
+      const expected = read_reader_ids(reader, filters);
+      expect(expected.length).toBeGreaterThan(0);
+      const plan = adapter.explain_list_query({ filters, sort_state: null }).join("\n");
+      expect(plan).toContain("COVERING INDEX query_row_status_sort");
+      expect(plan).not.toContain("TEMP B-TREE");
+      expect(
+        adapter.create_list_view({ filters, sort_state: null, window_count: 100 }).row_ids,
+      ).toEqual(expected);
+      // 步进批大小 1 覆盖 status 游标续读与无回表视图成员读取（含页面负 row_key 回退）。
+      expect(
+        adapter.create_list_view({ filters, sort_state: null, window_count: 100 }, 1).row_ids,
+      ).toEqual(expected);
+      expect(
+        adapter.create_list_view(
+          {
+            filters,
+            sort_state: { column_id: "status", direction: "descending" },
+            window_count: 100,
+          },
+          1,
+        ).row_ids,
+      ).toEqual(expected);
+    }
+
+    // 混合条目（正 row_key）与页面（负 row_key）的全量视图成员读取保持严格一致。
+    const all_filters = with_filters(defaults, { outcomes: ALL_OUTCOMES });
+    const all_expected = read_reader_ids(reader, all_filters);
+    const all_view = adapter.create_list_view({
+      filters: all_filters,
+      sort_state: null,
+      window_count: 100,
+    });
+    expect(all_view.row_ids).toEqual(all_expected);
+    expect(
+      adapter.read_row_ids_range({
+        view_id: all_view.view_id,
+        start: 0,
+        count: all_expected.length,
+      }),
+    ).toEqual(all_expected);
+  });
+
+  it("字面量搜索优先走 readItemTextsForLiteralSearch，特殊字符与正则回退 readItemTexts，缺失条目显式报错", () => {
+    using db = new DatabaseSync(":memory:");
+    const entries = create_text_fixture().map((entry, index) =>
+      index === 0 ? { ...entry, warnings: [GLOSSARY_WARNING] } : entry,
+    );
+    const pages = create_text_pages();
+    const { reader, sync } = create_reader_oracle(entries, pages, TEXT_FILES);
+    const ports = create_text_ports(entries, pages);
+    const text_by_id = new Map(
+      entries.map((entry) => [
+        entry.item.item_id,
+        {
+          src: entry.item.src,
+          dst: entry.item.dst,
+          name_src: entry.item.name_src,
+          name_dst: entry.item.name_dst,
+        },
+      ]),
+    );
+    let force_missing_id: number | null = null;
+    const readItemText = vi.fn(() => null);
+    const readItemTexts = vi.fn((item_ids: readonly number[]) => {
+      const map = new Map<number, ProofreadingItemText>();
+      for (const id of item_ids) {
+        const text = text_by_id.get(id);
+        if (text !== undefined) map.set(id, text);
+      }
+      return map;
+    });
+    const readItemTextsForLiteralSearch = vi.fn(
+      (
+        item_ids: readonly number[],
+        prefilter: { keywords: readonly string[]; case_sensitive: boolean },
+      ) => {
+        if (force_missing_id !== null) {
+          return {
+            candidates: new Map<number, ProofreadingItemText>(),
+            missing_item_id: force_missing_id,
+          };
+        }
+        const candidates = new Map<number, ProofreadingItemText>();
+        for (const id of item_ids) {
+          const text = text_by_id.get(id);
+          if (text === undefined) continue;
+          const raw = JSON.stringify(text);
+          const haystack = prefilter.case_sensitive ? raw : raw.toLowerCase();
+          if (prefilter.keywords.some((keyword) => haystack.includes(keyword))) {
+            candidates.set(id, text);
+          }
+        }
+        return { candidates, missing_item_id: null };
+      },
+    );
+    const adapter = create_adapter(db, entries, pages, TEXT_FILES, {
+      text_source: { readItemText, readItemTexts, readItemTextsForLiteralSearch },
+      text_identity: ports.text_identity,
+      page_text_source: ports.page_text_source,
+    });
+    const filters = with_filters(sync.defaultFilters, { outcomes: ALL_OUTCOMES });
+
+    const safe_search = create_search(["alpha"]);
+    const view = adapter.create_list_view({
+      filters,
+      sort_state: null,
+      search: safe_search,
+      window_count: 100,
+    });
+    expect(readItemTextsForLiteralSearch).toHaveBeenCalledTimes(1);
+    expect(readItemTexts).not.toHaveBeenCalled();
+    expect(view.row_ids).toEqual(
+      read_reader_search_view(reader, filters, "alpha").window_rows.map((row) => row.row_id),
+    );
+
+    // 搜索 + 正文排序复用预过滤结果并保持排序一致。
+    readItemTextsForLiteralSearch.mockClear();
+    const sorted_search = adapter.create_list_view({
+      filters,
+      sort_state: { column_id: "src", direction: "descending" },
+      search: safe_search,
+      window_count: 100,
+    });
+    expect(readItemTextsForLiteralSearch).toHaveBeenCalledTimes(1);
+    expect(sorted_search.row_ids).toEqual(
+      read_reader_search_view(reader, filters, "alpha", {
+        sort_state: { column_id: "src", direction: "descending" },
+      }).window_rows.map((row) => row.row_id),
+    );
+
+    // 警告搜索命中预过滤。
+    readItemTextsForLiteralSearch.mockClear();
+    adapter.read_warning_page({
+      warning_types: ["GLOSSARY"],
+      search: safe_search,
+      offset: 0,
+      limit: 10,
+    });
+    expect(readItemTextsForLiteralSearch).toHaveBeenCalledTimes(1);
+
+    // 含需 JSON 转义字符或正则模式时回退常规批量读取。
+    readItemTextsForLiteralSearch.mockClear();
+    readItemTexts.mockClear();
+    adapter.create_list_view({
+      filters,
+      sort_state: null,
+      search: create_search(['"alpha"']),
+      window_count: 100,
+    });
+    adapter.create_list_view({
+      filters,
+      sort_state: null,
+      search: create_search(["alpha"], { is_regex: true }),
+      window_count: 100,
+    });
+    expect(readItemTextsForLiteralSearch).not.toHaveBeenCalled();
+    expect(readItemTexts).toHaveBeenCalledTimes(2);
+
+    // 缺失正文 id 仍显式抛内部不变量异常。
+    force_missing_id = 42;
+    expect(() =>
+      adapter.create_list_view({
+        filters,
+        sort_state: null,
+        search: safe_search,
+        window_count: 100,
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        diagnostic_context: expect.objectContaining({
+          reason: "proofreading_query_adapter_item_text_missing",
+          item_id: 42,
         }),
       }),
     );

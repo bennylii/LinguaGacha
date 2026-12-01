@@ -1,6 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { prepare_quality_statistics_task_input } from "../../shared/quality/quality-statistics-input";
+import { create_empty_quality_rule_block } from "../project/project-data-reader";
+import type {
+  ProofreadingItemRecord,
+  ProofreadingSyncHeader,
+} from "../../shared/proofreading/proofreading-reader";
 import { ComputeWorkerClient } from "./compute-worker-client";
 import type { ComputeWorkerTask } from "./compute-worker-task";
 import type { ComputeWorkerIncomingMessage } from "./compute-worker-entry";
@@ -74,6 +79,7 @@ describe("ComputeWorkerClient", () => {
       execution: {
         kind: "worker_threads",
         computeWorkerEntryUrl: new URL("file:///compute-worker-entry.js"),
+        projectStatusCountsWorkerEntryUrl: new URL("file:///status-counts.js"),
         gamePrepareWorkerEntryUrl: new URL("file:///game.js"),
         planningWorkerEntryUrl: new URL("file:///planning.js"),
         workUnitWorkerEntryUrl: new URL("file:///unit.js"),
@@ -172,6 +178,7 @@ describe("ComputeWorkerClient", () => {
         kind: "worker_threads",
         gamePrepareWorkerEntryUrl: new URL("file:///game-prepare-worker-entry.js"),
         computeWorkerEntryUrl: new URL("file:///compute-worker-entry.js"),
+        projectStatusCountsWorkerEntryUrl: new URL("file:///status-counts.js"),
         planningWorkerEntryUrl: new URL("file:///planning-worker-entry.js"),
         workUnitWorkerEntryUrl: new URL("file:///work-unit-worker-entry.js"),
       },
@@ -186,4 +193,257 @@ describe("ComputeWorkerClient", () => {
     expect(worker_threads_mock.FakeWorker.instances).toHaveLength(2);
     await client.dispose();
   });
+
+  it("首次读批等待期间取消时不派发批次", async () => {
+    const { client, worker } = create_thread_client();
+    const controller = new AbortController();
+    const reading = Promise.withResolvers<void>();
+    const release_read = Promise.withResolvers<void>();
+    const accepted = vi.fn();
+    const active = client.runProofreading({
+      header: proofreading_header(),
+      signal: controller.signal,
+      accept: accepted,
+      batches: (async function* () {
+        reading.resolve();
+        await release_read.promise;
+        yield [proofreading_item(1)];
+      })(),
+    });
+    const rejected = expect(active).rejects.toMatchObject({ code: "runtime.cancelled" });
+    respond(worker, first_request(worker), {});
+    await reading.promise;
+
+    controller.abort();
+    release_read.resolve();
+
+    const end = await wait_for_request(worker, "proofreading_end");
+    respond(worker, end, {});
+    await rejected;
+    expect(accepted).not.toHaveBeenCalled();
+    expect(posted_request_types(worker)).toEqual(["proofreading_begin", "proofreading_end"]);
+    await client.dispose();
+  });
+
+  it("下一批预读等待期间取消时不派发也不吸收", async () => {
+    const { client, worker } = create_thread_client();
+    const controller = new AbortController();
+    const second_read = Promise.withResolvers<void>();
+    const release_second_read = Promise.withResolvers<void>();
+    const accepted = vi.fn();
+    const active = client.runProofreading({
+      header: proofreading_header(),
+      signal: controller.signal,
+      accept: accepted,
+      batches: (async function* () {
+        yield [proofreading_item(1)];
+        second_read.resolve();
+        await release_second_read.promise;
+        yield [proofreading_item(2)];
+      })(),
+    });
+    const rejected = expect(active).rejects.toMatchObject({ code: "runtime.cancelled" });
+    respond(worker, first_request(worker), {});
+    const batch = await wait_for_request(worker, "proofreading_batch");
+    respond(worker, batch, {});
+    await second_read.promise;
+
+    controller.abort();
+    release_second_read.resolve();
+
+    const end = await wait_for_request(worker, "proofreading_end");
+    respond(worker, end, {});
+    await rejected;
+    expect(accepted).not.toHaveBeenCalled();
+    expect(posted_request_types(worker)).toEqual([
+      "proofreading_begin",
+      "proofreading_batch",
+      "proofreading_end",
+    ]);
+    await client.dispose();
+  });
+
+  it("复用同一数组的批次游标不会串批进入派发或吸收", async () => {
+    const { client, worker } = create_thread_client();
+    const accepted: ProofreadingItemRecord[][] = [];
+    const batch: ProofreadingItemRecord[] = [proofreading_item(1)];
+    // 数据库游标常见做法：复用同一个数组对象，预读时改写元素。
+    const batches = (function* () {
+      yield batch;
+      batch[0] = proofreading_item(2);
+      yield batch;
+    })();
+    const active = client.runProofreading({
+      header: proofreading_header(2),
+      signal: new AbortController().signal,
+      accept: (items) => {
+        accepted.push(items);
+      },
+      batches,
+    });
+
+    const begin = await wait_for_request(worker, "proofreading_begin");
+    respond(worker, begin, {});
+    const first_batch = await wait_for_request(worker, "proofreading_batch");
+    // 首批发给线程的条目不能随后被游标改写。
+    expect(first_batch.task.type).toBe("proofreading_batch");
+    if (first_batch.task.type !== "proofreading_batch") throw new Error("缺少首批请求。");
+    expect(first_batch.task.input.items.map((item) => item.item_id)).toEqual([1]);
+
+    // 首批回包后才会预读并派发第二批；吸收首批仍使用与派发相同的快照。
+    respond(worker, first_batch, {});
+    await vi.waitFor(() => expect(worker.posted_messages).toHaveLength(3));
+    const second_batch = worker.posted_messages[2] as Extract<
+      ComputeWorkerIncomingMessage,
+      { type: "run" }
+    >;
+    expect(second_batch.task.type).toBe("proofreading_batch");
+    if (second_batch.task.type !== "proofreading_batch") throw new Error("缺少第二批请求。");
+    expect(second_batch.task.input.items.map((item) => item.item_id)).toEqual([2]);
+    await vi.waitFor(() => expect(accepted).toHaveLength(1));
+    expect(accepted[0]!.map((item) => item.item_id)).toEqual([1]);
+    expect(accepted[0]!.map((item) => item.item_id)).toEqual([1]);
+    respond(worker, second_batch, {});
+    const end = await wait_for_request(worker, "proofreading_end");
+    respond(worker, end, {});
+    await active;
+    expect(accepted.map((items) => items.map((item) => item.item_id))).toEqual([[1], [2]]);
+    await client.dispose();
+  });
+
+  it("省略 done 的两批 iterator 仍完整派发，显式 done 为 true 不产生空批", async () => {
+    const { client, worker } = create_thread_client();
+    const accepted: number[] = [];
+    const batches: Iterable<ProofreadingItemRecord[]> = {
+      [Symbol.iterator](): Iterator<ProofreadingItemRecord[]> {
+        let index = 0;
+        return {
+          next(): IteratorResult<ProofreadingItemRecord[]> {
+            if (index >= 2) return { done: true, value: undefined };
+            index += 1;
+            return { value: [proofreading_item(index)] };
+          },
+        };
+      },
+    };
+    const active = client.runProofreading({
+      header: proofreading_header(2),
+      signal: new AbortController().signal,
+      accept: (items) => {
+        accepted.push(...items.map((item) => item.item_id));
+      },
+      batches,
+    });
+
+    const begin = await wait_for_request(worker, "proofreading_begin");
+    respond(worker, begin, {});
+    const first_batch = await wait_for_request(worker, "proofreading_batch");
+    respond(worker, first_batch, {});
+    await vi.waitFor(() => expect(worker.posted_messages).toHaveLength(3));
+    const second_batch = worker.posted_messages[2] as Extract<
+      ComputeWorkerIncomingMessage,
+      { type: "run" }
+    >;
+    expect(second_batch.task.type).toBe("proofreading_batch");
+    if (second_batch.task.type !== "proofreading_batch") throw new Error("缺少第二批请求。");
+    respond(worker, second_batch, {});
+    const end = await wait_for_request(worker, "proofreading_end");
+    respond(worker, end, {});
+    await active;
+
+    expect(accepted).toEqual([1, 2]);
+    expect(posted_request_types(worker)).toEqual([
+      "proofreading_begin",
+      "proofreading_batch",
+      "proofreading_batch",
+      "proofreading_end",
+    ]);
+    await client.dispose();
+  });
 });
+
+/** 建线线程执行假件，测试只观察客户端派发与收尾顺序。 */
+function create_thread_client(): {
+  client: ComputeWorkerClient;
+  worker: InstanceType<typeof worker_threads_mock.FakeWorker>;
+} {
+  const client = new ComputeWorkerClient({
+    execution: {
+      kind: "worker_threads",
+      computeWorkerEntryUrl: new URL("file:///compute-worker-entry.js"),
+      projectStatusCountsWorkerEntryUrl: new URL("file:///status-counts.js"),
+      gamePrepareWorkerEntryUrl: new URL("file:///game.js"),
+      planningWorkerEntryUrl: new URL("file:///planning.js"),
+      workUnitWorkerEntryUrl: new URL("file:///unit.js"),
+    },
+  });
+  const worker = worker_threads_mock.FakeWorker.instances.at(-1);
+  if (worker === undefined) throw new Error("缺少 Compute worker。");
+  return { client, worker };
+}
+
+function proofreading_header(total_item_count = 2): ProofreadingSyncHeader {
+  return {
+    projectId: "fixture.lg",
+    total_item_count,
+    revisions: { files: 1, items: 1, quality: 1, proofreading: 0 },
+    quality: create_empty_quality_rule_block(),
+    processingConfig: { source_language: "JA", target_language: "ZH" },
+  };
+}
+
+function proofreading_item(item_id: number): ProofreadingItemRecord {
+  return {
+    item_id,
+    src: "原文",
+    dst: "译文",
+    name_src: ["甲"],
+    name_dst: ["乙"],
+    file_type: "TXT",
+    file_path: "book.txt",
+    internal_file_path: null,
+    row_number: item_id,
+    status: "PROCESSED",
+  };
+}
+
+function first_request(
+  worker: InstanceType<typeof worker_threads_mock.FakeWorker>,
+): Extract<ComputeWorkerIncomingMessage, { type: "run" }> {
+  const request = worker.posted_messages[0];
+  if (request === undefined) throw new Error("缺少首个 Compute worker 请求。");
+  return request as Extract<ComputeWorkerIncomingMessage, { type: "run" }>;
+}
+
+function posted_request_types(
+  worker: InstanceType<typeof worker_threads_mock.FakeWorker>,
+): string[] {
+  return worker.posted_messages.map((message) => {
+    const request = message as ComputeWorkerIncomingMessage;
+    return request.type === "run" ? request.task.type : request.type;
+  });
+}
+
+async function wait_for_request(
+  worker: InstanceType<typeof worker_threads_mock.FakeWorker>,
+  type: string,
+): Promise<Extract<ComputeWorkerIncomingMessage, { type: "run" }>> {
+  let request: Extract<ComputeWorkerIncomingMessage, { type: "run" }> | undefined;
+  await vi.waitFor(() => {
+    const found = worker.posted_messages.find((message) => {
+      const candidate = message as ComputeWorkerIncomingMessage;
+      return candidate.type === "run" && candidate.task.type === type;
+    });
+    expect(found).toBeDefined();
+    request = found as Extract<ComputeWorkerIncomingMessage, { type: "run" }>;
+  });
+  return request!;
+}
+
+function respond(
+  worker: InstanceType<typeof worker_threads_mock.FakeWorker>,
+  request: Extract<ComputeWorkerIncomingMessage, { type: "run" }>,
+  data: unknown,
+): void {
+  worker.emit("message", { id: request.id, ok: true, data });
+}

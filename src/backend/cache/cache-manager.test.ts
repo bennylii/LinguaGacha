@@ -11,6 +11,7 @@ import { CacheManager } from "./cache-manager";
 import { NativeFs } from "../../native/native-fs";
 import { NativePathPolicy } from "../../native/native-path";
 import { build_proofreading_page_row_id } from "../../shared/proofreading/proofreading-types";
+import type { ProofreadingItemText } from "../../shared/proofreading/proofreading-types";
 
 type MutableRecord = Record<string, unknown>;
 
@@ -112,16 +113,20 @@ function create_worker(): ComputeWorkerClient {
 
 /** 测试正文源复用数据库替身的当前条目，避免打开真实 `.lg` 文件。 */
 function create_text_reader(database: ProjectDatabaseAccess): ProjectItemTextReaderPort {
+  const to_text = (row: Record<string, unknown>): ProofreadingItemText => ({
+    src: String(row["src"] ?? ""),
+    dst: String(row["dst"] ?? ""),
+    name_src: normalize_item_name_field(row["name_src"]),
+    name_dst: normalize_item_name_field(row["name_dst"]),
+  });
   return {
     readItemText: (item_id) => {
       const row = database.get_items_by_ids("", [item_id])[0];
-      if (row === undefined) return null;
-      return {
-        src: String(row["src"] ?? ""),
-        dst: String(row["dst"] ?? ""),
-        name_src: normalize_item_name_field(row["name_src"]),
-        name_dst: normalize_item_name_field(row["name_dst"]),
-      };
+      return row === undefined ? null : to_text(row);
+    },
+    readItemTexts: (item_ids) => {
+      const rows = database.get_items_by_ids("", [...item_ids]);
+      return new Map(rows.map((row) => [Number(row["id"]), to_text(row)]));
     },
     invalidate: () => undefined,
     close: () => undefined,
@@ -385,12 +390,14 @@ describe("CacheManager", () => {
     const database = create_database({ items: [create_item()] });
     const readers: Array<{
       readItemText: ReturnType<typeof vi.fn>;
+      readItemTexts: ReturnType<typeof vi.fn>;
       invalidate: ReturnType<typeof vi.fn>;
       close: ReturnType<typeof vi.fn>;
     }> = [];
     const createTextReader = vi.fn((_project_path: string) => {
       const reader = {
         readItemText: vi.fn(() => null),
+        readItemTexts: vi.fn(() => new Map()),
         invalidate: vi.fn(),
         close: vi.fn(),
       };
@@ -419,6 +426,80 @@ describe("CacheManager", () => {
     expect(createTextReader).toHaveBeenCalledTimes(2);
     await cache.dispose();
     expect(readers[1]?.close).toHaveBeenCalledOnce();
+  });
+
+  it("文件收尾暂停正文句柄，恢复后可重读同一评估代", async () => {
+    const project = "E:/Project/demo.lg";
+    const database = create_database({ items: [create_item()] });
+    const createTextReader = vi.fn(() => create_text_reader(database));
+    const cache = create_cache({ database, createTextReader });
+    try {
+      await cache.warmProject(project);
+      const read = () => cache.proofreading.itemsByRowIds({ row_ids: ["1"] });
+      const before = await read();
+      expect(before.data).toMatchObject([{ row_id: "1", src: "こんにちは" }]);
+      const snapshot = cache.snapshot();
+      const resume = await cache.pauseProjectReads(project);
+      try {
+        await expect(read()).rejects.toMatchObject({ code: "runtime.cancelled" });
+        expect(createTextReader).toHaveBeenCalledTimes(1);
+      } finally {
+        resume();
+      }
+      expect(await read()).toEqual(before);
+      expect(cache.snapshot()).toEqual(snapshot);
+      expect(createTextReader).toHaveBeenCalledTimes(2);
+    } finally {
+      await cache.dispose();
+    }
+  });
+
+  it("首尾空白与 Windows 大小写变体仍正确命中暂停、提交更新与清理", async () => {
+    const win_fs = new NativeFs(new NativePathPolicy("win32"));
+    const items = [create_item({ id: 1, src: "原文" })];
+    const database = create_database({ items });
+    const closed = vi.fn();
+    const cache = create_cache({
+      database,
+      nativeFs: win_fs,
+      createTextReader: () => ({ ...create_text_reader(database), close: closed }),
+    });
+    try {
+      await cache.warmProject("  E:\\Project\\Demo.lg  ");
+      expect(cache.snapshot().projectPath).toBe("E:\\Project\\Demo.lg");
+
+      const resume = await cache.pauseProjectReads("e:\\project\\demo.lg");
+      try {
+        expect(closed).toHaveBeenCalledTimes(1);
+        await expect(
+          cache.proofreading.itemsByRowIds({ row_ids: ["1"] }),
+        ).rejects.toMatchObject({ code: "runtime.cancelled" });
+      } finally {
+        resume();
+      }
+
+      const meta = { "project_runtime_revision.items": 2 };
+      vi.spyOn(database, "get_all_meta").mockReturnValue(meta);
+      await cache.applyCommittedChange({
+        ...build_project_committed_change(
+          database,
+          {
+            projectPath: "e:\\project\\demo.lg",
+            source: "project_write",
+            qualityStatisticsScope: "none",
+            updatedSections: ["items"],
+          },
+          meta,
+        ),
+        sectionRevisions: { items: 2 },
+      });
+      expect(cache.readSectionRevisions().items).toBe(2);
+
+      cache.clearProject("  e:\\project\\demo.lg  ");
+      expect(cache.snapshot()).toMatchObject({ projectPath: "", freshness: "empty" });
+    } finally {
+      await cache.dispose();
+    }
   });
 
   it("已提交 write 后缓存维护失败会等待重新热机再报告原始错误", async () => {
@@ -512,51 +593,5 @@ describe("CacheManager", () => {
     expect(database.get_all_items).not.toHaveBeenCalled();
     expect(database.get_rules).not.toHaveBeenCalled();
     expect(database.get_rule_text).not.toHaveBeenCalled();
-  });
-
-  it("首尾空白与 Windows 大小写变体仍正确命中暂停、提交更新与清理", async () => {
-    const win_fs = new NativeFs(new NativePathPolicy("win32"));
-    const items = [create_item({ id: 1, src: "原文" })];
-    const database = create_database({ items });
-    const closed = vi.fn();
-    const cache = create_cache({
-      database,
-      nativeFs: win_fs,
-      createTextReader: () => ({ ...create_text_reader(database), close: closed }),
-    });
-    try {
-      await cache.warmProject("  E:\\Project\\Demo.lg  ");
-      expect(cache.snapshot().projectPath).toBe("E:\\Project\\Demo.lg");
-
-      const resume = await cache.pauseProjectReads("e:\\project\\demo.lg");
-      try {
-        expect(closed).toHaveBeenCalledTimes(1);
-        await expect(cache.items.readItem(1)).rejects.toMatchObject({ code: "runtime.cancelled" });
-      } finally {
-        resume();
-      }
-
-      const meta = { "project_runtime_revision.items": 2 };
-      vi.spyOn(database, "get_all_meta").mockReturnValue(meta);
-      await cache.applyCommittedChange({
-        ...build_project_committed_change(
-          database,
-          {
-            projectPath: "e:\\project\\demo.lg",
-            source: "project_write",
-            qualityStatisticsScope: "none",
-            updatedSections: ["items"],
-          },
-          meta,
-        ),
-        sectionRevisions: { items: 2 },
-      });
-      expect(cache.readSectionRevisions().items).toBe(2);
-
-      cache.clearProject("  e:\\project\\demo.lg  ");
-      expect(cache.snapshot()).toMatchObject({ projectPath: "", freshness: "empty" });
-    } finally {
-      await cache.dispose();
-    }
   });
 });

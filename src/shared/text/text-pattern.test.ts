@@ -181,4 +181,29 @@ describe("text-pattern", () => {
     expect(matcher.invalid_regex_message).toBeNull();
     expect(matcher.matches("任意文本")).toBe(true);
   });
+
+  it("少量字面量多关键字快路径与 9 关键词以上路径匹配结果一致", () => {
+    const small = create_text_keywords_matcher({
+      keywords: ["Alpha", "Beta", "白之城", "Straße"],
+      is_regex: false,
+      case_sensitive: false,
+    });
+    const large = create_text_keywords_matcher({
+      keywords: ["Alpha", "Beta", "白之城", "Straße", "k5", "k6", "k7", "k8", "k9"],
+      is_regex: false,
+      case_sensitive: false,
+    });
+    for (const sample of ["ａｌｐｈａ", "STRASSE", "白之城 Beta", "无关文本"]) {
+      expect(small.matches(sample)).toBe(large.matches(sample));
+      expect(small.match(sample)).toEqual(large.match(sample));
+    }
+
+    const sensitive = create_text_keywords_matcher({
+      keywords: ["Alpha", "Beta"],
+      is_regex: false,
+      case_sensitive: true,
+    });
+    expect(sensitive.matches("alpha")).toBe(false);
+    expect(sensitive.match("Beta Alpha")).toEqual(["Alpha", "Beta"]);
+  });
 });

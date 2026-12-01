@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   ALL_LANGUAGE_CODE,
+  TARGET_LANGUAGE_CODES,
   classify_target_language_grapheme,
   has_cjk_language_character,
   has_language_body_character,
   has_language_character,
+  has_target_language_residue_candidate,
   is_cjk_language_code,
   normalize_language_code,
   normalize_source_language_code,
@@ -87,6 +89,80 @@ describe("语言规则", () => {
   it("将未登记的其它语言文字识别为残留", () => {
     expect(classify_target_language_grapheme("β", "ZH")).toBe("other-residue");
     expect(classify_target_language_grapheme("א", "EN")).toBe("other-residue");
+  });
+
+  it.each([
+    ["ZH", "中文，123！"],
+    ["ZH-HANT", "繁體中文"],
+    ["JA", "東京へ行くカーテンか\u3099゛"],
+    ["KO", "東京에 간다〮"],
+    ["EN", "cafe\u0301"],
+    ["RU", "Русский"],
+    ["AR", "الْعَرَبِيَّةُـ"],
+    ["TH", "ภาษาไทย่"],
+  ] as const)("%s 的预排放行自身书写系统与中性内容", (language_code, text) => {
+    expect(has_target_language_residue_candidate(text, language_code)).toBe(false);
+  });
+
+  it.each([
+    ["ZH", "かな"],
+    ["ZH", "ー"],
+    ["ZH", "\u064e"],
+    ["ZH", "〮"],
+    ["ZH", "β"],
+    ["ZH", "Ａ"],
+    ["JA", "한글"],
+    ["KO", "かな"],
+    ["EN", "Кириллица"],
+    ["RU", "Latin"],
+    ["AR", "Latin"],
+    ["TH", "Latin"],
+    ["EN", "n\u0303"],
+    ["EN", "a\u0331"],
+  ] as const)("%s 的预扫不跳过可能的残留：%s", (language_code, text) => {
+    expect(has_target_language_residue_candidate(text, language_code)).toBe(true);
+  });
+
+  it("预扫保留与目标共享 Script_Extensions 的其它书写系统附标", () => {
+    expect(classify_target_language_grapheme("n\u0303", "EN")).toBe("other-residue");
+    expect(classify_target_language_grapheme("a\u0331", "EN")).toBe("other-residue");
+    expect(has_target_language_residue_candidate("n\u0303", "EN")).toBe(true);
+    expect(has_target_language_residue_candidate("a\u0331", "EN")).toBe(true);
+  });
+
+  it("预扫与逐码点残留分类保持完备", () => {
+    const texts = [
+      "中文，123！",
+      "かな",
+      "か\u3099",
+      "ｶﾞ",
+      "゛",
+      "A",
+      "e\u0301",
+      "АБВ",
+      "الْعَرَبِيَّةُـ",
+      "\u064e",
+      "〮",
+      "ภาษาไทย่",
+      "β",
+      "א",
+      "नमस्ते",
+      "ＡＢ",
+      "👩‍💻",
+      "n\u0303",
+      "a\u0331",
+    ];
+    for (const language_code of TARGET_LANGUAGE_CODES) {
+      for (const text of texts) {
+        const has_residue_code_point = [...text].some((character) => {
+          const classification = classify_target_language_grapheme(character, language_code);
+          return classification === "latin-residue" || classification === "other-residue";
+        });
+        if (has_residue_code_point) {
+          expect(has_target_language_residue_candidate(text, language_code)).toBe(true);
+        }
+      }
+    }
   });
 
   it("文本保护只在占位符包含 CJK 正文时命中", () => {

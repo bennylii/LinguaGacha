@@ -1,5 +1,6 @@
 import {
   classify_target_language_grapheme,
+  has_target_language_residue_candidate,
   normalize_language_code,
   type TargetLanguageCode,
 } from "../../domain/language";
@@ -17,6 +18,11 @@ export function collect_foreign_residue_fragments(args: {
   text: string;
   targetLanguage: TargetLanguageCode;
 }): string[] {
+  // 预扫只跳过不可能产生残留片段的文本，命中候选仍走完整字素与豁免规则。
+  if (!has_target_language_residue_candidate(args.text, args.targetLanguage)) {
+    return [];
+  }
+
   const fragments: string[] = [];
   let current_fragment = "";
   let current_grapheme_count = 0; // 附标与基字符属于同一字素，不能按字符串长度计数。

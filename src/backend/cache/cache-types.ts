@@ -5,7 +5,11 @@ import type { QualityRuleBlock } from "../../shared/quality/quality-rule-state";
 import type { ProjectPrompts } from "../../domain/prompt";
 import type { ProjectLanguageSettings } from "../../domain/project-settings";
 import type { ProjectDataSectionRevisions } from "../../shared/project-event";
-import type { ProofreadingItemText } from "../../shared/proofreading/proofreading-types";
+import type {
+  ProofreadingItemText,
+  ProofreadingItemTextLiteralPrefilter,
+  ProofreadingPrefilteredItemTexts,
+} from "../../shared/proofreading/proofreading-types";
 
 /**
  * CacheFreshness 表示 session 热读缓存是否可直接服务查询。
@@ -35,6 +39,13 @@ export type ItemBatchProjection<T> = (item: Readonly<ProjectItemPublicRecord>) =
  */
 export interface ProjectItemTextReaderPort {
   readItemText(itemId: number): ProofreadingItemText | null;
+  /** 稀疏 id 一次读取，避免 warning 页逐条打开全库区间。 */
+  readItemTexts(itemIds: readonly number[]): ReadonlyMap<number, ProofreadingItemText>;
+  /** 字面量搜索预过滤读取，跳过确定不命中的原始 JSON 行。 */
+  readItemTextsForLiteralSearch?(
+    itemIds: readonly number[],
+    prefilter: ProofreadingItemTextLiteralPrefilter,
+  ): ProofreadingPrefilteredItemTexts;
   invalidate(): void;
   close(): void;
 }

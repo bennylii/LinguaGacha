@@ -75,7 +75,7 @@ function client(
 }
 
 describe.each(["worker_threads", "in_process"] as const)("校对作业真实执行：%s", (mode) => {
-  it("接收方完成前不读取下一批，整次作业占用 FIFO 且结果完整等价", async () => {
+  it("单批预读后吸收本批，整次作业占用 FIFO 且结果完整等价", async () => {
     const worker = client(mode);
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -131,7 +131,8 @@ describe.each(["worker_threads", "in_process"] as const)("校对作业真实执�
       .then(() => order.push("next"));
     try {
       await entered.promise;
-      expect(pulled).toBe(1);
+      // 首批结果吸收时已预读第二批；预读只多持有一批输入。
+      expect(pulled).toBe(2);
       expect(evaluations).toEqual([]);
       release.resolve();
       await Promise.all([first, statistics, second]);
@@ -143,13 +144,14 @@ describe.each(["worker_threads", "in_process"] as const)("校对作业真实执�
     }
   });
 
-  it("取消等待吸收的作业先收尾，关闭游标后下一作业仍可执行", async () => {
+  it("取消等待吸收的作业先收尾在途批次，关闭游标后下一作业仍可执行", async () => {
     const worker = client(mode);
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const controller = new AbortController();
     let closed = false;
     let pulled = 0;
+    let accepted = 0;
     let next_pulled = false;
     function* batches() {
       try {
@@ -166,6 +168,7 @@ describe.each(["worker_threads", "in_process"] as const)("校对作业真实执�
       batches: batches(),
       signal: controller.signal,
       accept: async () => {
+        accepted += 1;
         entered.resolve();
         await release.promise;
       },
@@ -188,7 +191,9 @@ describe.each(["worker_threads", "in_process"] as const)("校对作业真实执�
       await rejected;
       await next;
       expect(closed).toBe(true);
-      expect(pulled).toBe(1);
+      // 首批已预读第二批；取消后只吸收已完成的当前批，在途第二批结果被丢弃。
+      expect(pulled).toBe(2);
+      expect(accepted).toBe(1);
       expect(next_pulled).toBe(true);
     } finally {
       release.resolve();

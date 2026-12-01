@@ -12,7 +12,13 @@ import { AppError } from "../../shared/error";
 import type { CacheReadPort, ItemBatchBudget, ItemBatchProjection } from "./cache-types";
 
 import { ProofreadingCache } from "./proofreading-cache";
-import { PROOFREADING_WARNING_CODES } from "../../shared/proofreading/proofreading-types";
+import {
+  PROOFREADING_OUTCOME_GROUPS,
+  PROOFREADING_WARNING_CODES,
+  type ProofreadingFilterOptions,
+} from "../../shared/proofreading/proofreading-types";
+import { ProofreadingQuerySession } from "../database/proofreading-query-session";
+import { default_native_fs } from "../../native/native-fs";
 
 /** 提供缓存读取器所需的完整条目，各用例覆盖关注字段。 */
 function create_cache_item(
@@ -178,6 +184,94 @@ function create_delta_change(
 }
 
 describe("ProofreadingCache", () => {
+  it("生产 SQLite 面板随条目和质量修订失效，清理后由新会话重建", async () => {
+    const revisions = { files: 1, items: 1, quality: 1, proofreading: 0 };
+    const filters: ProofreadingFilterOptions = {
+      outcomes: PROOFREADING_OUTCOME_GROUPS.flatMap((group) => [...group.outcome_codes]),
+      files: { mode: "default" },
+      glossary_entry_ids: [],
+      include_without_glossary_miss: true,
+    };
+    const items = [create_cache_item()];
+    const cache = create_cache_read_port({ revisions, items });
+    const worker = create_worker();
+    const create_query_port = vi.fn(() =>
+      ProofreadingQuerySession.create({
+        root_dir: null,
+        native_fs: default_native_fs,
+        read_files: () => cache.files.readFileEntries(),
+        text_source: {
+          readItemText: (item_id) => {
+            const item = cache.read_item_sync(item_id);
+            return item === null
+              ? null
+              : {
+                  src: item.src,
+                  dst: item.dst,
+                  name_src: normalize_item_name_field(item.name_src),
+                  name_dst: normalize_item_name_field(item.name_dst),
+                };
+          },
+        },
+      }),
+    );
+    const service = new ProofreadingCache({
+      cache,
+      workerClient: worker,
+      createQueryPort: create_query_port,
+      readPages: async () => [],
+    });
+    try {
+      const initial = await service.filterPanel({ filters });
+      expect(initial.sectionRevisions.items).toBe(1);
+      expect(initial.data.outcome_count_by_code).toEqual({ GLOSSARY: 1 });
+      expect(initial.data.glossary_term_entries).toMatchObject([{ entry_id: "hp", count: 1 }]);
+      expect((await service.filterPanel({ filters })).data).toEqual(initial.data);
+
+      revisions.items++;
+      items[0] = create_cache_item({ dst: "生命值" });
+      await service.applyChange({
+        ...create_delta_change({ items: { mode: "delta", records: [items[0]!] } }),
+        sectionRevisions: revisions,
+      });
+      const changed = await service.filterPanel({ filters });
+      expect(changed.sectionRevisions.items).toBe(2);
+      expect(changed.data.outcome_count_by_code).toEqual({ NO_WARNING: 1 });
+      expect(changed.data.glossary_term_entries).toEqual([]);
+      expect(changed.data.without_glossary_miss_count).toBe(1);
+      expect(worker.runProofreading).toHaveBeenCalledTimes(1);
+
+      const quality = cache.quality.readBlock();
+      cache.quality.readBlock = () => ({
+        ...quality,
+        glossary: {
+          ...quality.glossary,
+          entries: quality.glossary.entries.map((entry) => ({ ...entry, dst: "血量" })),
+        },
+      });
+      revisions.quality++;
+      await service.applyChange({
+        ...create_delta_change({ updatedSections: ["quality"] }),
+        sectionRevisions: revisions,
+      });
+      const rebuilt = await service.filterPanel({ filters });
+      expect(rebuilt.sectionRevisions.quality).toBe(2);
+      expect(rebuilt.data.outcome_count_by_code).toEqual({ GLOSSARY: 1 });
+      expect(rebuilt.data.glossary_term_entries).toMatchObject([
+        { entry_id: "hp", dst: "血量", count: 1 },
+      ]);
+      expect(worker.runProofreading).toHaveBeenCalledTimes(2);
+      expect(create_query_port).toHaveBeenCalledTimes(1);
+
+      service.clearProject();
+      expect((await service.filterPanel({ filters })).data).toEqual(rebuilt.data);
+      expect(create_query_port).toHaveBeenCalledTimes(2);
+    } finally {
+      await service.dispose();
+      await worker.dispose();
+    }
+  });
+
   it("冷同步不读全量数组，同身份合并且 reader 吸收前最多一批在途", async () => {
     const items = Array.from({ length: 20_001 }, (_, index) =>
       create_cache_item({ item_id: index + 1, row_number: index + 1 }),
@@ -373,7 +467,7 @@ describe("ProofreadingCache", () => {
       readPages: async () => [],
     });
     const old = service.sync();
-    const rejected = expect(old).rejects.toMatchObject({ code: "request.validation_failed" });
+    const rejected = expect(old).rejects.toMatchObject({ code: "runtime.cancelled" });
     try {
       await entered.promise;
       file_type = "RENPY";
@@ -1024,7 +1118,7 @@ it("页面读取排队期间撤销同步，迟到页面不能恢复旧工程索�
     queryPort: reader,
   });
   const sync = service.sync();
-  const rejected = expect(sync).rejects.toMatchObject({ code: "request.validation_failed" });
+  const rejected = expect(sync).rejects.toMatchObject({ code: "runtime.cancelled" });
   await entered.promise;
   service.clearProject();
   release.resolve();
@@ -1261,6 +1355,97 @@ it("同一身份第二次热同步存储故障后停止自动重建", async () =
   await service.dispose();
 });
 
+it("后台回收关闭生产会话后，热同步在文件与页面未变时也进入同一恢复路径", async () => {
+  const revisions = { files: 1, items: 1, quality: 1, proofreading: 0 };
+  const cache = create_cache_read_port({ revisions });
+  let failed = false;
+  const failure = new AppError("file.io_failed", {
+    diagnostic_context: { reason: "test_background_collect_storage" },
+  });
+  const create = vi.fn(async () => {
+    const reader = create_test_reader(cache);
+    return {
+      ...reader,
+      is_available: () => !failed,
+      unavailable_error: () => (failed ? failure : null),
+    };
+  });
+  const service = new ProofreadingCache({
+    cache,
+    createQueryPort: create,
+    workerClient: create_worker(),
+    readPages: async () => [],
+  });
+  try {
+    await service.sync();
+    // 后台回收在没有任何查询失败的情况下关闭端口；`sync()` 仍须发现并修复。
+    failed = true;
+    await expect(service.sync()).rejects.toMatchObject({ code: "file.io_failed" });
+    expect(create).toHaveBeenCalledTimes(1);
+
+    failed = false;
+    const rebuilt = await service.sync();
+    expect(rebuilt.sectionRevisions).toMatchObject(revisions);
+    expect(create).toHaveBeenCalledTimes(2);
+  } finally {
+    await service.dispose();
+  }
+});
+
+it("同一端口故障被并发取消者与接替者共享时只消耗一次重建额度", async () => {
+  const revisions = { files: 1, items: 1, quality: 1, proofreading: 0 };
+  const cache = create_cache_read_port({ revisions });
+  const failure = new AppError("file.io_failed", {
+    diagnostic_context: { reason: "test_shared_port_failure" },
+  });
+  const base = create_test_reader(cache);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let failed = false;
+  const create = vi.fn(async () => ({
+    ...base,
+    is_available: () => !failed,
+    read_list_view: (query: Parameters<typeof base.read_list_view>[0]) => {
+      // 同一端口上两个等待方收到同一错误对象；缓存不能把它计成两次真实故障。
+      if (!failed) return base.read_list_view(query);
+      entered.resolve();
+      return release.promise.then(() => {
+        throw failure;
+      });
+    },
+  }));
+  const service = new ProofreadingCache({
+    cache,
+    createQueryPort: create,
+    workerClient: create_worker(),
+    readPages: async () => [],
+  });
+  const initial = await service.sync();
+  const query = {
+    filters: initial.data.defaultFilters,
+    keyword: "",
+    scope: "all" as const,
+    is_regex: false,
+    sort_state: null,
+  };
+  failed = true;
+  const first = service.list(query);
+  const second = service.list(query);
+  const rejected = [
+    expect(first).rejects.toMatchObject({ code: "file.io_failed" }),
+    expect(second).rejects.toMatchObject({ code: "file.io_failed" }),
+  ];
+  await entered.promise;
+  release.resolve();
+  await Promise.all(rejected);
+
+  // 两次调用共享一次故障；若各计一次，下一次同步会直接报告不可用而不重建。
+  failed = false;
+  await service.sync();
+  expect(create).toHaveBeenCalledTimes(2);
+  await service.dispose();
+});
+
 it("等待列表读取期间修订前进时拒绝迟到结果", async () => {
   const revisions = { files: 1, items: 1, quality: 1, proofreading: 0 };
   const cache = create_cache_read_port({ revisions });
@@ -1291,11 +1476,63 @@ it("等待列表读取期间修订前进时拒绝迟到结果", async () => {
     sort_state: null,
   });
   const rejected = expect(pending).rejects.toMatchObject({
-    code: "request.validation_failed",
+    code: "runtime.cancelled",
     diagnostic_context: expect.objectContaining({ reason: "stale_proofreading_sync" }),
   });
   await entered.promise;
   revisions.items = 2;
   release.resolve();
   await rejected;
+});
+
+it("旧查询端口的迟到错误收口为取消且不能关闭新端口", async () => {
+  const base_cache = create_cache_read_port({});
+  let epoch = 1;
+  const cache: TestCacheReadPort = {
+    ...base_cache,
+    snapshot: () => ({ ...base_cache.snapshot(), epoch }),
+  };
+  const first_reader = create_test_reader(cache);
+  const second_reader = create_test_reader(cache);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const failure = new AppError("file.io_failed", {
+    diagnostic_context: { reason: "late_old_query_port" },
+  });
+  const create = vi.fn(async () => {
+    if (create.mock.calls.length === 1) {
+      return {
+        ...first_reader,
+        read_list_view: () => {
+          entered.resolve();
+          return release.promise.then(() => {
+            throw failure;
+          });
+        },
+      };
+    }
+    return second_reader;
+  });
+  const service = new ProofreadingCache({
+    cache,
+    createQueryPort: create,
+    workerClient: create_worker(),
+    readPages: async () => [],
+  });
+  const initial = await service.sync();
+  const stale = service.list({
+    filters: initial.data.defaultFilters,
+    keyword: "",
+    scope: "all",
+    is_regex: false,
+    sort_state: null,
+  });
+  await entered.promise;
+
+  epoch = 2;
+  await service.sync();
+  release.resolve();
+  await expect(stale).rejects.toMatchObject({ code: "runtime.cancelled" });
+  expect(create).toHaveBeenCalledTimes(2);
+  await service.dispose();
 });

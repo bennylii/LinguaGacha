@@ -18,6 +18,12 @@ import type {
   ProofreadingEvaluatedSlice,
   ProofreadingItemRecord,
 } from "../../shared/proofreading/proofreading-reader";
+import type { ItemNameField } from "../../domain/item";
+
+/** 姓名槽位可能是数组；只在派发与吸收共享快照时复制，避免游标复用同一引用。 */
+function copy_item_name_field(value: ItemNameField): ItemNameField {
+  return Array.isArray(value) ? [...value] : value;
+}
 
 type PendingTask = {
   signal: AbortSignal;
@@ -78,7 +84,11 @@ export class ComputeWorkerClient {
     }) as Promise<ComputeWorkerTaskResult<TTask>>;
   }
 
-  /** 每次只拉取一批；接收方吸收完成后才读取下一批，规则上下文在整次作业内复用。 */
+  /**
+   * 单批预读：读完下一批后先送入计算线程，再吸收本批结果。
+   * 计算线程与主线程的读取、候选写库因此重叠；任一时刻最多多持有一批输入（受批次预算约束）。
+   * 最后一批结果吸收完成后仍复用原规则上下文，整次作业只占用一个 FIFO 槽。
+   */
   public runProofreading(options: ProofreadingWorkerJob): Promise<void> {
     return this.enqueue(
       options.signal,
@@ -87,23 +97,77 @@ export class ComputeWorkerClient {
         const job_id = crypto.randomUUID();
         let completed = false;
         let outcome: { ok: true } | { ok: false; error: unknown } = { ok: true };
+        const iterator:
+          | Iterator<ProofreadingItemRecord[]>
+          | AsyncIterator<ProofreadingItemRecord[]> =
+          Symbol.asyncIterator in options.batches
+            ? options.batches[Symbol.asyncIterator]()
+            : options.batches[Symbol.iterator]();
+        const next_batch = async (): Promise<IteratorResult<ProofreadingItemRecord[], undefined>> =>
+          iterator.next();
+        let pending_read: Promise<IteratorResult<ProofreadingItemRecord[], undefined>> | null =
+          null;
+        let pending_result: Promise<ProofreadingEvaluatedSlice> | null = null;
+        let current: IteratorResult<ProofreadingItemRecord[], undefined> | null = null;
+        let sequence = 0;
+        // 批次数组由数据库游标复用；`accept()` 在预读启动后执行，必须先持有本批的不可变副本。
+        const own_batch = (items: ProofreadingItemRecord[]): ProofreadingItemRecord[] =>
+          items.map((item) => ({
+            ...item,
+            name_src: copy_item_name_field(item.name_src),
+            name_dst: copy_item_name_field(item.name_dst),
+          }));
         try {
           await this.send_task(
             { type: "proofreading_begin", input: { job_id, header: options.header } },
             worker,
           );
           this.assert_current(pending);
-          let sequence = 0;
-          for await (const items of options.batches) {
-            this.assert_current(pending);
-            const result = await this.send_task(
-              { type: "proofreading_batch", input: { job_id, sequence, items } },
+          current = await next_batch();
+          // 取消可能发生在首次读批等待期间；返回后必须先复查，不能继续派发计算。
+          this.assert_current(pending);
+          if (current.done !== true) {
+            const batch = own_batch(current.value);
+            pending_result = this.send_task(
+              { type: "proofreading_batch", input: { job_id, sequence, items: batch } },
               worker,
             );
-            this.assert_current(pending);
-            await options.accept(items, result);
-            this.assert_current(pending);
+            pending_result.catch(() => undefined); // 取消/失败由循环或 finally 统一收口。
             sequence += 1;
+            pending_read = next_batch();
+            pending_read.catch(() => undefined);
+            current = { done: false, value: batch }; // 吸收时使用与派发相同的快照。
+          }
+          while (current !== null && current.done !== true) {
+            this.assert_current(pending);
+            const result = await pending_result!;
+            pending_result = null;
+            this.assert_current(pending);
+            const next = await pending_read!;
+            pending_read = null;
+            // 取消可能发生在下一批预读等待期间；不得再派发该批，也不得吸收当前结果。
+            this.assert_current(pending);
+            // 下一批先进入计算线程，本批结果写库与它的评估并行。
+            const next_value: ProofreadingItemRecord[] | undefined =
+              next.done === true ? undefined : own_batch(next.value);
+            if (next.done !== true) {
+              pending_result = this.send_task(
+                {
+                  type: "proofreading_batch",
+                  input: { job_id, sequence, items: next_value! },
+                },
+                worker,
+              );
+              pending_result.catch(() => undefined); // 取消/失败由循环或 finally 统一收口。
+              sequence += 1;
+            }
+            await options.accept(current.value, result);
+            this.assert_current(pending);
+            current = next.done === true ? next : { done: false, value: next_value! };
+            if (next.done !== true) {
+              pending_read = next_batch();
+              pending_read.catch(() => undefined);
+            }
           }
           completed = true;
         } catch (error) {
@@ -111,6 +175,27 @@ export class ComputeWorkerClient {
             ok: false,
             error: options.signal.aborted ? this.create_cancelled_error() : error,
           };
+        } finally {
+          // 同一响应槽在途时必须先收尾，才能发送 end；迟到结果不再吸收。
+          if (pending_result !== null) {
+            try {
+              await pending_result;
+            } catch {
+              // 结果或取消错误已由 outcome 覆盖，这里只负责释放响应槽。
+            }
+          }
+          if (pending_read !== null) {
+            try {
+              await pending_read;
+            } catch {
+              // 读取游标在 return 时还会再收尾一次，此处忽略重复错误。
+            }
+          }
+          try {
+            await iterator.return?.();
+          } catch {
+            // 游标清理失败不改变作业结论；缓存层会在同步收尾时释放游标。
+          }
         }
         // 取消 begin 的回包不代表 worker 未建态；取消也必须发送 end 并等待确认。
         // 线程已退出时上下文随之释放，不能把旧作业的 end 发给重建后的线程。

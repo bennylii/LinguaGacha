@@ -20,7 +20,10 @@ import {
   DEFAULT_PROJECT_LANGUAGE_SETTINGS,
   type ProjectLanguageSettings,
 } from "../../domain/project-settings";
-import type { ProofreadingTextSource } from "../../shared/proofreading/proofreading-types";
+import type {
+  ProofreadingTextIdentity,
+  ProofreadingTextSource,
+} from "../../shared/proofreading/proofreading-types";
 import type { ProjectDataSectionRevisions } from "../../shared/project-event";
 import type {
   CacheFreshness,
@@ -136,16 +139,30 @@ export class CacheManager implements CacheReadPort {
     const text_source: ProofreadingTextSource = {
       // 正文只在窗口、搜索、排序和上下文组装时读取；评估修订前进后拒绝混用旧评估。
       readItemText: (item_id, identity) => {
-        const revisions = this.readSectionRevisions();
-        if (
-          this.project_path !== identity.projectId ||
-          Number(revisions.items ?? 0) !== identity.revisions.items
-        ) {
-          throw new AppError("request.validation_failed", {
-            diagnostic_context: { reason: "stale_proofreading_text", item_id },
-          });
-        }
+        this.assert_text_identity(identity, item_id);
         return this.require_text_reader().readItemText(item_id);
+      },
+      // warning 页命中行稀疏，按 id 批量读取，语义与单条读取一致。
+      readItemTexts: (item_ids, identity) => {
+        this.assert_text_identity(identity, item_ids[0] ?? 0);
+        return this.require_text_reader().readItemTexts(item_ids);
+      },
+      // 字面量搜索在原始 JSON 层安全预过滤，避免对确定不命中的行做完整 JSON 解析。
+      readItemTextsForLiteralSearch: (item_ids, prefilter, identity) => {
+        this.assert_text_identity(identity, item_ids[0] ?? 0);
+        const reader = this.require_text_reader();
+        if (typeof reader.readItemTextsForLiteralSearch === "function") {
+          return reader.readItemTextsForLiteralSearch(item_ids, prefilter);
+        }
+        const candidates = reader.readItemTexts(item_ids);
+        let missing_item_id: number | null = null;
+        for (const item_id of item_ids) {
+          if (!candidates.has(item_id)) {
+            missing_item_id = item_id;
+            break;
+          }
+        }
+        return { candidates, missing_item_id };
       },
     };
     this.proofreading = new ProofreadingCache({
@@ -376,6 +393,19 @@ export class CacheManager implements CacheReadPort {
   private apply_committed_items(change: ProjectCommittedItems): void {
     if (change.mode === "full") this.item_count = change.itemCount;
     this.text_reader?.invalidate();
+  }
+
+  /** 正文读取必须与已发布评估同一修订，源前进后拒绝混读旧正文。 */
+  private assert_text_identity(identity: ProofreadingTextIdentity, item_id: number): void {
+    const revisions = this.readSectionRevisions();
+    if (
+      this.project_path !== identity.projectId ||
+      Number(revisions.items ?? 0) !== identity.revisions.items
+    ) {
+      throw new AppError("request.validation_failed", {
+        diagnostic_context: { reason: "stale_proofreading_text", item_id },
+      });
+    }
   }
 
   /** 构造正文读取器不打开连接；首次正文读取才建立只读句柄。 */

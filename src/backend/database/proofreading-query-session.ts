@@ -55,6 +55,9 @@ import {
   create_proofreading_query_schema_v2,
   type ProofreadingQueryAdapterFile,
   type ProofreadingQueryAdapterTextSortLimits,
+  type ProofreadingQueryAdapterViewCandidate,
+  type ProofreadingQueryAdapterViewQuery,
+  type ProofreadingQueryAdapterViewWindow,
 } from "./proofreading-query-adapter";
 import { database_error } from "./database-error";
 import type { NativeFs } from "../../native/native-fs";
@@ -73,11 +76,23 @@ const TEMP_DIR_NAME = "temp";
 const WAL_SUFFIXES = ["-wal", "-shm"] as const;
 const BUSY_TIMEOUT_MS = 5_000;
 const PAGE_SIZE = 4_096;
-const PAGE_CACHE_BYTES = 16 * 1024 * 1024;
+// 920k 行覆盖索引热页约 40 MiB；48 MiB 页缓存显著降低筛查与成员读时的页淘汰，内存仍远低于 1 GiB 上限。
+const PAGE_CACHE_BYTES = 48 * 1024 * 1024;
 const WAL_AUTOCHECKPOINT_PAGES = 1_000;
+// 构建期约每 12 万条在等待计算回包的间隙被动回写一次 WAL，避免提交时一次搬运整段 WAL。
+const FULL_BUILD_CHECKPOINT_ITEMS = 120_000;
 const WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024;
-const VIEW_BATCH_ROWS = 1_024;
+// 同步窗口入口每次最多回收 1,000 行。
 const VIEW_COLLECT_ROWS = 1_000;
+// 后台排水每轮回收 4,096 行，在批间让出与清理吞吐之间折中。
+const VIEW_DRAIN_COLLECT_ROWS = 4_096;
+// 列表切换结束后等待短暂空闲再启动后台排水，避免紧邻的交互筛选请求被旧视图删除抢占。
+const VIEW_DRAIN_IDLE_DELAY_MS = 100;
+// 高水位回压时的同步回收预算；常规磁盘水位下回收交由后台排水，避免拖慢交互列表构建。
+const VIEW_BUILD_COLLECT_ROWS = 16_384;
+const VIEW_COLLECT_HIGH_WATER_RATIO = 0.75;
+// 正文与记录映射按批投影；每批完成后释放，避免整个窗口的正文同时驻留。
+const PROJECTION_BATCH_ROWS = 500;
 const CONTEXT_RADIUS = 10; // 与共享 reader 的上下文半径保持一致。
 
 // SQLite 扩展码低八位保存主码；错误映射与 Q3 冻结口径一致。
@@ -105,6 +120,7 @@ type BuildingState = {
   header: ProofreadingSyncHeader;
   ids: Set<number>;
   item_count: number;
+  next_checkpoint_items: number;
   disposed: boolean;
 };
 
@@ -175,6 +191,10 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
   private page_text_by_key = new Map<string, string>();
   private view_job: ViewJob | null = null;
   private collectable_views = new Map<string, CollectableView>();
+  private collect_drain_timer: ReturnType<typeof setTimeout> | null = null;
+  private collect_drain_immediate: ReturnType<typeof setImmediate> | null = null;
+  // 存储致命错误关闭会话后保留原始原因，让等待已取消构建的接替请求得到同一故障。
+  private fatal_error: AppError | null = null;
   private quality: QualitySnapshot | null = null;
   private processing_config: TextProcessingConfig | null = null;
   private evaluator:
@@ -212,7 +232,8 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
           root,
           `${SESSION_DIR_PREFIX}${process.pid}-${randomUUID().replace(/-/g, "")}`,
         );
-        await options.native_fs.make_dir_exclusive(directory);
+        // 目录名已含进程与随机身份；同步创建避免启动期线程池繁忙把会话创建推迟数秒。
+        options.native_fs.make_dir(directory);
         options.native_fs.make_dir(path.join(directory, TEMP_DIR_NAME));
         db = new DatabaseSync(
           options.native_fs.to_native_path(path.join(directory, CACHE_FILE_NAME)),
@@ -281,8 +302,11 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
         header: input,
         ids: new Set<number>(),
         item_count: 0,
+        next_checkpoint_items: FULL_BUILD_CHECKPOINT_ITEMS,
         disposed: false,
       };
+      // checkpoint 设置先于候选登记：若连接拒绝该 pragma，会话不会留下无法清理的候选。
+      this.begin_full_build();
       this.building = state;
 
       return {
@@ -342,6 +366,11 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
             adapter.append_items(records);
             for (const item_id of batch_ids) state.ids.add(item_id);
             state.item_count += items.length;
+            // 计算线程处理下一批时，主线程只做写入；把 WAL 回写摊进这段并行窗口。
+            if (state.item_count >= state.next_checkpoint_items) {
+              this.checkpoint_full_build();
+              state.next_checkpoint_items = state.item_count + FULL_BUILD_CHECKPOINT_ITEMS;
+            }
             this.enforce_disk_limit("append_full");
           });
         },
@@ -362,6 +391,8 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
               adapter.copy_pages_from(this.require_generation(previous));
             }
             adapter.commit({ expected_items: input.total_item_count });
+            // 全量候选已提交，恢复常规 checkpoint 并一次性回收构建期 WAL。
+            this.finish_full_build();
 
             // 文件/页面事实独立同步，可能在文本构建期间前进；修订只前进不回退，并把
             // 构建期间更新的文件排列补到已经完成的候选代上。
@@ -434,6 +465,7 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
           } catch {
             // 丢弃候选失败不能让调用方误以为活动代失效；会话在下次打开时整体重建。
           }
+          this.abort_full_build();
         },
       };
     });
@@ -447,11 +479,14 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
       this.cancel_view_build();
       const active = this.require_active();
       const next_entries = [...files];
-      active.adapter.sync_files(this.to_adapter_files(next_entries));
+      const changed = active.adapter.sync_files(this.to_adapter_files(next_entries));
       this.file_entries = next_entries;
-      active.adapter.invalidate_active_view();
-      this.queue_collectable_views(active.adapter);
-      this.collect_queued_views(VIEW_COLLECT_ROWS * 4);
+      // 排序事实未变化时既有视图仍然有效，不重建成员与面板可见顺序。
+      if (changed) {
+        active.adapter.invalidate_active_view();
+        this.queue_collectable_views(active.adapter);
+        this.collect_queued_views(VIEW_COLLECT_ROWS * 4);
+      }
       this.revisions = { ...this.revisions, files: revision };
       this.update_text_identity();
       this.enforce_disk_limit("sync_files");
@@ -559,9 +594,7 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
     try {
       await previous?.settled;
       const active = this.assert_view_job_current(controller);
-      this.queue_collectable_views(active.adapter);
-
-      const candidate = active.adapter.begin_list_view({
+      const adapter_query: ProofreadingQueryAdapterViewQuery = {
         filters: query.filters,
         sort_state: query.sort_state,
         search: {
@@ -574,37 +607,61 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
         ...(query.window_start === undefined ? {} : { window_start: query.window_start }),
         ...(query.window_count === undefined ? {} : { window_count: query.window_count }),
         ...(query.window_anchor === undefined ? {} : { window_anchor: query.window_anchor }),
+      };
+      const create_result = (window: ProofreadingQueryAdapterViewWindow): ProofreadingListView => ({
+        projectId: this.project_id,
+        revisions: { ...this.revisions },
+        view_id: window.view_id,
+        row_count: window.row_count,
+        window_start: window.window_start,
+        window_rows: this.assemble_window_rows(active.adapter, window.row_ids),
+        invalid_regex_message: window.invalid_regex_message ?? null,
       });
+
+      // 相同筛选/排序/搜索且事实未变化时复用活动视图，重复请求只读窗口。
+      const reused = active.adapter.read_reusable_list_view(adapter_query);
+      if (reused !== null) {
+        this.defer_collect_drain();
+        return create_result(reused);
+      }
+
+      // 新构建由现有循环负责清理；停止后台任务，避免两处同时删除同一批视图。
+      this.stop_collect_drain();
+      let candidate: ProofreadingQueryAdapterViewCandidate | null = null;
       let published = false;
       try {
+        this.queue_collectable_views(active.adapter);
+        candidate = active.adapter.begin_list_view(adapter_query);
+        // 搜索与显式排序只输入 1,024 行，同步回收也必须使用小预算，不能带入自然序大批删除。
+        const collect_budget =
+          candidate.batch_size >= VIEW_BUILD_COLLECT_ROWS
+            ? VIEW_BUILD_COLLECT_ROWS
+            : VIEW_COLLECT_ROWS;
         while (true) {
           this.assert_view_job_current(controller, active);
-          this.collect_queued_views(VIEW_COLLECT_ROWS);
+          if (this.collectable_views.size > 0 && this.is_disk_pressure_high()) {
+            this.collect_queued_views(collect_budget, collect_budget);
+          }
           if (candidate.is_complete()) break;
-          const scanned = candidate.append_batch(VIEW_BATCH_ROWS);
+          const scanned = candidate.append_batch(candidate.batch_size);
           if (scanned === 0) break;
+          // 包括完成候选的最后一个非空批次：发布前先让出，排队请求才能撤销旧候选。
           await yield_to_event_loop();
         }
         this.assert_view_job_current(controller, active);
         const window = candidate.publish();
         published = true;
-        // 发布后旧活动视图已退役；与已丢弃候选一起按批回收，避免累积整代副本。
+        // 发布后旧活动视图已退役；常规磁盘水位交给后台排水，高水位时立即同步回压回收。
         this.queue_collectable_views(active.adapter);
-        this.collect_queued_views(VIEW_COLLECT_ROWS);
+        if (this.collectable_views.size > 0 && this.is_disk_pressure_high()) {
+          this.collect_queued_views(collect_budget, collect_budget);
+        }
         // 发布后立即检查会话磁盘上限；超限关闭并让上层标记查询缓存不可用。
         this.enforce_disk_limit("read_list_view");
-        return {
-          projectId: this.project_id,
-          revisions: { ...this.revisions },
-          view_id: window.view_id,
-          row_count: window.row_count,
-          window_start: window.window_start,
-          window_rows: this.assemble_window_rows(active.adapter, window.row_ids),
-          invalid_regex_message: window.invalid_regex_message ?? null,
-        };
+        return create_result(window);
       } finally {
         // 已发布的视图不能再撤销；失败候选仍需回收，cancel 只清指针不删成员。
-        if (!published) {
+        if (!published && candidate !== null) {
           try {
             candidate.cancel();
           } catch {
@@ -615,7 +672,12 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
           } catch {
             // 关闭路径不再读取候选集合；整代删除会一并清理成员。
           }
+          // 取消也可能留下未发布的成员；会话仍打开时复查磁盘，避免下一次复用掩盖超限。
+          if (!this.closed) this.enforce_disk_limit("read_list_view_cancelled");
         }
+        // 接管清理的构建无论成功、取消还是候选创建失败，都要把剩余队列交还后台；
+        // 纯复用路径不会进入这里，因此滚动请求不承担删除或磁盘扫描。
+        if (!this.closed && this.collectable_views.size > 0) this.schedule_collect_drain();
       }
     } finally {
       settle();
@@ -625,6 +687,7 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
 
   public read_warning_page(query: ProofreadingWarningQuery): ProofreadingWarningPage {
     return this.run("read_warning_page", () => {
+      this.defer_collect_drain();
       const active = this.require_active();
       const page = active.adapter.read_warning_page({
         warning_types: query.warning_types,
@@ -639,21 +702,30 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
         offset: query.offset,
         limit: query.limit,
       });
-      return {
-        total_item_count: page.total_item_count,
-        items: page.rows.map((item) => this.to_client_item(item)),
-      };
+      // warning 页的命中行横跨整个工程；按投影批次读取正文，避免大页把整个正文映射
+      // 同时驻留。每批的正文映射在下一批开始前失去引用。
+      const items: ProofreadingClientItem[] = [];
+      for (let start = 0; start < page.rows.length; start += PROJECTION_BATCH_ROWS) {
+        const batch = page.rows.slice(start, start + PROJECTION_BATCH_ROWS);
+        const read_text = this.create_item_text_lookup(batch.map((item) => item.item_id));
+        for (const item of batch) {
+          items.push(create_proofreading_client_item(item, read_text(item.item_id)));
+        }
+      }
+      return { total_item_count: page.total_item_count, items };
     });
   }
 
   public read_warning_summary(): ProofreadingWarningSummary {
-    return this.run("read_warning_summary", () =>
-      this.require_active().adapter.read_warning_summary(),
-    );
+    return this.run("read_warning_summary", () => {
+      this.defer_collect_drain();
+      return this.require_active().adapter.read_warning_summary();
+    });
   }
 
   public read_list_window(query: ProofreadingListWindowQuery): ProofreadingListWindow {
     return this.run("read_list_window", () => {
+      this.defer_collect_drain();
       const active = this.require_active();
       const window = active.adapter.read_list_window(query);
       return {
@@ -666,32 +738,48 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
   }
 
   public read_row_ids_range(query: ProofreadingRowIdsRangeQuery): string[] {
-    return this.run("read_row_ids_range", () =>
-      this.require_active().adapter.read_row_ids_range(query),
-    );
+    return this.run("read_row_ids_range", () => {
+      this.defer_collect_drain();
+      return this.require_active().adapter.read_row_ids_range(query);
+    });
   }
 
   public resolve_row_index(query: ProofreadingRowIndexQuery): number | undefined {
-    return this.run("resolve_row_index", () =>
-      this.require_active().adapter.resolve_row_index(query),
-    );
+    return this.run("resolve_row_index", () => {
+      this.defer_collect_drain();
+      return this.require_active().adapter.resolve_row_index(query);
+    });
   }
 
   public read_items_by_row_ids(query: ProofreadingItemsByRowIdsQuery): ProofreadingClientItem[] {
     return this.run("read_items_by_row_ids", () => {
-      const records = this.require_active().adapter.read_items_by_row_ids(query.row_ids);
-      return records.map((record) => this.to_client_item(record));
+      this.defer_collect_drain();
+      const active = this.require_active();
+      const items: ProofreadingClientItem[] = [];
+      // 批量替换可能一次请求整个视图；按批读取正文并立即投影，避免整窗正文映射驻留。
+      for (let start = 0; start < query.row_ids.length; start += PROJECTION_BATCH_ROWS) {
+        const batch_row_ids = query.row_ids.slice(start, start + PROJECTION_BATCH_ROWS);
+        const records = active.adapter.read_items_by_row_ids(batch_row_ids);
+        const read_text = this.create_item_text_lookup(records.map((record) => record.item_id));
+        for (const record of records) {
+          items.push(this.to_client_item(record, read_text));
+        }
+      }
+      return items;
     });
   }
 
   public read_context_items(query: ProofreadingContextQuery): ProofreadingContextItem[] {
     return this.run("read_context_items", () => {
+      this.defer_collect_drain();
       const records = this.require_active().adapter.read_context_records(
         query.row_id,
         CONTEXT_RADIUS,
       );
+      // 最终成员一次交给窄源端口；只实现单条读取时仍逐条回退。
+      const read_text = this.create_item_text_lookup(records.map((record) => record.item_id));
       return records.map((record) => {
-        const text = this.require_item_text(record.item_id);
+        const text = read_text(record.item_id);
         return {
           row_id: String(record.item_id),
           row_number: record.row_number,
@@ -705,9 +793,10 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
   }
 
   public build_filter_panel(query: ProofreadingFilterPanelQuery): ProofreadingFilterPanelState {
-    return this.run("build_filter_panel", () =>
-      this.require_active().adapter.read_filter_panel(query.filters),
-    );
+    return this.run("build_filter_panel", () => {
+      this.defer_collect_drain();
+      return this.require_active().adapter.read_filter_panel(query.filters);
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -725,6 +814,11 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
     return !this.closed && this.db !== null;
   }
 
+  /** 已关闭会话的首个存储错误；后台回收关闭时缓存仍可据此记录原始原因。 */
+  public unavailable_error(): AppError | null {
+    return this.fatal_error;
+  }
+
   /** 关闭并等待会话目录删除完成，供组合根释放资源。 */
   public async dispose(): Promise<void> {
     this.close();
@@ -737,6 +831,7 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
     this.closed = true;
     this.view_job?.controller.abort();
     this.view_job = null;
+    this.stop_collect_drain();
     this.collectable_views.clear();
     const db = this.db;
     this.db = null;
@@ -772,6 +867,7 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
     } catch (cause) {
       const error = this.map_error(cause, operation);
       if (is_storage_fatal(error)) {
+        this.remember_fatal_error(error);
         this.close();
         void this.remove_session_directory();
       }
@@ -787,6 +883,7 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
     } catch (cause) {
       const error = this.map_error(cause, operation);
       if (is_storage_fatal(error)) {
+        this.remember_fatal_error(error);
         this.close();
         void this.remove_session_directory();
       }
@@ -794,17 +891,22 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
     }
   }
 
-  /** 视图构建只在会话仍持有同一活动代时继续；被取代的构建按普通请求错误退出。 */
+  /** 视图构建只在会话仍持有同一活动代时继续；正常关闭或被取代均按取消退出，致命存储错误优先抛出。 */
   private assert_view_job_current(
     controller: AbortController,
     active?: AdapterState,
   ): AdapterState {
-    this.assert_open();
+    if (this.fatal_error !== null) throw this.fatal_error;
     if (controller.signal.aborted) {
       throw new AppError("runtime.cancelled", {
-        diagnostic_context: { reason: "proofreading_query_session_view_superseded" },
+        diagnostic_context: {
+          reason: this.closed
+            ? "proofreading_query_session_closed"
+            : "proofreading_query_session_view_superseded",
+        },
       });
     }
+    this.assert_open();
     const current = this.require_active();
     if (active !== undefined && current !== active) {
       throw new AppError("data.revision_conflict", {
@@ -826,15 +928,59 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
 
   private assert_open(): void {
     if (this.closed || this.db === null) {
+      if (this.fatal_error !== null) throw this.fatal_error;
       throw new AppError("runtime.internal_invariant", {
         diagnostic_context: { reason: "proofreading_query_session_closed" },
       });
     }
   }
 
+  /** 只在首个致命错误处记录；重复关闭与清理不能覆盖原始存储原因。 */
+  private remember_fatal_error(error: AppError): void {
+    if (this.fatal_error === null) this.fatal_error = error;
+  }
+
   private require_db(): DatabaseSync {
     this.assert_open();
     return this.db!;
+  }
+
+  /**
+   * 全量候选在构建期关闭自动 checkpoint：分批追加若每 `1,000` 页回写一次主库，
+   * 会把同一次构建的 WAL 反复搬运并叠加索引页写放大。
+   */
+  private begin_full_build(): void {
+    this.require_db().exec("PRAGMA wal_autocheckpoint=0");
+  }
+
+  /** 被动回写不等待读者；失败不影响候选正确性，最终仍由提交后的 TRUNCATE 回收。 */
+  private checkpoint_full_build(): void {
+    try {
+      this.require_db().exec("PRAGMA wal_checkpoint(PASSIVE)");
+    } catch {
+      // 分批回写只是把提交期成本前移；失败时保留 WAL，构建继续。
+    }
+  }
+
+  /** 提交后恢复常规 checkpoint，并把整段构建 WAL 一次回写；候选已提交，失败不影响结果。 */
+  private finish_full_build(): void {
+    const db = this.require_db();
+    try {
+      db.exec(`PRAGMA wal_autocheckpoint=${WAL_AUTOCHECKPOINT_PAGES}`);
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch {
+      // 回写或恢复失败只影响 WAL 占用；后续写入的自动 checkpoint 会继续回收。
+    }
+  }
+
+  /** 丢弃候选时只需恢复常规 checkpoint；已写入的 WAL 由后续自动 checkpoint 回收。 */
+  private abort_full_build(): void {
+    if (this.closed || this.db === null) return;
+    try {
+      this.db.exec(`PRAGMA wal_autocheckpoint=${WAL_AUTOCHECKPOINT_PAGES}`);
+    } catch {
+      // 连接失效时随会话关闭由 SQLite 收尾。
+    }
   }
 
   private require_active(): AdapterState {
@@ -900,25 +1046,67 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
     return text;
   }
 
-  private to_client_item(record: ProofreadingEvaluatedRecord): ProofreadingClientItem {
-    return create_proofreading_client_item(record, this.require_item_text(record.item_id));
+  private require_batch_text(
+    texts: ReadonlyMap<number, ProofreadingItemText>,
+    item_id: number,
+  ): ProofreadingItemText {
+    const text = texts.get(item_id);
+    if (text === undefined) {
+      throw new AppError("runtime.internal_invariant", {
+        diagnostic_context: { reason: "proofreading_item_text_missing", item_id },
+      });
+    }
+    return text;
+  }
+
+  /**
+   * 一次窗口包含连续或跳窗后的多个条目，正文源支持批量读取时按调用方批次取回；
+   * 逐条路径仍保留给只实现单条读取的会话端口。
+   */
+  private create_item_text_lookup(
+    item_ids: readonly number[],
+  ): (item_id: number) => ProofreadingItemText {
+    const texts =
+      item_ids.length === 0
+        ? undefined
+        : this.text_source.readItemTexts?.(item_ids, {
+            projectId: this.project_id,
+            revisions: { ...this.revisions },
+          });
+    if (texts === undefined) return (item_id) => this.require_item_text(item_id);
+    return (item_id) => this.require_batch_text(texts, item_id);
+  }
+
+  private to_client_item(
+    record: ProofreadingEvaluatedRecord,
+    read_text: (item_id: number) => ProofreadingItemText,
+  ): ProofreadingClientItem {
+    return create_proofreading_client_item(record, read_text(record.item_id));
   }
 
   private assemble_window_rows(
     adapter: ProofreadingQueryAdapter,
     row_ids: readonly string[],
   ): ProofreadingRow[] {
-    const item_ids = row_ids.filter((row_id) => !row_id.startsWith("page:"));
-    const records = adapter.read_items_by_row_ids(item_ids);
-    const record_by_row_id = new Map(records.map((record) => [String(record.item_id), record]));
-    return row_ids.flatMap((row_id): ProofreadingRow[] => {
-      const record = record_by_row_id.get(row_id);
-      if (record !== undefined) {
-        return build_proofreading_visible_items([this.to_client_item(record)]);
+    const rows: ProofreadingRow[] = [];
+    // 窗口可能远大于一次正文读取的合理驻留量；逐批读取、投影并释放本批映射。
+    for (let start = 0; start < row_ids.length; start += PROJECTION_BATCH_ROWS) {
+      const batch_row_ids = row_ids.slice(start, start + PROJECTION_BATCH_ROWS);
+      const item_ids = batch_row_ids.filter((row_id) => !row_id.startsWith("page:"));
+      const records = adapter.read_items_by_row_ids(item_ids);
+      const read_text = this.create_item_text_lookup(records.map((record) => record.item_id));
+      const record_by_row_id = new Map(records.map((record) => [String(record.item_id), record]));
+      for (const row_id of batch_row_ids) {
+        const record = record_by_row_id.get(row_id);
+        if (record !== undefined) {
+          rows.push(...build_proofreading_visible_items([this.to_client_item(record, read_text)]));
+          continue;
+        }
+        const page = this.page_status_by_id.get(row_id);
+        if (page !== undefined) rows.push({ kind: "page", row_id, page });
       }
-      const page = this.page_status_by_id.get(row_id);
-      return page === undefined ? [] : [{ kind: "page", row_id, page }];
-    });
+    }
+    return rows;
   }
 
   private rebuild_page_projection(documents: PDFDocumentRecord[]): void {
@@ -1007,12 +1195,12 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
     }
   }
 
-  /** 每次最多回收给定行数，把退役/丢弃视图的清理摊到视图构建与其他同步入口。 */
-  private collect_queued_views(budget_rows: number): void {
+  /** 每次最多回收给定总行数；单个视图按 `batch_rows` 分批删除，把清理摊到构建与其他同步入口。 */
+  private collect_queued_views(budget_rows: number, batch_rows = VIEW_COLLECT_ROWS): void {
     let remaining = budget_rows;
     for (const [view_id, entry] of this.collectable_views) {
       if (remaining <= 0) return;
-      const collected = entry.adapter.collect_view(view_id, Math.min(VIEW_COLLECT_ROWS, remaining));
+      const collected = entry.adapter.collect_view(view_id, Math.min(batch_rows, remaining));
       remaining -= collected.deleted_members;
       if (collected.view_removed || collected.deleted_members === 0) {
         this.collectable_views.delete(view_id);
@@ -1024,6 +1212,80 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
   private drop_collectable_views(adapter: ProofreadingQueryAdapter): void {
     for (const [view_id, entry] of this.collectable_views) {
       if (entry.adapter === adapter) this.collectable_views.delete(view_id);
+    }
+  }
+
+  /**
+   * 退役或取消结算后安排后台回收：首次启动等待短暂空闲（避免连续切换筛选时抢占下一次交互请求），
+   * 进入排水后每轮最多 `VIEW_DRAIN_COLLECT_ROWS` 行并通过 `setImmediate` 批间让出，
+   * 让没有后续列表请求的会话也能排空退役视图与被丢弃候选。
+   */
+  private schedule_collect_drain(immediate = false): void {
+    if (
+      this.collect_drain_timer !== null ||
+      this.collect_drain_immediate !== null ||
+      this.closed ||
+      this.collectable_views.size === 0
+    ) {
+      return;
+    }
+    if (immediate) {
+      this.collect_drain_immediate = setImmediate(() => {
+        this.collect_drain_immediate = null;
+        this.drain_collectable_views();
+      });
+      return;
+    }
+    this.collect_drain_timer = setTimeout(() => {
+      this.collect_drain_timer = null;
+      this.drain_collectable_views();
+    }, VIEW_DRAIN_IDLE_DELAY_MS);
+  }
+
+  /** 回收也可能增长 WAL；每轮删除后复查磁盘，超限沿用会话关闭流程。 */
+  private drain_collectable_views(): void {
+    if (this.closed || this.collectable_views.size === 0) return;
+    try {
+      this.run("collect_cancelled_views", () => {
+        this.collect_queued_views(VIEW_DRAIN_COLLECT_ROWS, VIEW_DRAIN_COLLECT_ROWS);
+        this.enforce_disk_limit("collect_cancelled_views");
+      });
+    } catch {
+      // 致命存储错误已由 `run()` 关闭会话；其余错误保留队列，等待下一次同步入口继续。
+      return;
+    }
+    if (this.collectable_views.size > 0) this.schedule_collect_drain(true);
+  }
+
+  /** 会话磁盘占用达到上限 75% 时触发同步回压回收，防止连续切换大视图触顶。 */
+  private is_disk_pressure_high(): boolean {
+    if (this.directory === null) return false;
+    return (
+      this.read_disk_bytes() >= Math.floor(this.disk_limit_bytes * VIEW_COLLECT_HIGH_WATER_RATIO)
+    );
+  }
+
+  /**
+   * 活跃同步读期间延后后台回收：当磁盘水位尚未触及 75% 高水位时重置空闲计时器，
+   * 避免 `setImmediate` 排水循环穿插在连续窗口读或分页成员哈希请求之间抢占 SQLite。
+   */
+  private defer_collect_drain(): void {
+    if (this.closed || this.collectable_views.size === 0) return;
+    if (this.collect_drain_immediate === null && this.collect_drain_timer === null) return;
+    if (this.is_disk_pressure_high()) return;
+    this.stop_collect_drain();
+    this.schedule_collect_drain(false);
+  }
+
+  /** 新构建接管清理时停止已排队的后台批次。 */
+  private stop_collect_drain(): void {
+    if (this.collect_drain_timer !== null) {
+      clearTimeout(this.collect_drain_timer);
+      this.collect_drain_timer = null;
+    }
+    if (this.collect_drain_immediate !== null) {
+      clearImmediate(this.collect_drain_immediate);
+      this.collect_drain_immediate = null;
     }
   }
 
@@ -1042,9 +1304,7 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
     }
     const rechecked = this.read_disk_bytes();
     if (rechecked <= this.disk_limit_bytes) return;
-    this.close();
-    void this.remove_session_directory();
-    throw new AppError("file.io_failed", {
+    const error = new AppError("file.io_failed", {
       diagnostic_context: {
         reason: "proofreading_query_session_disk_limit",
         operation,
@@ -1052,6 +1312,10 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
         limit_bytes: this.disk_limit_bytes,
       },
     });
+    this.remember_fatal_error(error);
+    this.close();
+    void this.remove_session_directory();
+    throw error;
   }
 
   private read_disk_bytes(): number {
@@ -1059,20 +1323,38 @@ export class ProofreadingQuerySession implements ProofreadingQueryPort {
     let total = 0;
     for (const suffix of ["", ...WAL_SUFFIXES]) {
       const target = path.join(this.directory, `${CACHE_FILE_NAME}${suffix}`);
-      if (this.native_fs.exists(target)) total += this.native_fs.stat(target).size;
+      total += this.read_optional_file_bytes(target);
     }
     return total + this.directory_bytes(this.temp_directory!);
   }
 
   private directory_bytes(directory: string): number {
-    if (!this.native_fs.exists(directory)) return 0;
+    let entries: ReturnType<NativeFs["read_dirents"]>;
+    try {
+      entries = this.native_fs.read_dirents(directory);
+    } catch (cause) {
+      // 临时目录可能与并发关闭或清理竞态消失，忽略 ENOENT 按 0 字节计。
+      if (is_missing_path_error(cause)) return 0;
+      throw cause;
+    }
     let total = 0;
-    for (const entry of this.native_fs.read_dirents(directory)) {
+    for (const entry of entries) {
       const target = path.join(directory, entry.name);
       if (entry.isDirectory()) total += this.directory_bytes(target);
-      else if (entry.isFile()) total += this.native_fs.stat(target).size;
+      else if (entry.isFile()) total += this.read_optional_file_bytes(target);
     }
     return total;
+  }
+
+  private read_optional_file_bytes(target: string): number {
+    try {
+      return this.native_fs.stat(target).size;
+    } catch (cause) {
+      // WAL 副文件与 Windows SQLite temp/etilqs_* 临时文件可在枚举与 stat 之间被回收，
+      // 仅忽略 ENOENT 并按 0 字节计，其余存储错误继续向上传播。
+      if (is_missing_path_error(cause)) return 0;
+      throw cause;
+    }
   }
 
   private async remove_session_directory(): Promise<void> {
@@ -1105,6 +1387,10 @@ export async function recover_proofreading_query_session_residue(
   }
 }
 
+function is_missing_path_error(cause: unknown): boolean {
+  return cause instanceof Error && (cause as NodeJS.ErrnoException).code === "ENOENT";
+}
+
 function is_process_alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -1116,14 +1402,16 @@ function is_process_alive(pid: number): boolean {
 }
 
 function configure_session_database(db: DatabaseSync, temp_directory: string | null): void {
-  // 页大小必须在建表前确定；页缓存沿用 Q3 的 16 MiB 预算。
+  // 页大小必须在建表前确定；页缓存取 48 MiB 预算以覆盖大工程热索引页。
   db.exec(`PRAGMA page_size=${PAGE_SIZE}`);
   db.exec(`PRAGMA cache_size=${-PAGE_CACHE_BYTES / 1024}`);
   if (temp_directory !== null) {
     db.exec(`PRAGMA temp_store_directory='${temp_directory.replace(/'/g, "''")}'`);
   }
   db.exec("PRAGMA journal_mode=WAL");
-  db.exec("PRAGMA synchronous=NORMAL");
+  // 会话缓存是进程独占、关闭即删且启动清扫的派生临时库，不承担跨重启持久职责；
+  // 关闭 fsync 避免 Windows NTFS 在每次 1,000 页 WAL 自动 checkpoint 时阻塞主线程 200-300 ms。
+  db.exec("PRAGMA synchronous=OFF");
   db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
   db.exec(`PRAGMA wal_autocheckpoint=${WAL_AUTOCHECKPOINT_PAGES}`);
   db.exec(`PRAGMA journal_size_limit=${WAL_SIZE_LIMIT_BYTES}`);

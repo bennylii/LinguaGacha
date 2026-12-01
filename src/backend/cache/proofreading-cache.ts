@@ -75,6 +75,11 @@ export class ProofreadingCache {
   private unavailable_key: string | null = null; // 自动重建失败后按身份停止重试，直到身份变化。
   private unavailable_error: AppErrors.AppError | null = null; // 保留首次不可用原因供后续查询直接报告。
   private rebuild_attempted_key: string | null = null; // 每个身份只允许一次自动重建尝试。
+  private accounted_failure: {
+    keyString: string;
+    cause: unknown;
+    port: ProofreadingQueryPort | null;
+  } | null = null; // 同一端口或创建尝试的失败只计一次，供并发取消与接替请求去重。
   private readonly read_pages: (projectPath: string) => Promise<PDFDocumentRecord[]>; // 只在页面身份未命中时补读数据库事实。
   private session_key: string | null = null; // 工程或缓存世代变化同时撤销三个同步范围。
   private files_revision: number | null = null; // null 表示文件索引需要同步。
@@ -114,10 +119,12 @@ export class ProofreadingCache {
 
   /**
    * 确保当前项目语言身份完成全量同步并返回当前 revision。
+   * 文件与页面未变化时同步不访问端口，必须在此复核后台回收是否已关闭会话。
    */
   public async sync(): Promise<ProofreadingCacheResult<ProofreadingSyncState>> {
     const identity = this.build_identity();
     const syncState = await this.ensure_synced(identity);
+    this.assert_query_port_available(identity);
     return this.with_identity(identity, syncState, syncState.revisions);
   }
 
@@ -240,6 +247,7 @@ export class ProofreadingCache {
     this.unavailable_key = null;
     this.unavailable_error = null;
     this.rebuild_attempted_key = null;
+    this.accounted_failure = null;
   }
 
   /** 组合根关闭时停止同步并等待生产会话目录删除完成。 */
@@ -259,6 +267,7 @@ export class ProofreadingCache {
     this.unavailable_key = null;
     this.unavailable_error = null;
     this.rebuild_attempted_key = null;
+    this.accounted_failure = null;
   }
 
   /** 停止派发当前同步的源库读取，等在途批次释放连接和游标。 */
@@ -281,7 +290,9 @@ export class ProofreadingCache {
   /**
    * 并发查询共用同一次生产会话创建；清理后迟到的会话立即关闭，避免残留目录。
    */
-  private async ensure_query_port(): Promise<ProofreadingQueryPort> {
+  private async ensure_query_port(
+    on_creation_failure?: (cause: unknown, creation: Promise<ProofreadingQueryPort>) => void,
+  ): Promise<ProofreadingQueryPort> {
     if (this.fixed_query_port !== null) return this.fixed_query_port;
     if (this.query_port !== null && this.query_port.is_available?.() !== false) {
       return this.query_port;
@@ -300,7 +311,7 @@ export class ProofreadingCache {
     const creation = create().then(async (port) => {
       if (this.query_port_epoch !== epoch) {
         await port.dispose?.();
-        throw new AppErrors.AppError("request.validation_failed", {
+        throw new AppErrors.AppError("runtime.cancelled", {
           diagnostic_context: { reason: "stale_proofreading_query_session" },
         });
       }
@@ -310,6 +321,9 @@ export class ProofreadingCache {
     this.query_port_creation = creation;
     try {
       return await creation;
+    } catch (cause) {
+      on_creation_failure?.(cause, creation);
+      throw cause;
     } finally {
       if (this.query_port_creation === creation) this.query_port_creation = null;
     }
@@ -325,13 +339,28 @@ export class ProofreadingCache {
     return port;
   }
 
+  /** 生产端口被后台回收关闭时按存储故障处理；测试 reader 没有可用性检查时保持原行为。 */
+  private assert_query_port_available(identity: ProofreadingCacheIdentity): void {
+    if (this.create_query_port === null || this.fixed_query_port !== null) return;
+    const port = this.query_port;
+    if (port === null) return;
+    if (port.is_available?.() !== false) return;
+    const cause =
+      port.unavailable_error?.() ??
+      new AppErrors.AppError("runtime.internal_invariant", {
+        diagnostic_context: { reason: "proofreading_query_port_unavailable" },
+      });
+    this.handle_port_failure(identity.keyString, cause, port);
+    throw cause;
+  }
+
   /**
    * 查询等待期间工程可能被清理；此时返回过期响应比暴露内部端口缺失更符合既有契约。
    */
   private require_query_port_for_read(): ProofreadingQueryPort {
     const port = this.fixed_query_port ?? this.query_port;
     if (port === null) {
-      throw new AppErrors.AppError("request.validation_failed", {
+      throw new AppErrors.AppError("runtime.cancelled", {
         diagnostic_context: { reason: "stale_proofreading_sync" },
       });
     }
@@ -339,7 +368,13 @@ export class ProofreadingCache {
   }
 
   /** 丢弃工厂端口及其会话目录；测试注入的 reader 不随生产故障回收。 */
-  private drop_query_port(projectId: string): void {
+  private drop_query_port(
+    projectId: string,
+    expected_port?: ProofreadingQueryPort,
+    expected_creation?: Promise<ProofreadingQueryPort>,
+  ): void {
+    if (expected_port !== undefined && this.query_port !== expected_port) return;
+    if (expected_creation !== undefined && this.query_port_creation !== expected_creation) return;
     this.query_port_epoch += 1;
     const port = this.query_port;
     this.query_port = null;
@@ -357,10 +392,33 @@ export class ProofreadingCache {
   /**
    * 只有会话自身不可用或首个会话创建失败才撤销整代运行态；查询候选失败
    * 不改变活动缓存。每个身份只允许一次自动重建，再失败则保留原错误直到身份变化。
+   *
+   * 取消结算与接替请求会同时收到同一端口的故障；`port` 为本次调用实际持有的端口，
+   * `null` 表示失败来自创建尝试，避免同一错误被重复计次。
    */
-  private handle_port_failure(keyString: string, cause: unknown): void {
+  private handle_port_failure(
+    keyString: string,
+    cause: unknown,
+    port: ProofreadingQueryPort | null,
+    creation?: Promise<ProofreadingQueryPort>,
+  ): void {
     if (this.create_query_port === null) return;
-    const port = this.query_port;
+    // 旧工程的迟到请求可能只拿着已关闭的端口；它不能撤销当前工程的新端口。
+    if (port !== null && this.query_port !== port) return;
+    // 创建尝试也有自己的身份；旧 promise 的失败不能清理新一代创建尝试。
+    if (port === null && creation !== undefined && this.query_port_creation !== creation) return;
+    // 创建失败没有端口；若此时已有当前端口，也不能用旧创建尝试清理它。
+    if (port === null && creation === undefined && this.query_port !== null) return;
+    // 取消者与接替者共享同一失败；第二个调用只能转交错误，不能再消耗一次重建额度。
+    // 端口身份只用于区分"同一端口的同一故障"；创建失败没有端口，只能按错误值比较。
+    const accounted = this.accounted_failure;
+    if (
+      accounted !== null &&
+      accounted.keyString === keyString &&
+      (accounted.cause === cause || (port !== null && accounted.port === port))
+    ) {
+      return;
+    }
     const unavailable =
       port !== null ? port.is_available?.() === false : is_cache_storage_error(cause);
     if (!unavailable) return;
@@ -376,7 +434,8 @@ export class ProofreadingCache {
     } else {
       this.rebuild_attempted_key = keyString;
     }
-    this.drop_query_port(this.synced_state?.projectId ?? "");
+    this.accounted_failure = { keyString, cause, port };
+    this.drop_query_port(this.synced_state?.projectId ?? "", port ?? undefined, creation);
     this.synced_key = null;
     this.synced_state = null;
     this.files_revision = null;
@@ -430,7 +489,7 @@ export class ProofreadingCache {
       this.synced_key = { ...current_key, revisions: next_revisions };
     } catch (cause) {
       // 增量应用失败只丢弃派生运行态，下次查询会从权威缓存快照完整重建。
-      this.handle_port_failure(JSON.stringify(current_key), cause);
+      this.handle_port_failure(JSON.stringify(current_key), cause, this.query_port);
       this.invalidate_evaluation();
     }
   }
@@ -455,14 +514,20 @@ export class ProofreadingCache {
         JSON.stringify(this.synced_key) !== identity.keyString ||
         (this.create_query_port !== null && this.query_port !== port)
       ) {
-        throw new AppErrors.AppError("request.validation_failed", {
+        throw new AppErrors.AppError("runtime.cancelled", {
           diagnostic_context: { reason: "stale_proofreading_sync" },
         });
       }
       this.assert_query_identity(identity, latest);
       return this.with_identity(identity, data, latest.revisions);
     } catch (cause) {
-      this.handle_port_failure(identity.keyString, cause);
+      if (this.is_stale_port_failure(port)) {
+        throw new AppErrors.AppError("runtime.cancelled", {
+          cause,
+          diagnostic_context: { reason: "stale_proofreading_query_session" },
+        });
+      }
+      this.handle_port_failure(identity.keyString, cause, port);
       throw cause;
     }
   }
@@ -485,7 +550,7 @@ export class ProofreadingCache {
       languages.source_language !== identity.key.processingConfig.source_language ||
       languages.target_language !== identity.key.processingConfig.target_language
     ) {
-      throw new AppErrors.AppError("request.validation_failed", {
+      throw new AppErrors.AppError("runtime.cancelled", {
         diagnostic_context: { reason: "stale_proofreading_sync" },
       });
     }
@@ -509,7 +574,7 @@ export class ProofreadingCache {
           return await this.sync_content();
         } catch (cause) {
           // 热查询复用既有运行态，但文件/页面同步失败同样需要按端口故障处理。
-          this.handle_port_failure(identity.keyString, cause);
+          this.handle_port_failure(identity.keyString, cause, this.query_port);
           throw cause;
         }
       }
@@ -530,9 +595,10 @@ export class ProofreadingCache {
       const state = await promise;
       this.unavailable_key = null;
       this.unavailable_error = null;
+      this.accounted_failure = null;
       return state;
     } catch (cause) {
-      this.handle_port_failure(identity.keyString, cause);
+      this.handle_port_failure(identity.keyString, cause, this.query_port);
       throw cause;
     } finally {
       if (this.sync_job === job) this.sync_job = null;
@@ -547,7 +613,7 @@ export class ProofreadingCache {
       current.epoch !== identity.key.sessionEpoch ||
       this.build_identity().keyString !== identity.keyString
     ) {
-      throw new AppErrors.AppError("request.validation_failed", {
+      throw new AppErrors.AppError("runtime.cancelled", {
         diagnostic_context: { reason: "stale_proofreading_sync" },
       });
     }
@@ -558,12 +624,22 @@ export class ProofreadingCache {
     signal: AbortSignal,
   ): Promise<ProofreadingSyncState> {
     this.assert_sync_current(identity, signal);
-    const port = await this.ensure_query_port();
-    this.assert_sync_current(identity, signal);
-    const header = this.build_sync_header(identity);
-    const builder = port.begin_evaluated_full(header);
+    let port: ProofreadingQueryPort | null = null;
+    let builder: ReturnType<ProofreadingQueryPort["begin_evaluated_full"]> | null = null;
     let cursor: AsyncIterableIterator<ProofreadingItemRecord[]> | null = null;
+    let stale_creation_failure = false;
     try {
+      port = await this.ensure_query_port((cause, creation) => {
+        if (this.query_port_creation !== creation) {
+          stale_creation_failure = true;
+          return;
+        }
+        this.handle_port_failure(identity.keyString, cause, null, creation);
+      });
+      this.assert_sync_current(identity, signal);
+      const header = this.build_sync_header(identity);
+      const active_builder = port.begin_evaluated_full(header);
+      builder = active_builder;
       cursor = this.cache.items.readBatches(PROOFREADING_BATCH_BUDGET, (item) =>
         this.to_runtime_item(item),
       );
@@ -573,17 +649,40 @@ export class ProofreadingCache {
         signal,
         accept: (items, result) => {
           this.assert_sync_current(identity, signal);
-          builder.append(items, result);
+          active_builder.append(items, result);
         },
       });
       this.assert_sync_current(identity, signal);
-      this.synced_state = builder.commit();
+      this.synced_state = active_builder.commit();
       this.synced_key = identity.key;
       return await this.sync_content();
+    } catch (cause) {
+      if (stale_creation_failure) {
+        throw new AppErrors.AppError("runtime.cancelled", {
+          cause,
+          diagnostic_context: { reason: "stale_proofreading_query_session" },
+        });
+      }
+      if (port !== null && this.is_stale_port_failure(port)) {
+        throw new AppErrors.AppError("runtime.cancelled", {
+          cause,
+          diagnostic_context: { reason: "stale_proofreading_query_session" },
+        });
+      }
+      throw cause;
     } finally {
       await cursor?.return?.();
-      builder.dispose();
+      builder?.dispose();
     }
+  }
+
+  /** 端口已换代且并非当前端口自身故障；旧请求的结果和错误统一按取消结束。 */
+  private is_stale_port_failure(port: ProofreadingQueryPort): boolean {
+    return (
+      this.create_query_port !== null &&
+      this.query_port !== port &&
+      this.accounted_failure?.port !== port
+    );
   }
 
   private async *read_sync_batches(
@@ -626,7 +725,7 @@ export class ProofreadingCache {
         Number(after.sectionRevisions.pdf ?? 0) !== pages_revision ||
         Number(after.sectionRevisions.files ?? 0) !== files_revision
       ) {
-        throw new AppErrors.AppError("request.validation_failed", {
+        throw new AppErrors.AppError("runtime.cancelled", {
           diagnostic_context: { reason: "stale_proofreading_sync" },
         });
       }
@@ -703,7 +802,7 @@ export class ProofreadingCache {
     if (
       this.session_key !== JSON.stringify([identity.key.projectPath, identity.key.sessionEpoch])
     ) {
-      throw new AppErrors.AppError("request.validation_failed", {
+      throw new AppErrors.AppError("runtime.cancelled", {
         diagnostic_context: { reason: "stale_proofreading_sync" },
       });
     }

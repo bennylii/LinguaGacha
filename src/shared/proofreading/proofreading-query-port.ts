@@ -1,3 +1,4 @@
+import type { AppError } from "../error";
 import type { PDFDocumentRecord } from "../pdf";
 import type {
   ProofreadingContextQuery,
@@ -62,6 +63,8 @@ export type ProofreadingQueryPort = {
   dispose_project(projectId: string): void;
   /** 生产会话在存储致命错误后返回 false；测试用 reader 不实现时视为始终可用。 */
   is_available?(): boolean;
+  /** 已关闭会话保留的首个存储错误；缓存据此区分后台回收关闭与候选自身失败。 */
+  unavailable_error?(): AppError | null;
   /** 释放会话自有磁盘资源；测试用 reader 不实现时无需收尾。 */
   dispose?(): Promise<void>;
 };
