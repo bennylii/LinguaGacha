@@ -148,6 +148,15 @@ GUI、preload、native 或 Backend Runtime worker 变化时，先运行相关目
 
 端到端 UI 冒烟在用户明确要求，或存在具体高风险且低层验证不足时执行。真机应用通过 `npm run dev` 启动。
 
+### 校对查询派生库与存储收尾
+
+查询派生库、正文按需读取、WAL 关闭回写或工作台状态统计变化时，按影响运行：
+
+- `src/backend/database/proofreading-query-adapter.test.ts`、`src/backend/database/proofreading-query-session.test.ts`、`src/backend/database/project-item-text-reader.test.ts`：覆盖索引计划、视图切换/取消回收、磁盘预算、损坏重建与字面量预筛等价性。
+- `src/backend/cache/proofreading-cache.test.ts`、`src/backend/cache/cache-manager.test.ts`、`src/backend/database/database-operations.test.ts`、`src/backend/project/project-lifecycle-service.test.ts`：覆盖连续编辑失效、取消竞争、访问屏障与 WAL 回写收尾。
+- `src/backend/worker/project-status-counts-worker-integration.test.ts`：覆盖独立只读统计线程的修订缓存与取消。
+- 大工程隔离 A/B 验收使用 `buildtools/q6/q6n1.mjs`（先 `--preflight` 后 `--run`），候选与证据目录置于临时隔离路径，不修改冻结样本与原 `build/release` 基线。
+
 ### Agent 工作区与图片
 
 工作区或 Node runtime 变化时，运行 `workspace/`、`tools/` 及受影响的 Backend Runtime / main 测试。
