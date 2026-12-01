@@ -695,6 +695,44 @@ describe("ProjectDatabase", () => {
     expect(has_project_sidecar(lg_path)).toBe(false);
   });
 
+  it("close_project 显式 checkpoint 后只复制主文件仍包含已提交写入", async () => {
+    const database = create_database();
+    const lg_path = project_path("close-checkpoint.lg");
+    await database.create_project(lg_path, "close-checkpoint");
+
+    // 外部连接模拟独立读取 worker 结束后仍有已提交 WAL；close_project 的收尾必须
+    // 由真实可写连接合并，而不能只依赖此前业务连接关闭时的偶然 checkpoint。
+    const holder = new DatabaseSync(lg_path);
+    try {
+      holder.exec("PRAGMA wal_autocheckpoint=0");
+      holder.prepare("INSERT INTO meta (key, value) VALUES (?, ?)").run("close_probe", '"saved"');
+      expect(fs.existsSync(`${lg_path}-wal`)).toBe(true);
+      // 未结算的真实读事务阻止 TRUNCATE；close_project 不能把“未合并”伪装成成功。
+      holder.exec("BEGIN");
+      holder.prepare("SELECT value FROM meta WHERE key = ?").get("close_probe");
+      await expect(database.close_project(lg_path)).rejects.toMatchObject({
+        code: "database.busy",
+      });
+      expect(fs.existsSync(`${lg_path}-wal`)).toBe(true);
+      holder.exec("ROLLBACK");
+    } finally {
+      holder.close();
+    }
+
+    await database.close_project(lg_path);
+
+    expect(has_project_sidecar(lg_path)).toBe(false);
+    const copy_path = project_path("close-checkpoint-copy.lg");
+    fs.copyFileSync(lg_path, copy_path);
+    expect(has_project_sidecar(copy_path)).toBe(false);
+    const copy_url = pathToFileURL(copy_path);
+    copy_url.searchParams.set("immutable", "1");
+    using copied = new DatabaseSync(copy_url, { readOnly: true });
+    expect(copied.prepare("SELECT value FROM meta WHERE key = ?").get("close_probe")).toEqual({
+      value: '"saved"',
+    });
+  }, 15_000);
+
   it("首次打开旧工程时写回质量规则身份并满足严格读取契约", async () => {
     const { database, lg_path } = await create_database_project("legacy-quality-rule-identity");
     await database.transaction(lg_path, (writer) =>
@@ -872,15 +910,31 @@ describe("ProjectDatabase", () => {
         true,
         "file:///C:/dir%20%23%20%25%20%2B%20%26%20%3D%20%5B1%5D/test%20%E4%B8%AD%E6%96%87.lg?mode=rw",
       ],
-      ["\\\\?\\C:\\dir # %\\a.lg", true, "file:////%3F/C:/dir%20%23%20%25/a.lg?mode=rw"],
-      ["\\\\?\\Volume{1234}\\a #1.lg", true, "file:////%3F/Volume%7B1234%7D/a%20%231.lg?mode=rw"],
+      [
+        "\\\\?\\C:\\dir # %\\a.lg",
+        true,
+        "file:////%3F/C:/dir%20%23%20%25/a.lg?mode=rw",
+      ],
+      [
+        "\\\\?\\Volume{1234}\\a #1.lg",
+        true,
+        "file:////%3F/Volume%7B1234%7D/a%20%231.lg?mode=rw",
+      ],
       [
         "\\\\server\\share\\dir\\a # %.lg",
         true,
         "file:////server/share/dir/a%20%23%20%25.lg?mode=rw",
       ],
-      ["\\\\localhost\\share\\a.lg", true, "file:////localhost/share/a.lg?mode=rw"],
-      ["\\\\服务器\\share\\a.lg", true, "file:////%E6%9C%8D%E5%8A%A1%E5%99%A8/share/a.lg?mode=rw"],
+      [
+        "\\\\localhost\\share\\a.lg",
+        true,
+        "file:////localhost/share/a.lg?mode=rw",
+      ],
+      [
+        "\\\\服务器\\share\\a.lg",
+        true,
+        "file:////%E6%9C%8D%E5%8A%A1%E5%99%A8/share/a.lg?mode=rw",
+      ],
       [
         "\\\\?\\UNC\\localhost\\share\\a # %.lg",
         true,
@@ -908,12 +962,12 @@ describe("ProjectDatabase", () => {
     const missing_dir = project_path("missing-read-dir");
     const missing = path.join(missing_dir, "absent.lg");
 
-    await expect(
-      database.read(missing, (reader) => reader.get_all_meta(missing)),
-    ).rejects.toMatchObject({
-      code: "project.not_found",
-      public_details: { filename: "absent.lg" },
-    });
+    await expect(database.read(missing, (reader) => reader.get_all_meta(missing))).rejects.toMatchObject(
+      {
+        code: "project.not_found",
+        public_details: { filename: "absent.lg" },
+      },
+    );
     expect(fs.existsSync(missing)).toBe(false);
     expect(fs.existsSync(missing_dir)).toBe(false);
 
@@ -943,10 +997,7 @@ describe("ProjectDatabase", () => {
         code: "runtime.cancelled",
       });
       if (process.platform === "win32") {
-        const alternate_case = path.join(
-          path.dirname(lg_path),
-          path.basename(lg_path).toUpperCase(),
-        );
+        const alternate_case = path.join(path.dirname(lg_path), path.basename(lg_path).toUpperCase());
         await expect(database.get_all_meta(alternate_case)).rejects.toMatchObject({
           code: "runtime.cancelled",
         });

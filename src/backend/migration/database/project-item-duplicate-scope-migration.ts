@@ -12,6 +12,8 @@ import {
 } from "../../database/item-duplicate-scope";
 import { row_number, row_text } from "../migration-row";
 
+export const ITEM_DUPLICATE_SCOPE_MIGRATION_ID = "project-item-duplicate-scope";
+
 /**
  * 迁移背景：
  * 写入范围需要按真实重复身份在事务内读取目标及同组协调成员。逐条记录完整重复键会扩大项目文件，

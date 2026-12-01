@@ -1,4 +1,4 @@
-import type { ItemNameField, ItemStatus } from "../../domain/item";
+import { type ItemNameField, type ItemStatus } from "../../domain/item";
 import { read_optional_item_name_text } from "../item-name";
 
 /** 文件内的重复关系由正文和翻译实际使用的角色名共同决定。 */

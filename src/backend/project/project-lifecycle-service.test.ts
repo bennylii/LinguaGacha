@@ -13,24 +13,43 @@ import { ProjectSessionState } from "./project-session-state";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ProjectDataSnapshot } from "./project-data-reader";
+import { pathToFileURL } from "node:url";
+import {
+  build_section_revisions_from_meta,
+  ProjectDataReader,
+  type ProjectDataSnapshot,
+} from "./project-data-reader";
 type CacheLifecycleCall = { projectPath: string; snapshot?: ProjectDataSnapshot };
 type CacheLifecycleHandler = (call: CacheLifecycleCall) => void;
 import { DatabaseSync } from "node:sqlite";
 import { ProjectDatabase } from "../database/database-operations";
+import { CacheManager } from "../cache/cache-manager";
+import { ComputeWorkerClient } from "../worker/compute-worker-client";
+import {
+  ITEM_DUPLICATE_SCOPE_HASH_INDEX,
+  ITEM_DUPLICATE_SCOPE_TABLE,
+} from "../database/item-duplicate-scope";
+import { PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY } from "../migration/database-migrations";
+import { ITEM_DUPLICATE_SCOPE_MIGRATION_ID } from "../migration/database/project-item-duplicate-scope-migration";
 import type { MutableJsonRecord } from "../../domain/json";
 import type { LogManager } from "../log/log-manager";
 import type { AppSettingService } from "../app/app-setting-service";
 import { AppPathService } from "../app/app-path-service";
+import { InstanceRegistryService } from "../app/instance-registry-service";
+import { TRANSLATION_PROMPT } from "../../domain/prompt";
+import {
+  read_item_status_counts_with_db,
+  read_project_status_counts_snapshot,
+} from "../database/project-status-counts";
 import { ProjectLifecycleService } from "./project-lifecycle-service";
+import { ProjectSummaryService } from "./project-summary-service";
+import { ITEM_DUPLICATE_COORDINATION_ITEMS_REVISION_META_KEY } from "./project-open-coordination";
 import { ProjectContentService } from "./project-content-service";
 import { adapt_project_change } from "./project-write-event-adapter";
 import { RuntimeOperationGate } from "../runtime-operation-gate";
 import { ProjectWriteStore } from "./project-write-store";
 import { create_item } from "../../domain/item";
-import { CacheManager } from "../cache/cache-manager";
-import { ComputeWorkerClient } from "../worker/compute-worker-client";
-import { ProjectDataReader } from "./project-data-reader";
+import { JsonTool } from "../../shared/utils/json-tool";
 import {
   DEFAULT_PROJECT_LANGUAGE_SETTINGS,
   type ProjectLanguageSettings,
@@ -295,7 +314,7 @@ describe("ProjectLifecycleService", () => {
     }
   });
 
-  it("新建复用预过滤条目，重开读取数据库且安装一致快照", async () => {
+  it("新建复用预过滤条目，重开不读条目并安装一致快照", async () => {
     const root = create_temp_dir();
     const project_path = path.join(root, "current.lg");
     const source = write_file(path.join(root, "source.txt"), "こんにちは\nこんにちは");
@@ -325,6 +344,10 @@ describe("ProjectLifecycleService", () => {
     });
     try {
       const reads = vi.spyOn(ProjectDatabaseAccess.prototype, "get_all_items");
+      const coordination_reads = vi.spyOn(
+        ProjectDatabaseAccess.prototype,
+        "get_duplicate_coordination_items",
+      );
       await service.create_project_commit({
         path: project_path,
         source_paths: [source, trans, exe],
@@ -341,8 +364,11 @@ describe("ProjectLifecycleService", () => {
       expect(snapshots[0]!.item_count).toBe(await database.get_item_count(project_path));
       expect(snapshots[0]!.item_count).toBeGreaterThan(0);
       reads.mockClear();
+      coordination_reads.mockClear();
       await service.load_project({ path: project_path });
-      expect(reads).toHaveBeenCalledTimes(1);
+      // 设置已一致且无内容迁移时，重开既不需要全量条目，也不需要协调成员。
+      expect(reads).not.toHaveBeenCalled();
+      expect(coordination_reads).not.toHaveBeenCalled();
       expect(snapshots).toHaveLength(2);
       const { meta: first_meta, ...created } = snapshots[0]!;
       const { meta: second_meta, ...loaded } = snapshots[1]!;
@@ -594,6 +620,281 @@ describe("ProjectLifecycleService", () => {
       expect(items.slice(2, 4).map((item) => item.dst)).toEqual(["保留甲", "保留乙"]);
       await service.load_project({ path: project_path });
       expect(await database.get_all_items(project_path)).toEqual(items);
+    } finally {
+      await database.close();
+    }
+  });
+
+  it("打开协调按项目解析器读取 BOM、重复键与深嵌套锚点", async () => {
+    const project_path = path.join(create_temp_dir(), "parser-anchors.lg");
+    const database = new ProjectDatabase("1.0.0");
+    let deep_extra: unknown = "deep";
+    for (let depth = 0; depth < 1_024; depth += 1) deep_extra = [deep_extra];
+    try {
+      await database.create_project(project_path, "parser-anchors", (writer) => {
+        writer.set_meta(project_path, "skip_duplicate_source_text_enable", true);
+        writer.set_meta(project_path, "mtool_optimizer_enable", true);
+        writer.set_items(project_path, [
+          create_item({ id: 1, src: "同文", file_path: "a.txt", status: "NONE" }),
+          create_item({ id: 2, src: "同文", file_path: "a.txt", status: "PROCESSED" }),
+          create_item({ id: 3, src: "另文", file_path: "a.txt", status: "PROCESSED" }),
+          create_item({ id: 4, src: "另文", file_path: "a.txt", status: "NONE" }),
+          create_item({ id: 5, src: "再文", file_path: "a.txt", status: "NONE" }),
+          create_item({ id: 6, src: "再文", file_path: "a.txt", status: "PROCESSED" }),
+        ]);
+      });
+      await database.close_project(project_path);
+      {
+        using raw = new DatabaseSync(project_path);
+        const read_data = (id: number): Record<string, unknown> =>
+          JSON.parse(
+            String(raw.prepare("SELECT data FROM items WHERE id = ?").get(id)!["data"]),
+          ) as Record<string, unknown>;
+        const write_data = (id: number, data: string): void => {
+          raw.prepare("UPDATE items SET data = ? WHERE id = ?").run(data, id);
+        };
+        // SQLite JSON 不认 BOM、按首键取值且拒绝深嵌套；三种锚点都必须按项目解析器参与协调。
+        write_data(2, JsonTool.stringifyStrict({ ...read_data(2), extra_field: deep_extra }));
+        write_data(3, `\uFEFF${JSON.stringify(read_data(3))}`);
+        write_data(
+          6,
+          JSON.stringify({ ...read_data(6), status: "EXCLUDED" }).replace(
+            '"status":"EXCLUDED"',
+            '"status":"EXCLUDED","status":"PROCESSED"',
+          ),
+        );
+      }
+
+      const service = create_service({
+        database,
+        config: { mtool_optimizer_enable: true, skip_duplicate_source_text_enable: true },
+      });
+      await service.load_project({ path: project_path });
+
+      expect((await database.get_all_items(project_path)).map((item) => item.status)).toEqual([
+        "DUPLICATED",
+        "PROCESSED",
+        "PROCESSED",
+        "DUPLICATED",
+        "DUPLICATED",
+        "PROCESSED",
+      ]);
+      expect(read_scope_item_ids(project_path)).toEqual([
+        { item_id: 1 },
+        { item_id: 2 },
+        { item_id: 3 },
+        { item_id: 4 },
+        { item_id: 5 },
+        { item_id: 6 },
+      ]);
+      expect(
+        (
+          await database.read(project_path, (reader) =>
+            reader.read_item_write_scope(project_path, [1]),
+          )
+        ).map((item) => item["id"]),
+      ).toEqual([1, 2]);
+      expect(await database.get_all_meta(project_path)).toMatchObject({
+        [ITEM_DUPLICATE_COORDINATION_ITEMS_REVISION_META_KEY]: 0,
+      });
+    } finally {
+      await database.close();
+    }
+  });
+
+  it("打开旧工程在事务内补建重复范围表并补记完成标记", async () => {
+    const project_path = path.join(create_temp_dir(), "legacy-scope.lg");
+    const database = new ProjectDatabase("1.0.0");
+    try {
+      await database.create_project(project_path, "legacy-scope", (writer) => {
+        writer.set_meta(project_path, "skip_duplicate_source_text_enable", true);
+        writer.set_meta(project_path, "mtool_optimizer_enable", true);
+        writer.set_items(project_path, [
+          create_item({ id: 1, src: "甲", file_path: "a.txt", status: "PROCESSED" }),
+          create_item({ id: 2, src: "乙", file_path: "a.txt", status: "NONE" }),
+          create_item({ id: 3, src: "丙", file_path: "a.txt", status: "EXCLUDED" }),
+        ]);
+      });
+      await database.close_project(project_path);
+
+      const service = create_service({
+        database,
+        config: { mtool_optimizer_enable: true, skip_duplicate_source_text_enable: true },
+      });
+      // 第一次打开收口打开期内容迁移，后续打开不再读取协调条目。
+      await service.load_project({ path: project_path });
+      await database.close_project(project_path);
+
+      // 模拟旧工程：范围表为空且没有迁移完成标记。
+      const legacy = new DatabaseSync(project_path);
+      try {
+        legacy.prepare(`DELETE FROM ${ITEM_DUPLICATE_SCOPE_TABLE}`).run();
+        const applied = JSON.parse(
+          String(
+            legacy
+              .prepare("SELECT value FROM meta WHERE key = ?")
+              .get(PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY)?.["value"],
+          ),
+        ) as string[];
+        legacy
+          .prepare("UPDATE meta SET value = ? WHERE key = ?")
+          .run(
+            JSON.stringify(applied.filter((id) => id !== ITEM_DUPLICATE_SCOPE_MIGRATION_ID)),
+            PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY,
+          );
+      } finally {
+        legacy.close();
+      }
+
+      const eager_scope_reads = vi.spyOn(
+        ProjectDatabaseAccess.prototype,
+        "get_item_duplicate_scope_entries",
+      );
+      const coordination_reads = vi.spyOn(
+        ProjectDatabaseAccess.prototype,
+        "get_duplicate_coordination_items",
+      );
+      await service.load_project({ path: project_path });
+      expect(eager_scope_reads).not.toHaveBeenCalled();
+      expect(coordination_reads).not.toHaveBeenCalled();
+      await database.close_project(project_path);
+
+      const reopened = new DatabaseSync(project_path, { readOnly: true });
+      try {
+        expect(
+          reopened
+            .prepare(`SELECT item_id FROM ${ITEM_DUPLICATE_SCOPE_TABLE} ORDER BY item_id`)
+            .all(),
+        ).toEqual([{ item_id: 1 }, { item_id: 2 }]);
+        expect(
+          reopened
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
+            .get(ITEM_DUPLICATE_SCOPE_HASH_INDEX),
+        ).toBeDefined();
+        expect(
+          JSON.parse(
+            String(
+              reopened
+                .prepare("SELECT value FROM meta WHERE key = ?")
+                .get(PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY)?.["value"],
+            ),
+          ),
+        ).toContain(ITEM_DUPLICATE_SCOPE_MIGRATION_ID);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      await database.close();
+    }
+  });
+
+  it("旧版跨文件重复状态在 loaded 前按同文件规则恢复", async () => {
+    const project_path = path.join(create_temp_dir(), "legacy-cross-file.lg");
+    const database = new ProjectDatabase("1.0.0");
+    try {
+      await create_legacy_cross_file_project(database, project_path);
+      const coordination_reads = vi.spyOn(
+        ProjectDatabaseAccess.prototype,
+        "get_duplicate_coordination_items",
+      );
+      const service = create_service({ database });
+
+      await service.load_project({ path: project_path });
+
+      expect(coordination_reads).toHaveBeenCalledTimes(1);
+      expect((await database.get_all_items(project_path)).map((item) => item.status)).toEqual([
+        "PROCESSED",
+        "NONE",
+      ]);
+      expect(await database.get_all_meta(project_path)).toMatchObject({
+        translation_extras: { total_line: 2, processed_line: 1, line: 1 },
+        [ITEM_DUPLICATE_COORDINATION_ITEMS_REVISION_META_KEY]: 0,
+      });
+      expect(await read_scope_item_ids(project_path)).toEqual([{ item_id: 1 }, { item_id: 2 }]);
+
+      coordination_reads.mockClear();
+      await database.close_project(project_path);
+      await service.load_project({ path: project_path });
+      expect(coordination_reads).not.toHaveBeenCalled();
+      expect((await database.get_all_items(project_path)).map((item) => item.status)).toEqual([
+        "PROCESSED",
+        "NONE",
+      ]);
+    } finally {
+      await database.close();
+    }
+  });
+
+  it("打开协调遇坏载荷失败时不提交标记或状态", async () => {
+    const project_path = path.join(create_temp_dir(), "legacy-corrupt.lg");
+    const database = new ProjectDatabase("1.0.0");
+    const session_state = create_session_state();
+    try {
+      await create_legacy_cross_file_project(database, project_path);
+      const raw = new DatabaseSync(project_path);
+      try {
+        raw.prepare("INSERT INTO items (id, data) VALUES (?, ?)").run(3, "{broken");
+      } finally {
+        raw.close();
+      }
+      const service = create_service({ database, session_state });
+
+      await expect(service.load_project({ path: project_path })).rejects.toMatchObject({
+        code: "file.invalid_structure",
+      });
+      expect(session_state.snapshot()).toEqual({ loaded: false, projectPath: "" });
+      // 坏行保留原文；只核对未损坏条目没有被协调改写。
+      const persisted = new DatabaseSync(project_path, { readOnly: true });
+      try {
+        const rows = persisted
+          .prepare("SELECT id, data FROM items WHERE id IN (1, 2) ORDER BY id")
+          .all()
+          .map((row) => JSON.parse(String(row["data"])) as { status?: string });
+        expect(rows.map((row) => row.status)).toEqual(["PROCESSED", "DUPLICATED"]);
+      } finally {
+        persisted.close();
+      }
+      expect(await database.get_all_meta(project_path)).not.toHaveProperty(
+        ITEM_DUPLICATE_COORDINATION_ITEMS_REVISION_META_KEY,
+      );
+      // 失败事务没有改写既有范围表，也没有把损坏行纳入成员。
+      expect(await read_scope_item_ids(project_path)).toEqual([{ item_id: 1 }, { item_id: 2 }]);
+    } finally {
+      await database.close();
+    }
+  });
+
+  it("旧版跨文件协调写入失败时回滚标记与状态", async () => {
+    const project_path = path.join(create_temp_dir(), "legacy-cross-file-rollback.lg");
+    const database = new ProjectDatabase("1.0.0");
+    const session_state = create_session_state();
+    try {
+      await create_legacy_cross_file_project(database, project_path);
+      const write = vi
+        .spyOn(ProjectDatabaseAccess.prototype, "patch_item_translation_fields")
+        .mockImplementationOnce(() => {
+          throw new Error("coordination failed");
+        });
+      const service = create_service({ database, session_state });
+
+      await expect(service.load_project({ path: project_path })).rejects.toThrow(
+        "coordination failed",
+      );
+      expect(session_state.snapshot()).toEqual({ loaded: false, projectPath: "" });
+      expect((await database.get_all_items(project_path)).map((item) => item.status)).toEqual([
+        "PROCESSED",
+        "DUPLICATED",
+      ]);
+      expect(await database.get_all_meta(project_path)).not.toHaveProperty(
+        ITEM_DUPLICATE_COORDINATION_ITEMS_REVISION_META_KEY,
+      );
+      write.mockRestore();
+
+      await service.load_project({ path: project_path });
+      expect((await database.get_all_items(project_path)).map((item) => item.status)).toEqual([
+        "PROCESSED",
+        "NONE",
+      ]);
     } finally {
       await database.close();
     }
@@ -1295,7 +1596,7 @@ describe("ProjectLifecycleService", () => {
     }
   });
 
-  it("unload 确认数据库回写后才清空缓存和会话", async () => {
+  it("unload 在数据库收尾后才清理缓存和公开会话", async () => {
     const calls: string[] = [];
     const project_path = "E:/Project/demo.lg";
     const database = create_database({ calls });
@@ -1456,13 +1757,165 @@ describe("ProjectLifecycleService", () => {
     },
   );
 
+  it.each(["unload", "switch"] as const)(
+    "%s 等统计释放和 WAL 收尾后才撤下工程，届时仅复制主文件也能重开",
+    async (operation) => {
+      const { database, session_state, a, b, root, registry, observer } =
+        await create_release_fixture();
+      const scan_started = Promise.withResolvers<void>();
+      const finish_scan = Promise.withResolvers<void>();
+      const release_started = Promise.withResolvers<void>();
+      const checkpoint_started = Promise.withResolvers<void>();
+      const finish_checkpoint = Promise.withResolvers<void>();
+      const close_project = database.close_project.bind(database);
+      vi.spyOn(database, "close_project").mockImplementation(async (project) => {
+        checkpoint_started.resolve();
+        await finish_checkpoint.promise;
+        await close_project(project);
+      });
+      const scans: string[] = [];
+      const summary = new ProjectSummaryService(session_state, database, {
+        async read(project) {
+          scans.push(project);
+          if (scans.length !== 1) return read_project_status_counts_snapshot(project);
+          // 用生产聚合 SQL 和真实只读事务持住保存前的 WAL 快照；只控制结算时点。
+          using reader = new DatabaseSync(project, { readOnly: true });
+          reader.exec("BEGIN");
+          const access = new ProjectDatabaseAccess(project, reader);
+          const revision = build_section_revisions_from_meta(access.get_all_meta(project)).items;
+          const counts = [...read_item_status_counts_with_db(reader)];
+          scan_started.resolve();
+          await finish_scan.promise;
+          reader.exec("COMMIT");
+          return { revision, counts };
+        },
+      });
+      const lifecycle = create_service({
+        database,
+        session_state,
+        async release_project_resources() {
+          release_started.resolve();
+          await summary.release_project_resources();
+        },
+      });
+      let scan: Promise<unknown> | undefined;
+      let release: Promise<unknown> | undefined;
+      try {
+        await lifecycle.load_project({ path: a });
+        scan = summary.read();
+        void scan.catch(() => undefined);
+        await Promise.race([scan_started.promise, scan]);
+        await save_release_prompt(database, a);
+        expect(fs.statSync(`${a}-wal`).size).toBeGreaterThan(0);
+        expect(read_main_file_copy(a, path.join(root, "before.lg"))).toEqual({
+          text: null,
+          prompts: undefined,
+          integrity: "ok",
+        });
+
+        release =
+          operation === "unload" ? lifecycle.unload_project() : lifecycle.load_project({ path: b });
+        void release.catch(() => undefined);
+        await Promise.race([release_started.promise, release]);
+        expect(await observer.find_project_owner(a)).toMatchObject({ pid: 12345 });
+        expect(database.close_project).not.toHaveBeenCalled();
+        const late = summary.read_translation_stats().then(
+          () => "unexpected success",
+          (error: unknown) => error,
+        );
+        finish_scan.resolve();
+        await Promise.race([checkpoint_started.promise, release]);
+        expect(await observer.find_project_owner(a)).toMatchObject({ pid: 12345 });
+        expect(await observer.find_project_owner(b)).toBeNull();
+        expect(await late).toMatchObject({ code: "runtime.cancelled" });
+        expect(scans).toEqual([a]);
+
+        // 订阅者通过真实注册文件看到撤下，然后只复制主文件；不必等卸载调用返回。
+        let copy: ReturnType<typeof read_main_file_copy> | undefined;
+        session_state.subscribe_change(async (change) => {
+          if (change.projectPath !== a && copy === undefined) {
+            expect(await observer.find_project_owner(a)).toBeNull();
+            expect(fs.existsSync(`${a}-wal`)).toBe(false);
+            expect(fs.existsSync(`${a}-shm`)).toBe(false);
+            copy = read_main_file_copy(a, path.join(root, "released.lg"));
+          }
+        });
+        finish_checkpoint.resolve();
+        await release;
+        await expect(scan).rejects.toMatchObject({ code: "runtime.cancelled" });
+        expect(copy).toEqual({ text: "已保存提示词", prompts: 1, integrity: "ok" });
+        if (operation === "switch") {
+          expect(await observer.find_project_owner(b)).toMatchObject({ pid: 12345 });
+          expect(await summary.read()).toMatchObject({
+            projectPath: b,
+            snapshot: { entries: [{ rel_path: "b.txt" }] },
+          });
+        }
+      } finally {
+        finish_scan.resolve();
+        finish_checkpoint.resolve();
+        await Promise.allSettled([scan, release]);
+        vi.mocked(database.close_project).mockRestore();
+        await summary.dispose();
+        await registry.stop();
+        await database.close();
+      }
+    },
+  );
+
+  it.each(["unload", "switch"] as const)(
+    "%s 的真实 WAL busy 不撤下 A，B 已提交时保留恢复错误",
+    async (operation) => {
+      const { database, session_state, a, b, root, registry, observer } =
+        await create_release_fixture();
+      const summary = new ProjectSummaryService(session_state, database, {
+        read: async (project) => read_project_status_counts_snapshot(project),
+      });
+      const lifecycle = create_service({
+        database,
+        session_state,
+        release_project_resources: () => summary.release_project_resources(),
+      });
+      try {
+        await lifecycle.load_project({ path: a });
+        {
+          using holder = new DatabaseSync(a, { readOnly: true });
+          holder.exec("BEGIN");
+          read_item_status_counts_with_db(holder);
+          await save_release_prompt(database, a);
+          const busy = { code: "database.busy" };
+          if (operation === "unload") {
+            await expect(lifecycle.unload_project()).rejects.toMatchObject(busy);
+          } else {
+            await expect(lifecycle.load_project({ path: b })).rejects.toMatchObject({
+              code: "data.committed_sync_failed",
+              cause: busy,
+              public_details: { committed: true, action: "reload_project" },
+            });
+            expect((await database.get_all_meta(b)).updated_at).not.toBe("before");
+          }
+          expect(await observer.find_project_owner(a)).toMatchObject({ pid: 12345 });
+          expect(await observer.find_project_owner(b)).toBeNull();
+          holder.exec("COMMIT");
+        }
+        expect((await summary.read()).projectPath).toBe(a);
+        await lifecycle.unload_project();
+        expect(read_main_file_copy(a, path.join(root, "retry.lg"))).toEqual({
+          text: "已保存提示词",
+          prompts: 1,
+          integrity: "ok",
+        });
+      } finally {
+        await summary.dispose();
+        await registry.stop();
+        await database.close();
+      }
+    },
+    15_000,
+  );
+
   it("关闭后发布窗口内阻断并发数据库读取，不残留 WAL 副文件", async () => {
-    const root = create_temp_dir();
-    const a = path.join(root, "a.lg");
-    const database = new ProjectDatabase("1.0.0");
-    const worker = new ComputeWorkerClient({ execution: { kind: "in_process" } });
-    const cache = new CacheManager({ database, logManager: null, workerClient: worker });
-    const session_state = create_session_state();
+    const { a, database, session_state, registry } = await create_release_fixture();
     const publish_entered = Promise.withResolvers<void>();
     const release_publish = Promise.withResolvers<void>();
     const unsubscribe = session_state.subscribe_change(async (change) => {
@@ -1470,15 +1923,12 @@ describe("ProjectLifecycleService", () => {
       publish_entered.resolve();
       await release_publish.promise;
     });
-    const service = create_service({ database, session_state, cache });
+    const lifecycle = create_service({ database, session_state });
     let unloading: Promise<unknown> | null = null;
     try {
-      await database.create_project(a, "a.txt", (writer) => {
-        writer.add_asset(a, "a.txt", Buffer.from("a"), "TXT", null);
-      });
-      await service.load_project({ path: a });
-      await database.transaction(a, (writer) => writer.set_meta(a, "probe", "wal"));
-      unloading = service.unload_project();
+      await lifecycle.load_project({ path: a });
+      await save_release_prompt(database, a);
+      unloading = lifecycle.unload_project();
       await publish_entered.promise;
 
       await expect(database.get_all_meta(a)).rejects.toMatchObject({
@@ -1498,39 +1948,118 @@ describe("ProjectLifecycleService", () => {
       release_publish.resolve();
       await unloading?.catch(() => undefined);
       unsubscribe();
-      await cache.dispose();
-      await worker.dispose();
+      await registry.stop();
+      await database.close();
+    }
+  });
+
+  it("切换工程发布失败时先解除存储层屏障再恢复旧工程快照", async () => {
+    const { a, b, database, session_state, registry } = await create_release_fixture();
+    let fail_b_publish = true;
+    const unsubscribe = session_state.subscribe_change((change) => {
+      if (change.projectPath === b && fail_b_publish) {
+        fail_b_publish = false;
+        throw new Error("publish_b_failed");
+      }
+    });
+    const lifecycle = create_service({ database, session_state });
+    try {
+      await lifecycle.load_project({ path: a });
+      await expect(lifecycle.load_project({ path: b })).rejects.toMatchObject({
+        code: "data.committed_sync_failed",
+        public_details: { committed: true, action: "reload_project" },
+      });
+      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a });
+      // 恢复读取能完成，说明发布失败时已解除存储层屏障。
+      expect((await database.get_all_meta(a)).name).toBe("a.txt");
+
+      await lifecycle.load_project({ path: b });
+      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: b });
+
+      await lifecycle.unload_project();
+      expect(session_state.snapshot()).toEqual({ loaded: false, projectPath: "" });
+    } finally {
+      unsubscribe();
+      await registry.stop();
       await database.close();
     }
   });
 
   it("入口路径含首尾空白时与会话及缓存身份一致，卸载后缓存清空", async () => {
-    const root = create_temp_dir();
-    const a = path.join(root, "a.lg");
-    const database = new ProjectDatabase("1.0.0");
-    const worker = new ComputeWorkerClient({ execution: { kind: "in_process" } });
-    const cache = new CacheManager({ database, logManager: null, workerClient: worker });
-    const session_state = create_session_state();
-    const service = create_service({ database, session_state, cache });
+    const { a, database, session_state, registry } = await create_release_fixture();
+    const cache = new CacheManager({
+      database,
+      logManager: null,
+      workerClient: new ComputeWorkerClient({ execution: { kind: "in_process" } }),
+    });
+    const lifecycle = create_service({ database, session_state, cache });
     try {
-      await database.create_project(a, "a.txt", (writer) => {
-        writer.add_asset(a, "a.txt", Buffer.from("a"), "TXT", null);
-      });
-      const loaded = await service.load_project({ path: `  ${a}  ` });
+      const loaded = await lifecycle.load_project({ path: `  ${a}  ` });
       expect(loaded.project).toMatchObject({ path: a, loaded: true });
       expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a });
       expect(cache.snapshot()).toMatchObject({ projectPath: a, freshness: "fresh" });
 
-      await service.unload_project();
+      await lifecycle.unload_project();
       expect(cache.snapshot()).toMatchObject({ projectPath: "", freshness: "empty" });
       expect(session_state.snapshot()).toEqual({ loaded: false, projectPath: "" });
       for (const suffix of ["-wal", "-shm"]) expect(fs.existsSync(a + suffix)).toBe(false);
     } finally {
       await cache.dispose();
-      await worker.dispose();
+      await registry.stop();
       await database.close();
     }
   });
+
+  async function create_release_fixture() {
+    const root = create_temp_dir();
+    const a = path.join(root, "a.lg");
+    const b = path.join(root, "b.lg");
+    const database = new ProjectDatabase("1.0.0");
+    for (const [project, asset] of [
+      [a, "a.txt"],
+      [b, "b.txt"],
+    ] as const) {
+      await database.create_project(project, asset, (writer) => {
+        writer.add_asset(project, asset, Buffer.from(asset), "TXT", null);
+        writer.set_meta(project, "updated_at", "before");
+      });
+    }
+    const session_state = new ProjectSessionState();
+    const options = {
+      paths: { get_user_data_path: (name: string) => path.join(root, name) },
+      session_state,
+      app_version: "1.0.0",
+    };
+    const registry = new InstanceRegistryService({ ...options, pid: 12345 });
+    const observer = new InstanceRegistryService({ ...options, pid: 12346 });
+    await registry.start("http://127.0.0.1:12345");
+    return { root, a, b, database, session_state, registry, observer };
+  }
+
+  function save_release_prompt(database: ProjectDatabase, project: string) {
+    return new ProjectWriteStore(database, () => undefined, null).save_prompt({
+      projectPath: project,
+      expectedSectionRevisions: { prompts: 0 },
+      promptRuleType: TRANSLATION_PROMPT.database_type,
+      text: "已保存提示词",
+      revisionKey: TRANSLATION_PROMPT.revision_meta_key,
+    });
+  }
+
+  function read_main_file_copy(source: string, copy: string) {
+    fs.copyFileSync(source, copy);
+    for (const suffix of ["-wal", "-shm"]) expect(fs.existsSync(copy + suffix)).toBe(false);
+    // 只读打开 WAL 模式的单文件可能创建空副文件；使用 immutable 并禁止加载源库的 WAL。
+    const url = pathToFileURL(copy);
+    url.searchParams.set("immutable", "1");
+    using reader = new DatabaseSync(url, { readOnly: true });
+    const access = new ProjectDatabaseAccess(copy, reader);
+    return {
+      text: access.get_rule_text(copy, TRANSLATION_PROMPT.database_type),
+      prompts: access.get_all_meta(copy)[TRANSLATION_PROMPT.revision_meta_key],
+      integrity: reader.prepare("PRAGMA integrity_check").get()?.integrity_check,
+    };
+  }
 
   // 每个用例独占临时目录，隔离工程和来源文件。
   function create_temp_dir(): string {
@@ -1547,6 +2076,39 @@ describe("ProjectLifecycleService", () => {
   }
 
   // 服务工厂保留真实 AppPathService，只替换数据库、设置、日志与事件边界。
+  /** 构造旧版跨文件去重工程：设置已对齐、无内容迁移，只缺协调结果。 */
+  async function create_legacy_cross_file_project(
+    database: ProjectDatabase,
+    project_path: string,
+  ): Promise<void> {
+    await database.create_project(project_path, "legacy-cross-file", (writer) => {
+      writer.upsert_meta_entries(project_path, {
+        mtool_optimizer_enable: true,
+        skip_duplicate_source_text_enable: true,
+        text_preserve_mode: "smart",
+        glossary_enable: true,
+        translation_prompt_legacy_migrated: true,
+        "migration.asset_file_type_complete": true,
+      });
+      writer.set_items(project_path, [
+        create_item({ id: 1, src: "同文", file_path: "a.txt", status: "PROCESSED" }),
+        create_item({ id: 2, src: "同文", file_path: "b.txt", status: "DUPLICATED" }),
+      ]);
+    });
+    await database.close_project(project_path);
+  }
+
+  function read_scope_item_ids(project_path: string): Array<{ item_id: number }> {
+    const database = new DatabaseSync(project_path, { readOnly: true });
+    try {
+      return database
+        .prepare(`SELECT item_id FROM ${ITEM_DUPLICATE_SCOPE_TABLE} ORDER BY item_id`)
+        .all() as Array<{ item_id: number }>;
+    } finally {
+      database.close();
+    }
+  }
+
   function create_service(options: {
     app_root?: string;
     database: ProjectDatabase;
@@ -1560,6 +2122,7 @@ describe("ProjectLifecycleService", () => {
     cache?: ConstructorParameters<typeof ProjectLifecycleService>[7];
     task_busy?: boolean;
     remote_import?: RemoteNovelImportPort;
+    release_project_resources?: (project_path: string) => Promise<void>;
   }): ProjectLifecycleService {
     const app_root = options.app_root ?? create_temp_dir();
     const project_event_handler = options.project_event_handler ?? vi.fn();
@@ -1581,14 +2144,15 @@ describe("ProjectLifecycleService", () => {
           return project_event_handler({ projectPath, snapshot });
         },
         clearProject: (projectPath) => project_event_handler({ projectPath: projectPath ?? "" }),
-        languages: { readBlock: () => languages } as never,
         pauseProjectReads: async () => () => {},
+        languages: { readBlock: () => languages } as never,
       },
       new ProjectWriteStore(options.database, () => undefined, null),
       create_pdf_execution(),
       undefined,
       undefined,
       options.remote_import,
+      options.release_project_resources,
     );
   }
 
@@ -1615,12 +2179,13 @@ describe("ProjectLifecycleService", () => {
     });
     return {
       read_project_preview,
-      prepare: async () => {},
+      prepare: async () => ({ duplicate_scope_migration_pending: false }),
       async read<T>(_path: string, callback: (reader: ProjectDatabaseAccess) => T): Promise<T> {
         return callback(this as unknown as ProjectDatabaseAccess);
       },
       get_all_meta: vi.fn(() => options.meta ?? {}),
       get_all_items: vi.fn(() => options.items ?? []),
+      get_duplicate_coordination_items: vi.fn(() => options.items ?? []),
       get_item_count: vi.fn(() => (options.items ?? []).length),
       get_rules: vi.fn(() => []),
       read_pdf_summaries: vi.fn(() => ({})),

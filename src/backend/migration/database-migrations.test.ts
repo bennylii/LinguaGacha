@@ -8,9 +8,11 @@ import {
 } from "../database/item-duplicate-scope";
 import type { DatabaseWritebackMigration } from "./migration-types";
 import {
+  mark_project_writeback_migration_applied,
   run_project_database_migrations,
   PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY,
 } from "./database-migrations";
+import { ITEM_DUPLICATE_SCOPE_MIGRATION_ID } from "./database/project-item-duplicate-scope-migration";
 /** 按持久化 JSON 读取迁移完成标记。 */
 function read_meta(db: DatabaseSync, key: string): unknown {
   const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(key);
@@ -31,6 +33,32 @@ it("schema 幂等创建重复范围表和哈希索引", () => {
   expect(read_schema_names()).toEqual(expected);
   run_project_database_migrations(db, "1.0.0", []);
   expect(read_schema_names()).toEqual(expected);
+});
+
+it("打开流程可延迟重复范围回填并由调用方补记完成", () => {
+  using db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, data TEXT NOT NULL)");
+  db.prepare("INSERT INTO items VALUES (1, ?)").run(
+    JSON.stringify({ src: "正文", file_path: "a.txt", status: "NONE" }),
+  );
+  expect(
+    run_project_database_migrations(db, "1.0.0", undefined, {
+      defer_duplicate_scope_migration: true,
+    }),
+  ).toEqual({ duplicate_scope_migration_pending: true });
+  expect(read_meta(db, PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY)).not.toContain(
+    ITEM_DUPLICATE_SCOPE_MIGRATION_ID,
+  );
+
+  mark_project_writeback_migration_applied(db, ITEM_DUPLICATE_SCOPE_MIGRATION_ID);
+  expect(read_meta(db, PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY)).toContain(
+    ITEM_DUPLICATE_SCOPE_MIGRATION_ID,
+  );
+  expect(
+    run_project_database_migrations(db, "1.0.0", undefined, {
+      defer_duplicate_scope_migration: true,
+    }),
+  ).toEqual({ duplicate_scope_migration_pending: false });
 });
 
 it("按顺序建库和写回，失败原子回滚，重试及重复打开保留完成记录", () => {

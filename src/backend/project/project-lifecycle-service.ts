@@ -69,6 +69,10 @@ import {
 import type { RuntimeOperationGate } from "../runtime-operation-gate";
 import type { RemoteNovelImport, RemoteNovelImportPort } from "../remote/novel-source-service";
 import { REMOTE_EPUB_MAP_META_KEY, REMOTE_SOURCE_META_KEY } from "../remote/remote-source";
+import {
+  has_current_duplicate_coordination,
+  ITEM_DUPLICATE_COORDINATION_ITEMS_REVISION_META_KEY,
+} from "./project-open-coordination";
 import { ProjectSessionState } from "./project-session-state";
 import type { ProjectWriteStore } from "./project-write-store";
 import {
@@ -84,6 +88,11 @@ type ProjectSettingsAlignment = {
   settings: AppPrefilterSettings;
   changed: Record<AppPrefilterSettingKey, boolean>;
 };
+
+type ProjectLifecycleCache = Pick<
+  CacheManager,
+  "installProject" | "clearProject" | "languages" | "pauseProjectReads"
+>;
 
 type ProjectCloseParticipant = {
   suspend: () => Promise<void>;
@@ -104,10 +113,7 @@ export class ProjectLifecycleService {
 
   private readonly log_manager: LogManager; // 记录生命周期解析失败和诊断，响应体不扩大公开协议
 
-  private readonly cache: Pick<
-    CacheManager,
-    "installProject" | "clearProject" | "languages" | "pauseProjectReads"
-  >;
+  private readonly cache: ProjectLifecycleCache; // 安装已提交事实，失败会阻断 loaded。
 
   private close_participant: ProjectCloseParticipant | null = null; // GUI Agent 会话收尾可能需要最后一次写入。
 
@@ -118,6 +124,8 @@ export class ProjectLifecycleService {
   private readonly default_preset_reader: ProjectDefaultPresetReader; // 隔离默认预设文件读取和非阻断日志
 
   private readonly remote_import: RemoteNovelImportPort | null; // 小说地址新建时提供下载与暂存；本地工程为 null
+
+  private readonly release_project_resources: (project_path: string) => Promise<void>;
 
   /**
    * 初始化项目生命周期依赖，保持公开路由层只负责装配
@@ -130,12 +138,13 @@ export class ProjectLifecycleService {
     app_setting_service: AppSettingService,
     paths: AppPathService,
     log_manager: LogManager,
-    cache: ProjectLifecycleService["cache"],
+    cache: ProjectLifecycleCache,
     write_store: ProjectWriteStore,
     private readonly pdf_execution: PDFExecution,
     native_fs: NativeFs = default_native_fs,
     private readonly game_prepare_execution?: GamePrepareExecution,
     remote_import?: RemoteNovelImportPort,
+    release_project_resources?: (project_path: string) => Promise<void>,
   ) {
     this.database = database;
     this.runtime_gate = runtime_gate;
@@ -146,6 +155,7 @@ export class ProjectLifecycleService {
     this.write_store = write_store;
     this.native_fs = native_fs;
     this.remote_import = remote_import ?? null;
+    this.release_project_resources = release_project_resources ?? (async () => undefined);
     this.default_preset_reader = new ProjectDefaultPresetReader(
       app_setting_service,
       paths,
@@ -189,7 +199,11 @@ export class ProjectLifecycleService {
     const project_path = this.require_body_string(body, "path");
     let committed = false; // 包含连接释放在内的提交后步骤都只能要求恢复。
     try {
-      await this.database.prepare(project_path, body["confirmed_target_app_version"]);
+      const preparation = await this.database.prepare(
+        project_path,
+        body["confirmed_target_app_version"],
+        { defer_duplicate_scope_migration: true },
+      );
       // 打开期迁移只生成 operation，和 updated_at 一起提交后才暴露 loaded 状态
       const migration_writes = await build_project_open_writes({
         project_path,
@@ -204,9 +218,39 @@ export class ProjectLifecycleService {
         }
         const reader = new ProjectDataReader(writer);
         const snapshot = reader.read_snapshot(project_path);
-        // 打开期重复协调需要完整条目：只在事务内借读一次，结果写回后即丢弃。
-        const items = reader.read_items(project_path);
-        return this.align_open_project_settings(writer, project_path, snapshot, items);
+        const alignment = this.plan_open_project_settings_alignment(snapshot.meta);
+        // 内容迁移、设置对齐或旧版协调标记失效都会改写协调状态；
+        // 只有标记与当前 items revision 相同才证明全部条目已按同文件规则协调。
+        const needs_coordination =
+          alignment !== null ||
+          migration_writes.length > 0 ||
+          !has_current_duplicate_coordination(snapshot.meta, snapshot.section_revisions.items);
+        const items: readonly ProjectItemPublicRecord[] | null = !needs_coordination
+          ? null
+          : alignment !== null
+            ? reader.read_items(project_path)
+            : reader.read_duplicate_coordination_items(project_path);
+        // 延迟的范围表回填复用同一批已解析条目；没有已解析集合时在事务内流式窄读。
+        if (preparation.duplicate_scope_migration_pending) {
+          writer.complete_item_duplicate_scope_migration(project_path, items);
+        }
+        if (items === null) {
+          return { snapshot, alignment: null };
+        }
+        const opened = this.apply_open_project_settings(
+          writer,
+          project_path,
+          snapshot,
+          items,
+          alignment,
+        );
+        // 协调与应用开关对齐在同一打开事务内完成，标记与条目状态一起提交。
+        writer.set_meta(
+          project_path,
+          ITEM_DUPLICATE_COORDINATION_ITEMS_REVISION_META_KEY,
+          snapshot.section_revisions.items,
+        );
+        return opened;
       });
       committed = true;
       const response = await this.activate_project(project_path, opened.snapshot);
@@ -225,15 +269,9 @@ export class ProjectLifecycleService {
   }
 
   /**
-   * 打开事务内对齐应用级预过滤开关，开关一致时只协调迁移后的重复条目。
+   * 打开前只读取项目镜像与应用设置，决定是否需要全量条目参与预过滤对齐。
    */
-  private align_open_project_settings(
-    writer: ProjectDatabaseAccess,
-    project_path: string,
-    snapshot: ProjectDataSnapshot,
-    items: readonly ProjectItemPublicRecord[],
-  ): { snapshot: ProjectDataSnapshot; alignment: ProjectSettingsAlignment | null } {
-    const { meta } = snapshot;
+  private plan_open_project_settings_alignment(meta: JsonRecord): ProjectSettingsAlignment | null {
     const app_settings = read_app_prefilter_settings(this.app_setting_service.read_setting());
     const stored_settings = read_project_prefilter_settings(meta);
     const changed = Object.fromEntries(
@@ -242,7 +280,21 @@ export class ProjectLifecycleService {
         this.is_setting_mirror_missing(meta, key) || stored_settings[key] !== app_settings[key],
       ]),
     ) as Record<AppPrefilterSettingKey, boolean>;
-    if (!Object.values(changed).some(Boolean)) {
+    return Object.values(changed).some(Boolean) ? { settings: app_settings, changed } : null;
+  }
+
+  /**
+   * 打开事务内对齐应用级预过滤开关，开关一致时只协调迁移后的重复条目。
+   */
+  private apply_open_project_settings(
+    writer: ProjectDatabaseAccess,
+    project_path: string,
+    snapshot: ProjectDataSnapshot,
+    items: readonly ProjectItemPublicRecord[],
+    alignment: ProjectSettingsAlignment | null,
+  ): { snapshot: ProjectDataSnapshot; alignment: ProjectSettingsAlignment | null } {
+    const { meta } = snapshot;
+    if (alignment === null) {
       return {
         snapshot: this.coordinate_open_project_duplicates(writer, project_path, snapshot, items),
         alignment: null,
@@ -255,7 +307,7 @@ export class ProjectLifecycleService {
         items: Object.fromEntries(items.map((item) => [String(item.item_id), item])),
       },
       progress: normalize_batch_translation_progress(meta["translation_extras"]),
-      ...this.build_prefilter_input({ ...snapshot.languages, ...app_settings }),
+      ...this.build_prefilter_input({ ...snapshot.languages, ...alignment.settings }),
     });
     const next_items = items.map((item) => output.items[String(item.item_id)] ?? item);
     writer.patch_item_translation_fields(
@@ -265,15 +317,15 @@ export class ProjectLifecycleService {
         .map((item) => ({ item_id: item.item_id, next: item })),
     );
     const meta_entries: MutableJsonRecord = {
-      mtool_optimizer_enable: app_settings.mtool_optimizer_enable,
-      skip_duplicate_source_text_enable: app_settings.skip_duplicate_source_text_enable,
+      mtool_optimizer_enable: alignment.settings.mtool_optimizer_enable,
+      skip_duplicate_source_text_enable: alignment.settings.skip_duplicate_source_text_enable,
       prefilter_config: output.prefilter_config as unknown as JsonValue,
       translation_extras: output.translation_extras as unknown as JsonValue,
     };
     writer.upsert_meta_entries(project_path, meta_entries);
     return {
       snapshot: { ...snapshot, meta: { ...meta, ...meta_entries } },
-      alignment: { settings: app_settings, changed },
+      alignment,
     };
   }
 
@@ -324,8 +376,10 @@ export class ProjectLifecycleService {
         this.native_fs.to_identity_path(previous.projectPath) !==
           this.native_fs.to_identity_path(project_path)
       ) {
-        return await this.finish_project_close(previous.projectPath, publish, () =>
-          this.restore_after_publish_failure(previous.projectPath),
+        return await this.finish_project_close(
+          previous.projectPath,
+          publish,
+          () => this.restore_after_publish_failure(previous.projectPath),
         );
       }
       return await publish();
@@ -470,6 +524,12 @@ export class ProjectLifecycleService {
             }
             // 预过滤条目已分配身份并通过校验，写库只转换持久字段，提交后缓存可复用同一事实。
             snapshot = new ProjectDataReader(writer).read_snapshot(project_path);
+            // 新建预过滤已按同文件规则完成全量协调，记录可复用该事实的 revision。
+            writer.set_meta(
+              project_path,
+              ITEM_DUPLICATE_COORDINATION_ITEMS_REVISION_META_KEY,
+              snapshot.section_revisions.items,
+            );
           },
         );
 
@@ -784,7 +844,8 @@ export class ProjectLifecycleService {
         participant_suspended = true;
         await participant.suspend();
       }
-      // 须在 Agent 收尾写盘完成后再开启存储层屏障，阻止并发读取重开旧库。
+      await this.release_project_resources(project_path);
+      // 须在 Agent 收尾写盘和摘要资源释放后再开启存储层屏障，阻止并发读取重开旧库。
       resume_database_access = this.database.suspend_project_access(project_path);
       await this.database.close_project(project_path);
     } catch (error) {

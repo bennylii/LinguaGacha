@@ -138,6 +138,7 @@ parentPort?.on("message", (message) => {
         planningWorkerEntryUrl: pathToFileURL(worker_path),
         gamePrepareWorkerEntryUrl: new URL("file:///game-prepare-worker-entry.js"),
         computeWorkerEntryUrl: pathToFileURL(worker_path),
+        projectStatusCountsWorkerEntryUrl: new URL("file:///status-counts.js"),
       },
       workerCount: 1,
     });
@@ -215,6 +216,7 @@ parentPort.on("message", (message) => {
         planningWorkerEntryUrl: entry,
         gamePrepareWorkerEntryUrl: new URL("file:///game-prepare-worker-entry.js"),
         computeWorkerEntryUrl: entry,
+        projectStatusCountsWorkerEntryUrl: new URL("file:///status-counts.js"),
       },
     });
     const signals: AbortSignal[] = [];

@@ -51,6 +51,7 @@ import { QualityPromptService } from "../quality/quality-prompt-service";
 import { QualityRuleService } from "../quality/quality-rule-service";
 import { QualityStatisticsService } from "../quality/quality-statistics-service";
 import { ComputeWorkerClient } from "../worker/compute-worker-client";
+import { ProjectStatusCountsWorkerClient } from "../worker/project-status-counts-worker-client";
 import type { BackendWorkerExecution } from "../worker/worker-execution";
 import { NoveliaAuthBridge } from "../remote/novelia-auth-bridge";
 import { NoveliaClient } from "../remote/novelia-client";
@@ -161,6 +162,7 @@ export class BackendServices {
   private readonly game_prepare_worker: GamePrepareWorker;
   private readonly pdf_worker: PDFWorker; // 独立文档计算与取消，随业务根释放
   private readonly compute_worker_client: ComputeWorkerClient; // 缓存的校对与质量统计共享，随业务根释放
+  private readonly project_status_counts_worker: ProjectStatusCountsWorkerClient; // 工作台统计独立线程，避免被校对长作业阻塞
   private readonly task_runtime: BatchTranslationRuntime; // 关闭时先等待任务收束，再释放执行池
   private readonly game_directory_operations: GameDirectoryOperations; // 所有文件服务共用目录占用，独立于模型运行。
   private readonly runtime_gate = new RuntimeOperationGate(); // 执行占用与工程写入共享的唯一门禁
@@ -229,6 +231,9 @@ export class BackendServices {
       options.workspaceRuntimeDirectory,
     );
     this.compute_worker_client = new ComputeWorkerClient({
+      execution: options.workerExecution,
+    });
+    this.project_status_counts_worker = new ProjectStatusCountsWorkerClient({
       execution: options.workerExecution,
     });
     this.cache_manager = new CacheManager({
@@ -330,6 +335,7 @@ export class BackendServices {
     });
 
     this.task_runtime = new BatchTranslationRuntime(session_state, database, this.runtime_gate);
+    let release_project_resources: (project_path: string) => Promise<void> = async () => undefined;
     const lifecycle = new ProjectLifecycleService(
       this.game_directory_operations,
       options.database,
@@ -344,6 +350,7 @@ export class BackendServices {
       undefined,
       this.game_prepare_worker.run,
       remote_sources,
+      (project_path) => release_project_resources(project_path),
     );
     this.work_unit_worker_pool = new TranslationWorkerPool({
       builtinRoot: paths.get_builtin_root(),
@@ -369,6 +376,12 @@ export class BackendServices {
       // 只暴露公开快照，不把 gate 或 lease 交给 API 层。
       getSnapshot: () => ({ runtime: this.runtime_gate.get_snapshot() }),
     };
+    const project_summary = new ProjectSummaryService(
+      session_state,
+      options.database,
+      this.project_status_counts_worker,
+    );
+    release_project_resources = project_summary.release_project_resources.bind(project_summary);
     this.project = {
       lifecycle,
       readManifest: async () => {
@@ -402,7 +415,7 @@ export class BackendServices {
         return manifest;
       },
 
-      summary: new ProjectSummaryService(session_state, options.database),
+      summary: project_summary,
       content: project_content,
       translationTransfer: new ProjectTranslationTransferService(
         options.database,
@@ -557,6 +570,12 @@ export class BackendServices {
     } catch (error) {
       errors.push(error);
     }
+    // 先移除工作台统计订阅并等待其只读连接结算，避免卸载后仍有扫描持有工程文件。
+    try {
+      await this.project.summary.dispose();
+    } catch (error) {
+      errors.push(error);
+    }
     this.proofreading.preview.dispose();
     this.task_stream_unsubscribe?.();
     this.task_stream_unsubscribe = null;
@@ -595,6 +614,7 @@ export class BackendServices {
       this.work_unit_worker_pool.dispose(),
       this.planning_worker_pool.dispose(),
       this.compute_worker_client.dispose(),
+      this.project_status_counts_worker.dispose(),
       this.pdf_worker.dispose(),
       this.game_prepare_worker.dispose(),
     ]);

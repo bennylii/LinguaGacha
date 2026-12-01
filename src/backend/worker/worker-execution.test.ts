@@ -38,6 +38,9 @@ describe("worker-execution", () => {
         path.join(bundle_root, "game-prepare-worker-entry.js"),
       ),
       computeWorkerEntryUrl: pathToFileURL(path.join(bundle_root, "compute-worker-entry.js")),
+      projectStatusCountsWorkerEntryUrl: pathToFileURL(
+        path.join(bundle_root, "project-status-counts-worker-entry.js"),
+      ),
     });
     expect(build_backend_runtime_worker_entry_url_from_desktop_bundle_dir(bundle_root)).toEqual(
       pathToFileURL(path.join(bundle_root, "backend-runtime-worker-entry.js")),

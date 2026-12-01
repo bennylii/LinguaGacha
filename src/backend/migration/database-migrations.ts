@@ -6,7 +6,10 @@ import type { DatabaseWritebackMigration } from "./migration-types";
 import { JsonTool } from "../../shared/utils/json-tool";
 import { row_text } from "./migration-row";
 import { run_project_schema_migration } from "./database/project-schema-migration";
-import { run_project_item_duplicate_scope_migration } from "./database/project-item-duplicate-scope-migration";
+import {
+  ITEM_DUPLICATE_SCOPE_MIGRATION_ID,
+  run_project_item_duplicate_scope_migration,
+} from "./database/project-item-duplicate-scope-migration";
 import { run_project_item_public_contract_migration } from "./database/project-item-public-contract-migration";
 import { run_project_item_stable_metadata_migration } from "./database/project-item-stable-metadata-migration";
 import { run_project_rule_storage_migration } from "./database/project-rule-storage-migration";
@@ -22,25 +25,38 @@ const DATABASE_WRITEBACK_MIGRATIONS: readonly DatabaseWritebackMigration[] = [
   { id: "project-item-public-contract", run: run_project_item_public_contract_migration },
   { id: "asset-file-type", run: run_asset_file_type_migration },
   { id: "renpy-rpy-file-type", run: run_renpy_rpy_file_type_migration },
-  { id: "project-item-duplicate-scope", run: run_project_item_duplicate_scope_migration },
+  { id: ITEM_DUPLICATE_SCOPE_MIGRATION_ID, run: run_project_item_duplicate_scope_migration },
 ];
 export const PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY =
   "applied_writeback_migrations";
 
-/** 创建或打开准备先补结构，再执行逐项原子写回。完成标记与数据在同一事务保存。 */
+export type ProjectDatabaseMigrationResult = Readonly<{
+  duplicate_scope_migration_pending: boolean; // 调用方用已读取条目在打开事务内补建。
+}>;
+
+/**
+ * 创建或打开准备先补结构，再执行逐项原子写回。完成标记与数据在同一事务保存。
+ * 打开流程可延迟重复范围回填，避免先全量解析条目再在打开事务内重复解析一次。
+ */
 export function run_project_database_migrations(
   db: DatabaseSync,
   current_app_version: string,
   writeback_migrations: readonly DatabaseWritebackMigration[] = DATABASE_WRITEBACK_MIGRATIONS,
-): void {
+  options: Readonly<{ defer_duplicate_scope_migration?: boolean }> = {},
+): ProjectDatabaseMigrationResult {
   run_in_transaction(db, () => {
     run_project_schema_migration(db);
     update_project_file_version(db, current_app_version);
   });
   const writeback_ids = writeback_migrations.map(({ id }) => id);
   const applied_ids = read_applied_writeback_migration_ids(db);
+  const defer_duplicate_scope =
+    options.defer_duplicate_scope_migration === true &&
+    writeback_migrations.some(({ id }) => id === ITEM_DUPLICATE_SCOPE_MIGRATION_ID) &&
+    !applied_ids.has(ITEM_DUPLICATE_SCOPE_MIGRATION_ID);
   for (const migration of writeback_migrations) {
     if (applied_ids.has(migration.id)) continue;
+    if (defer_duplicate_scope && migration.id === ITEM_DUPLICATE_SCOPE_MIGRATION_ID) continue;
     run_in_transaction(db, () => {
       migration.run(db);
       update_project_file_version(db, current_app_version);
@@ -48,6 +64,21 @@ export function run_project_database_migrations(
       write_applied_writeback_migration_ids(db, applied_ids, writeback_ids);
     });
   }
+  return { duplicate_scope_migration_pending: defer_duplicate_scope };
+}
+
+/** 延迟迁移在调用方事务内完成后补记，顺序与其他写回迁移一致。 */
+export function mark_project_writeback_migration_applied(
+  db: DatabaseSync,
+  migration_id: string,
+): void {
+  const applied_ids = read_applied_writeback_migration_ids(db);
+  applied_ids.add(migration_id);
+  write_applied_writeback_migration_ids(
+    db,
+    applied_ids,
+    DATABASE_WRITEBACK_MIGRATIONS.map(({ id }) => id),
+  );
 }
 
 /**

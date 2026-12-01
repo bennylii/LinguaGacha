@@ -94,37 +94,21 @@ describe("ProjectSessionState", () => {
     await session_state.mark_loaded("  E:/Project/a.lg  ");
     const session = session_state.require_loaded_project_session();
 
-    expect(
-      session_state.can_read_current_session(`  ${session.projectPath}  `, session.sessionRevision),
-    ).toBe(true);
+    expect(session_state.can_read_current_session(`  ${session.projectPath}  `, session.sessionRevision)).toBe(true);
     expect(() =>
-      session_state.assert_can_read_current_session(
-        session.projectPath,
-        session.sessionRevision,
-        "probe",
-      ),
+      session_state.assert_can_read_current_session(session.projectPath, session.sessionRevision, "probe"),
     ).not.toThrow();
 
     const resume = session_state.suspend_session_reads(session.projectPath);
-    expect(
-      session_state.can_read_current_session(session.projectPath, session.sessionRevision),
-    ).toBe(false);
+    expect(session_state.can_read_current_session(session.projectPath, session.sessionRevision)).toBe(false);
     expect(() =>
-      session_state.assert_can_read_current_session(
-        session.projectPath,
-        session.sessionRevision,
-        "probe",
-      ),
+      session_state.assert_can_read_current_session(session.projectPath, session.sessionRevision, "probe"),
     ).toThrow(expect.objectContaining({ code: "runtime.cancelled" }));
 
     resume();
-    expect(
-      session_state.can_read_current_session(session.projectPath, session.sessionRevision),
-    ).toBe(true);
+    expect(session_state.can_read_current_session(session.projectPath, session.sessionRevision)).toBe(true);
 
     await session_state.clear();
-    expect(
-      session_state.can_read_current_session(session.projectPath, session.sessionRevision),
-    ).toBe(false);
+    expect(session_state.can_read_current_session(session.projectPath, session.sessionRevision)).toBe(false);
   });
 });

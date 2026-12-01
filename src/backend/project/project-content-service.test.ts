@@ -36,6 +36,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectDatabase, ProjectDatabaseAccess } from "../database/database-operations";
+import { read_project_status_counts_snapshot } from "../database/project-status-counts";
 import { read_json_record, type JsonRecord, type JsonValue } from "../../domain/json";
 import type { ItemNameField, ItemStatus } from "../../domain/item";
 import type { ProjectDataSectionRevisions } from "../../shared/project-event";
@@ -2071,7 +2072,9 @@ describe("ProjectContentService", () => {
       skip_duplicate_source_text_enable: false,
     };
     await database.transaction(lg_path, (writer) => writer.upsert_meta_entries(lg_path, settings));
-    const summary = new ProjectSummaryService(session_state, database);
+    const summary = new ProjectSummaryService(session_state, database, {
+      read: async (project_path) => read_project_status_counts_snapshot(project_path),
+    });
     const source_paths = [" a.json", "a.json", " book.pdf"].map(project_path);
     fs.writeFileSync(source_paths[0]!, JSON.stringify({ "line\nother": "", line: "" }));
     fs.writeFileSync(source_paths[1]!, JSON.stringify({ plain: "" }));

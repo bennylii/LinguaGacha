@@ -78,7 +78,7 @@ export class ProjectSessionState {
   }
 
   /**
-   * 同时返回工程身份与会话世代；跨卸载重开的读取必须以世代区分同路径旧会话。
+   * 同时返回工程身份与会话世代；跨卸载重开的缓存必须以世代区分同路径旧数据。
    */
   public require_loaded_project_session(): { projectPath: string; sessionRevision: number } {
     if (!this.loaded || this.project_path === "") {
@@ -87,7 +87,7 @@ export class ProjectSessionState {
     return { projectPath: this.project_path, sessionRevision: this.session_revision };
   }
 
-  /** 在生命周期写租约内暂停目标工程读取；收尾失败时恢复原路径读取，不阻塞新工程发布。 */
+  /** 在生命周期写租约内暂停目标工程统计读取；收尾失败时恢复原路径读取，不阻塞新工程发布。 */
   public suspend_session_reads(project_path: string): () => void {
     const normalized_path = project_path.trim();
     this.suspended_read_path = normalized_path;

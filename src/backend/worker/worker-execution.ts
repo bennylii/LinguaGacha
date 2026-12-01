@@ -6,6 +6,7 @@ const WORK_UNIT_WORKER_ENTRY_FILE_NAME = "work-unit-worker-entry.js"; // work un
 const PLANNING_WORKER_ENTRY_FILE_NAME = "planning-worker-entry.js"; // planning worker 入口产物名必须与 Vite main input 保持一致
 const GAME_PREPARE_WORKER_ENTRY_FILE_NAME = "game-prepare-worker-entry.js"; // 与 main 构建入口一致。
 const COMPUTE_WORKER_ENTRY_FILE_NAME = "compute-worker-entry.js"; // 非 engine Compute worker 入口产物名必须与 Vite main input 保持一致
+const PROJECT_STATUS_COUNTS_WORKER_ENTRY_FILE_NAME = "project-status-counts-worker-entry.js"; // 工作台统计只读 worker 入口产物名必须与 Vite main input 保持一致
 const BACKEND_RUNTIME_WORKER_ENTRY_FILE_NAME = "backend-runtime-worker-entry.js"; // GUI Backend Runtime 入口产物名必须与 Vite main input 保持一致
 
 // 由产品入口显式注入，避免运行时在底层自行猜测构建产物位置或执行模式。
@@ -16,6 +17,7 @@ export type BackendWorkerExecution =
       planningWorkerEntryUrl: URL; // 指向构建产物中的 planning worker 入口文件
       gamePrepareWorkerEntryUrl: URL; // 游戏准备线程只写暂存目录。
       computeWorkerEntryUrl: URL; // 指向非 engine 通用 worker 入口文件
+      projectStatusCountsWorkerEntryUrl: URL; // 工作台统计使用独立只读 worker，避免被长作业阻塞
     }
   | {
       // in_process 是测试和源码执行显式选择的同进程模式：不读取构建产物，不作为生产回退或兼容层。
@@ -53,6 +55,9 @@ export function build_worker_threads_backend_worker_execution_from_desktop_bundl
     ),
     computeWorkerEntryUrl: pathToFileURL(
       path.join(desktop_bundle_dir, COMPUTE_WORKER_ENTRY_FILE_NAME),
+    ),
+    projectStatusCountsWorkerEntryUrl: pathToFileURL(
+      path.join(desktop_bundle_dir, PROJECT_STATUS_COUNTS_WORKER_ENTRY_FILE_NAME),
     ),
   };
 }

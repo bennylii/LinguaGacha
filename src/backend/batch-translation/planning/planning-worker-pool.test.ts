@@ -41,6 +41,7 @@ const execution: BackendWorkerExecution = {
   workUnitWorkerEntryUrl: new URL("file:///work-unit-worker-entry.js"),
   gamePrepareWorkerEntryUrl: new URL("file:///game-prepare-worker-entry.js"),
   computeWorkerEntryUrl: new URL("file:///compute-worker-entry.js"),
+  projectStatusCountsWorkerEntryUrl: new URL("file:///status-counts.js"),
 };
 
 /** 等待本轮微任务排空，不依赖实现中的 Promise 层数。 */

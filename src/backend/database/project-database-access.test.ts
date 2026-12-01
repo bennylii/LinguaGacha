@@ -4,12 +4,19 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { beforeEach, afterEach, it, expect } from "vitest";
 import { ProjectDatabase } from "./database-operations";
-import { build_project_item_duplicate_hash } from "./item-duplicate-scope";
+import {
+  build_project_item_duplicate_hash,
+  ITEM_DUPLICATE_SCOPE_HASH_INDEX,
+  ITEM_DUPLICATE_SCOPE_TABLE,
+} from "./item-duplicate-scope";
 import { ZstdTool } from "./zstd-tool";
 import { build_project_item_public_record, create_item } from "../../domain/item";
 import { plan_project_item_changes } from "../../shared/project/project-item-write-planner";
 import { read_pdf_document } from "../file/pdf/pdf-document";
 import { create_pdf_fixture } from "../file/pdf/test-support";
+import { PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY } from "../migration/database-migrations";
+import { ITEM_DUPLICATE_SCOPE_MIGRATION_ID } from "../migration/database/project-item-duplicate-scope-migration";
+import { JsonTool } from "../../shared/utils/json-tool";
 
 let temp_dir: string;
 let database: ProjectDatabase;
@@ -95,6 +102,309 @@ it("按排序快照维护 asset，并可更新和读取内容", async () => {
       Buffer.from("updated-beta"),
     ),
   ).toBe(true);
+});
+
+it("打开期协调严格校验条目，普通项目读取仍保留历史形态", async () => {
+  const { database, lg_path } = await create_database_project("coordination-items");
+  const ids = await database.transaction(lg_path, (writer) => {
+    writer.add_asset(lg_path, "script.txt", Buffer.from("text"), "TXT", null);
+    return writer.set_items(lg_path, [
+      // 旧工程可能缺少 status，读取时与 `create_item` 一致按 NONE 参与协调。
+      { src: "legacy", file_path: "script.txt" },
+      create_item({ src: "none", file_path: "script.txt", status: "NONE" }),
+      create_item({ src: "rule", file_path: "script.txt", status: "RULE_SKIPPED" }),
+      create_item({ src: "processed", file_path: "script.txt", status: "PROCESSED" }),
+      create_item({ src: "excluded", file_path: "script.txt", status: "EXCLUDED" }),
+      create_item({ src: "duplicated", file_path: "script.txt", status: "DUPLICATED" }),
+      create_item({ src: "error", file_path: "script.txt", status: "ERROR" }),
+      create_item({ src: "language", file_path: "script.txt", status: "LANGUAGE_SKIPPED" }),
+      // 未知状态归一为 NONE，仍属于协调成员。
+      { src: "unknown", file_path: "script.txt", status: "LEGACY_STATUS" },
+    ]);
+  });
+  await database.close_project(lg_path);
+  let deep_extra: unknown = "deep";
+  for (let depth = 0; depth < 1_024; depth += 1) deep_extra = [deep_extra];
+  {
+    using raw = new DatabaseSync(lg_path);
+    const insert_raw = raw.prepare("INSERT INTO items (id, data) VALUES (?, ?)");
+    // SQLite JSON 函数不认 BOM、按首键取值且拒绝深嵌套；项目解析器都按 JS 语义读取。
+    insert_raw.run(
+      20,
+      `\uFEFF${JSON.stringify({ src: "bom", file_path: "script.txt", status: "PROCESSED" })}`,
+    );
+    insert_raw.run(
+      21,
+      '{"src":"duplicate-status","file_path":"script.txt","status":"EXCLUDED","status":"PROCESSED"}',
+    );
+    insert_raw.run(
+      22,
+      JsonTool.stringifyStrict({
+        src: "deep",
+        file_path: "script.txt",
+        status: "PROCESSED",
+        extra_field: deep_extra,
+      }),
+    );
+    // 载荷里的历史 `item_id` 不能覆盖物理主键。
+    insert_raw.run(
+      23,
+      '{"src":"payload-id","item_id":999,"file_path":"script.txt","status":"PROCESSED"}',
+    );
+  }
+
+  expect(
+    (await database.get_all_items(lg_path)).filter((item) =>
+      [ids[0], ids[8], 20, 21, 22, 23].includes(Number(item["id"])),
+    ),
+  ).toHaveLength(6);
+  // 打开协调不能用项目解析器的缺省字段掩盖不完整公开 DTO；失败时由打开事务回滚。
+  await expect(database.get_duplicate_coordination_items(lg_path)).rejects.toMatchObject({
+    code: "file.invalid_structure",
+    diagnostic_context: { reason: "item_payload_incomplete" },
+  });
+
+  expect(
+    await database.read(lg_path, (reader) => reader.get_item_duplicate_scope_entries(lg_path)),
+  ).toEqual([
+    { item_id: ids[0], file_path: "script.txt", src: "legacy", name_src: null, status: "NONE" },
+    { item_id: ids[1], file_path: "script.txt", src: "none", name_src: null, status: "NONE" },
+    {
+      item_id: ids[3],
+      file_path: "script.txt",
+      src: "processed",
+      name_src: null,
+      status: "PROCESSED",
+    },
+    {
+      item_id: ids[5],
+      file_path: "script.txt",
+      src: "duplicated",
+      name_src: null,
+      status: "DUPLICATED",
+    },
+    { item_id: ids[6], file_path: "script.txt", src: "error", name_src: null, status: "ERROR" },
+    { item_id: ids[8], file_path: "script.txt", src: "unknown", name_src: null, status: "NONE" },
+    { item_id: 20, file_path: "script.txt", src: "bom", name_src: null, status: "PROCESSED" },
+    {
+      item_id: 21,
+      file_path: "script.txt",
+      src: "duplicate-status",
+      name_src: null,
+      status: "PROCESSED",
+    },
+    { item_id: 22, file_path: "script.txt", src: "deep", name_src: null, status: "PROCESSED" },
+    {
+      item_id: 23,
+      file_path: "script.txt",
+      src: "payload-id",
+      name_src: null,
+      status: "PROCESSED",
+    },
+  ]);
+});
+
+it("打开协调遇损坏或非对象载荷失败，范围回填仍跳过该行", async () => {
+  const { database, lg_path } = await create_database_project("coordination-corrupt");
+  await database.transaction(lg_path, (writer) => {
+    writer.add_asset(lg_path, "script.txt", Buffer.from("text"), "TXT", null);
+    writer.set_items(lg_path, [
+      create_item({ id: 1, src: "ok", file_path: "script.txt", status: "PROCESSED" }),
+    ]);
+  });
+  await database.close_project(lg_path);
+  {
+    using raw = new DatabaseSync(lg_path);
+    raw.prepare("INSERT INTO items (id, data) VALUES (?, ?)").run(2, "{broken");
+    // 顶层 JSON 不是对象时不能像空对象那样默认化成 NONE 协调成员。
+    raw.prepare("INSERT INTO items (id, data) VALUES (?, ?)").run(3, "null");
+    raw.prepare("INSERT INTO items (id, data) VALUES (?, ?)").run(4, "[]");
+  }
+
+  // 打开协调需要完整集合，坏行阻断打开并让调用方回滚整个事务和完成标记。
+  await expect(database.get_duplicate_coordination_items(lg_path)).rejects.toMatchObject({
+    code: "file.invalid_structure",
+  });
+
+  // 延迟范围回填保留逐行容错；损坏与非对象载荷都不成为范围成员。
+  await database.transaction(lg_path, (writer) => {
+    writer.complete_item_duplicate_scope_migration(lg_path, null);
+  });
+  const reopened = new DatabaseSync(lg_path, { readOnly: true });
+  try {
+    expect(
+      reopened.prepare(`SELECT item_id FROM ${ITEM_DUPLICATE_SCOPE_TABLE} ORDER BY item_id`).all(),
+    ).toEqual([{ item_id: 1 }]);
+  } finally {
+    reopened.close();
+  }
+});
+
+it("事务内流式回填重复范围表并跳过损坏条目", async () => {
+  const { database, lg_path } = await create_database_project("stream-scope");
+  const long_src = "长".repeat(20_000);
+  await database.transaction(lg_path, (writer) => {
+    writer.add_asset(lg_path, "script.txt", Buffer.from("text"), "TXT", null);
+    writer.set_items(lg_path, [
+      create_item({ id: 7, file_path: "script.txt", row: 0, src: "甲", status: "PROCESSED" }),
+      create_item({ id: 40, file_path: "script.txt", row: 1, src: long_src, status: "NONE" }),
+      create_item({ id: 900, file_path: "script.txt", row: 2, src: "排除", status: "EXCLUDED" }),
+      create_item({
+        id: 901,
+        file_path: "script.txt",
+        row: 3,
+        src: "跳过",
+        status: "RULE_SKIPPED",
+      }),
+    ]);
+  });
+  await database.close_project(lg_path);
+  {
+    using raw = new DatabaseSync(lg_path);
+    raw.prepare("INSERT INTO items (data) VALUES (?)").run("{broken");
+    raw
+      .prepare(`INSERT INTO ${ITEM_DUPLICATE_SCOPE_TABLE} (item_id, hash) VALUES (900, x'00')`)
+      .run();
+  }
+
+  await database.transaction(lg_path, (writer) => {
+    writer.complete_item_duplicate_scope_migration(lg_path, null);
+  });
+
+  const reopened = new DatabaseSync(lg_path, { readOnly: true });
+  try {
+    const scope = reopened
+      .prepare(`SELECT item_id, hash FROM ${ITEM_DUPLICATE_SCOPE_TABLE} ORDER BY item_id`)
+      .all();
+    expect(scope.map((row) => row["item_id"])).toEqual([7, 40]);
+    expect(Buffer.from(scope[0]!["hash"] as Uint8Array)).toEqual(
+      build_project_item_duplicate_hash({
+        file_path: "script.txt",
+        src: "甲",
+        name_src: null,
+      }),
+    );
+    expect(Buffer.from(scope[1]!["hash"] as Uint8Array)).toEqual(
+      build_project_item_duplicate_hash({
+        file_path: "script.txt",
+        src: long_src,
+        name_src: null,
+      }),
+    );
+    expect(
+      reopened
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
+        .get(ITEM_DUPLICATE_SCOPE_HASH_INDEX),
+    ).toBeDefined();
+  } finally {
+    reopened.close();
+  }
+});
+
+it("空工程流式回填写入空范围表并建立索引", async () => {
+  const { database, lg_path } = await create_database_project("stream-scope-empty");
+
+  await database.transaction(lg_path, (writer) => {
+    writer.complete_item_duplicate_scope_migration(lg_path, null);
+  });
+
+  const reopened = new DatabaseSync(lg_path, { readOnly: true });
+  try {
+    expect(
+      reopened.prepare(`SELECT COUNT(*) AS count FROM ${ITEM_DUPLICATE_SCOPE_TABLE}`).get(),
+    ).toEqual({ count: 0 });
+    expect(
+      reopened
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
+        .get(ITEM_DUPLICATE_SCOPE_HASH_INDEX),
+    ).toBeDefined();
+  } finally {
+    reopened.close();
+  }
+});
+
+it("流式回填失败回滚范围与标记，移除故障后可重试", async () => {
+  const { database, lg_path } = await create_database_project("stream-scope-failure");
+  await database.transaction(lg_path, (writer) => {
+    writer.set_items(lg_path, [
+      create_item({ id: 1, file_path: "a.txt", row: 0, src: "甲", status: "PROCESSED" }),
+      create_item({ id: 2, file_path: "a.txt", row: 1, src: "乙", status: "NONE" }),
+    ]);
+  });
+  await database.close_project(lg_path);
+  {
+    using legacy = new DatabaseSync(lg_path);
+    legacy.prepare(`DELETE FROM ${ITEM_DUPLICATE_SCOPE_TABLE}`).run();
+    const applied = JsonTool.parseStrict(
+      String(
+        legacy
+          .prepare("SELECT value FROM meta WHERE key = ?")
+          .get(PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY)?.["value"],
+      ),
+    ) as string[];
+    legacy
+      .prepare("UPDATE meta SET value = ? WHERE key = ?")
+      .run(
+        JSON.stringify(applied.filter((id) => id !== ITEM_DUPLICATE_SCOPE_MIGRATION_ID)),
+        PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY,
+      );
+    legacy.exec(`
+      CREATE TRIGGER reject_scope_insert BEFORE INSERT ON ${ITEM_DUPLICATE_SCOPE_TABLE}
+      BEGIN SELECT RAISE(ABORT, 'scope write failed'); END;
+    `);
+  }
+
+  await expect(
+    database.transaction(lg_path, (writer) => {
+      writer.complete_item_duplicate_scope_migration(lg_path, null);
+    }),
+  ).rejects.toThrow();
+
+  {
+    using failed = new DatabaseSync(lg_path);
+    try {
+      expect(
+        failed.prepare(`SELECT COUNT(*) AS count FROM ${ITEM_DUPLICATE_SCOPE_TABLE}`).get(),
+      ).toEqual({ count: 0 });
+      expect(
+        (
+          JsonTool.parseStrict(
+            String(
+              failed
+                .prepare("SELECT value FROM meta WHERE key = ?")
+                .get(PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY)?.["value"],
+            ),
+          ) as string[]
+        ).includes(ITEM_DUPLICATE_SCOPE_MIGRATION_ID),
+      ).toBe(false);
+      failed.exec("DROP TRIGGER reject_scope_insert");
+    } finally {
+      failed.close();
+    }
+  }
+
+  await database.transaction(lg_path, (writer) => {
+    writer.complete_item_duplicate_scope_migration(lg_path, null);
+  });
+  const reopened = new DatabaseSync(lg_path, { readOnly: true });
+  try {
+    expect(
+      reopened.prepare(`SELECT item_id FROM ${ITEM_DUPLICATE_SCOPE_TABLE} ORDER BY item_id`).all(),
+    ).toEqual([{ item_id: 1 }, { item_id: 2 }]);
+    expect(
+      (
+        JsonTool.parseStrict(
+          String(
+            reopened
+              .prepare("SELECT value FROM meta WHERE key = ?")
+              .get(PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY)?.["value"],
+          ),
+        ) as string[]
+      ).includes(ITEM_DUPLICATE_SCOPE_MIGRATION_ID),
+    ).toBe(true);
+  } finally {
+    reopened.close();
+  }
 });
 
 it("按 id 游标有界读取 item 窗口并保留超长单条", async () => {
@@ -229,6 +539,45 @@ it("按资产顺序流式读取条目，同级资产按 id 排序并保留未知
   const items = await database.read_items_in_asset_order(lg_path, (rows) => [...rows]);
   expect(items.map((item) => item["id"])).toEqual([13, 16, 17, 14, 15, 18, 12, 11, 10]);
   expect(items.find((item) => item["id"] === 12)).toMatchObject({ file_type: "TXT" });
+});
+
+it("资产序读取只取首条时也先按权威 SQL 顺序定位", async () => {
+  const { database, lg_path } = await create_database_project("asset-first-row");
+  await database.transaction(lg_path, (writer) => {
+    writer.add_asset(lg_path, "b.txt", Buffer.from("b"), "TXT", null);
+    writer.add_asset(lg_path, "a.txt", Buffer.from("a"), "TXT", null);
+    writer.set_items(lg_path, [
+      { id: 1, file_path: "b.txt", row: 1, src: "乙一" },
+      { id: 2, file_path: "a.txt", row: 0, src: "甲零" },
+      { id: 3, file_path: "b.txt", row: 0, src: "乙零" },
+    ]);
+  });
+
+  expect(
+    await database.read_items_in_asset_order(lg_path, (rows) => rows.next().value),
+  ).toMatchObject({ id: 3 });
+});
+
+it("资产序读取以 SQLite 的重复键语义排序，不受 JavaScript 后值覆盖影响", async () => {
+  const { database, lg_path } = await create_database_project("asset-duplicate-row-key");
+  await database.transaction(lg_path, (writer) => {
+    writer.add_asset(lg_path, "a.txt", Buffer.from("a"), "TXT", null);
+    writer.set_items(lg_path, [
+      { id: 1, file_path: "a.txt", row: 3, src: "先写" },
+      { id: 2, file_path: "a.txt", row: 2, src: "后写" },
+    ]);
+  });
+  await database.close_project(lg_path);
+  {
+    using raw = new DatabaseSync(lg_path);
+    // SQLite 取首个 row（3），JavaScript 解析取末个 row（1）；权威顺序应由前者决定。
+    raw
+      .prepare("UPDATE items SET data = ? WHERE id = 1")
+      .run('{"file_path":"a.txt","row":3,"row":1,"src":"先写"}');
+  }
+
+  const items = await database.read_items_in_asset_order(lg_path, (rows) => [...rows]);
+  expect(items.map((item) => item["id"])).toEqual([2, 1]);
 });
 
 it("写入范围保留显式目标并补入同文协调成员", async () => {
