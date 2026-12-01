@@ -1,7 +1,11 @@
 import { read_project_additional_files } from "../../project/project-additional-files";
 import { AgentWorkspaceDirectories } from "./directories";
 import type { AgentFileAttachment } from "../../../shared/agent";
-import type { ProofreadingClientItem } from "../../../shared/proofreading/proofreading-types";
+import type {
+  ProofreadingClientItem,
+  ProofreadingWarning,
+} from "../../../shared/proofreading/proofreading-types";
+import type { GlossaryApplication } from "../../../shared/quality/glossary";
 import type { AgentWorkspaceWarning } from "./schema";
 import { create_image_output, summarize_images } from "../tools/emit-image";
 import type { AgentFile } from "../../../shared/agent-workspace-file";
@@ -18,7 +22,7 @@ import { resolve_agent_text_format } from "../../../shared/agent-workspace-file"
 import { agent_workspace_page_fingerprint } from "../../project/agent-workspace-page-write";
 import type { PDFHost } from "../../../shared/pdf";
 import { random_id } from "../../../shared/utils/identifier";
-import { finished } from "node:stream/promises";
+import { create_jsonl_line_writer, type JsonlLineWriter } from "./jsonl-writer";
 
 import { is_json_record, read_json_integer, type JsonRecord } from "../../../domain/json";
 import {
@@ -504,6 +508,7 @@ export class AgentWorkspaceService {
       QUALITY_RULE_KINDS.map((kind) => [kind, quality_block[kind].entries]),
     ) as Record<QualityRuleKind, QualityRuleEntry[]>;
     const prompts = project_workspace_prompts(this.options.cache.prompts.readBlock());
+    let item_count = 0;
     let publishing = false; // 替换一旦开始，失败必须清空，避免发布新旧混合快照。
     try {
       await this.reset_snapshot_staging();
@@ -527,7 +532,6 @@ export class AgentWorkspaceService {
         ? await this.options.database.read_pdf_documents(project_path)
         : [];
       await this.native_fs.make_dir_async(this.work_path);
-      let item_count = 0;
       const write_tasks = [
         () =>
           this.options.database.read_items_in_asset_order(project_path, async (items) => {
@@ -711,7 +715,8 @@ export class AgentWorkspaceService {
           throw workspace_validation_error("agent_workspace_snapshot_dependencies_changed");
         }
         for (const item of rows) {
-          await writer.write(project_agent_workspace_warning(item));
+          const pending = writer.write(project_agent_workspace_warning(item));
+          if (pending !== undefined) await pending;
         }
         offset += rows.length;
         last_result = result;
@@ -719,6 +724,8 @@ export class AgentWorkspaceService {
         if (rows.length === 0) {
           throw workspace_validation_error("agent_workspace_snapshot_dependencies_changed");
         }
+        // 大规模 warning 分页导出期间主动让出事件循环，避免本地 HTTP 保活连接与定时器被连续同步查询饿死。
+        await yield_to_event_loop();
       }
       await writer.close();
     } catch (error) {
@@ -1436,6 +1443,11 @@ function assert_snapshot_dependencies_fresh(args: {
   }
 }
 
+/** 让出当前宏任务，供长耗时导出期间处理本地 HTTP 定时器与事件流。 */
+function yield_to_event_loop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 /** JSON 固定使用严格序列化、两空格缩进和结尾换行。 */
 async function write_json_file(
   native_fs: NativeFs,
@@ -1454,58 +1466,7 @@ function* map_iterable<T>(
   for (const value of values) yield project(value, index++);
 }
 
-/** JSONL 逐行写入器；每行等待落盘回调以保持有界内存和背压。 */
-type JsonlLineWriter = Readonly<{
-  write(value: JsonRecord): Promise<void>;
-  close(): Promise<void>;
-  destroy(primary_error: unknown): Promise<void>;
-}>;
-
 type OpenJsonlWriter = (relative_path: string) => JsonlLineWriter;
-
-function create_jsonl_line_writer(
-  native_fs: NativeFs,
-  file_path: string,
-  log_cleanup_failure: (error: unknown) => void,
-): JsonlLineWriter {
-  const stream = native_fs.create_write_stream(file_path);
-  // open 或 write 可能在调用方等待查询或另一条流时失败；建流时就监听并接收拒绝。
-  const completion = finished(stream).then(
-    () => ({ ok: true as const }),
-    (error: unknown) => ({ ok: false as const, error }),
-  );
-  // finished 可以因 error 先结算。文件句柄释放后才允许 Windows 清理暂存目录。
-  const closed = new Promise<void>((resolve) => stream.once("close", resolve));
-  const settled = Promise.all([completion, closed]);
-  return {
-    write: (value) =>
-      new Promise<void>((resolve, reject) => {
-        if (stream.errored !== null) {
-          reject(stream.errored);
-          return;
-        }
-        stream.write(`${JsonTool.stringifyStrict(value)}\n`, (error) => {
-          if (error === null || error === undefined) resolve();
-          else reject(stream.errored ?? error);
-        });
-      }),
-    close: async () => {
-      stream.end();
-      const [result] = await settled;
-      if (!result.ok) throw result.error;
-    },
-    destroy: async (primary_error) => {
-      stream.destroy();
-      const [result] = await settled;
-      if (result.ok || result.error === primary_error) return;
-      const error = result.error;
-      // 主动销毁未结束的流会报告提前关闭；这不是另一次清理故障。
-      if (error instanceof Error && "code" in error && error.code === "ERR_STREAM_PREMATURE_CLOSE")
-        return;
-      log_cleanup_failure(error);
-    },
-  };
-}
 
 /** JSONL 逐条严格序列化到流，空集合仍会创建固定文件。 */
 async function write_jsonl_file(
@@ -1515,7 +1476,10 @@ async function write_jsonl_file(
 ): Promise<void> {
   const writer = open_writer(relative_path);
   try {
-    for (const value of values) await writer.write(value);
+    for (const value of values) {
+      const pending = writer.write(value);
+      if (pending !== undefined) await pending;
+    }
     await writer.close();
   } catch (error) {
     await writer.destroy(error);
@@ -1535,16 +1499,19 @@ async function write_item_jsonl_pair(
     entries = open_writer(AGENT_WORKSPACE_PATHS.items);
     extra = open_writer(AGENT_WORKSPACE_PATHS.itemExtra);
     for (const item of items) {
-      await entries.write(project_agent_workspace_item(item));
+      const entry = project_agent_workspace_item(item);
+      const entries_pending = entries.write(entry);
+      // 先等待背压再投影另一侧；同步投影失败也不能遗留未观察的写入 Promise。
+      if (entries_pending !== undefined) await entries_pending;
       // 来源上下文可能较大，独立成文件避免增加主条目文件的读取成本。
-      await extra.write({
-        item_id: read_json_integer(item["item_id"] ?? item["id"], 0),
+      const extra_pending = extra.write({
+        item_id: entry["item_id"] ?? 0,
         extra_field: item["extra_field"] === undefined ? "" : item["extra_field"],
       });
+      if (extra_pending !== undefined) await extra_pending;
       count += 1;
     }
-    await entries.close();
-    await extra.close();
+    await Promise.all([entries.close(), extra.close()]);
     return count;
   } catch (error) {
     await Promise.all([entries?.destroy(error), extra?.destroy(error)]);
@@ -1600,13 +1567,46 @@ function workspace_error_with_action(
   });
 }
 
+function clone_proofreading_warning(warning: ProofreadingWarning): ProofreadingWarning {
+  if (warning.code === "FOREIGN_CHAR_RESIDUE") {
+    return {
+      code: warning.code,
+      target_field: warning.target_field,
+      fragments: [...warning.fragments],
+    };
+  }
+  if (warning.code === "TEXT_PRESERVE") {
+    return {
+      code: warning.code,
+      target_field: warning.target_field,
+      source_fragments: [...warning.source_fragments],
+      translation_fragments: [...warning.translation_fragments],
+    };
+  }
+  return { ...warning };
+}
+
+function clone_glossary_application(application: GlossaryApplication): GlossaryApplication {
+  return {
+    entry_id: application.entry_id,
+    src: application.src,
+    dst: application.dst,
+    case_sensitive: application.case_sensitive,
+    fields: application.fields.map((field) => ({
+      source_field: field.source_field,
+      target_field: field.target_field,
+      applied: field.applied,
+    })),
+  };
+}
+
 /** 按工作区 Schema 输出条目身份和校对证据，复制嵌套数组以隔离调用方。 */
 export function project_agent_workspace_warning(
   item: ProofreadingClientItem,
 ): AgentWorkspaceWarning {
-  return structuredClone({
+  return {
     item_id: read_json_integer(item.item_id, 0),
-    warnings: item.warnings,
-    glossary_applications: item.glossary_applications,
-  });
+    warnings: item.warnings.map(clone_proofreading_warning),
+    glossary_applications: item.glossary_applications.map(clone_glossary_application),
+  };
 }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
 import type { JsonRecord } from "../../domain/json";
@@ -383,6 +384,45 @@ describe("Agent 工作区对象写入规则", () => {
       op: "update",
       id: "A",
       reason: "merge_conflict",
+    });
+  });
+
+  it("单遍工作区 item 投影与指纹计算与 BigInt SHA-256 口径严格一致", () => {
+    const projected = project_agent_workspace_item({
+      id: 7,
+      src: "Hello",
+      dst: "你好",
+      name_src: ["Alice", "meta"],
+      name_dst: null,
+      file_path: "chapter1.txt",
+      row: 12,
+      status: "UNKNOWN_LEGACY",
+    });
+    const expected_tuple = JSON.stringify([
+      "item",
+      7,
+      "Hello",
+      "你好",
+      "Alice",
+      "",
+      "chapter1.txt",
+      12,
+      "NONE",
+    ]);
+    const expected_fp = BigInt(`0x${createHash("sha256").update(expected_tuple).digest("hex")}`)
+      .toString(36)
+      .padStart(4, "0")
+      .slice(-4);
+    expect(projected).toEqual({
+      item_id: 7,
+      src: "Hello",
+      dst: "你好",
+      name_src: "Alice",
+      name_dst: "",
+      file_path: "chapter1.txt",
+      row_number: 12,
+      status: "NONE",
+      fp: expected_fp,
     });
   });
 });

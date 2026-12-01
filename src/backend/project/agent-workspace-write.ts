@@ -6,8 +6,12 @@ import {
 import { agent_workspace_fingerprint } from "./agent-workspace-fingerprint";
 import { isDeepStrictEqual } from "node:util";
 
-import { create_item, build_project_item_public_record } from "../../domain/item";
-import { type JsonRecord, type JsonValue } from "../../domain/json";
+import {
+  create_item,
+  build_project_item_public_record,
+  normalize_item_status,
+} from "../../domain/item";
+import { read_json_integer, type JsonRecord, type JsonValue } from "../../domain/json";
 import { PROMPT_KINDS, type PromptKind } from "../../domain/prompt";
 import {
   QualityRule,
@@ -16,7 +20,7 @@ import {
   type QualityRuleKind,
   type QualityRuleEntry,
 } from "../../domain/quality";
-import { read_optional_item_name_text } from "../../shared/item-name";
+import { read_item_name_text, read_optional_item_name_text } from "../../shared/item-name";
 import {
   collect_quality_rule_duplicate_groups,
   QualityRuleImportRuleTypeValue,
@@ -159,7 +163,44 @@ export function create_empty_agent_workspace_intent_batch(): AgentWorkspaceInten
 
 /** 把数据库 item 归一为工作区公开字段，并绑定对象事实指纹。 */
 export function project_agent_workspace_item(item: JsonRecord): JsonRecord {
-  return project_workspace_item(read_item_write_record(item));
+  // 单遍投影直接复用与 `create_item`/`build_project_item_public_record` 一致的字段归一口径，
+  // 避免大工程导出时每条创建多份中间对象与重复归一化姓名字段。
+  const item_id = read_json_integer(item["item_id"] ?? item["id"], 0);
+  const src = String(item["src"] ?? "");
+  const dst = String(item["dst"] ?? "");
+  const name_src = project_workspace_name_text(item["name_src"]);
+  const name_dst = project_workspace_name_text(item["name_dst"]);
+  const file_path = String(item["file_path"] ?? "");
+  const row_number = read_json_integer(item["row"] ?? item["row_number"], 0);
+  const status = normalize_item_status(item["status"]);
+  const fp = workspace_fingerprint([
+    "item",
+    item_id,
+    src,
+    dst,
+    name_src,
+    name_dst,
+    file_path,
+    row_number,
+    status,
+  ]);
+  return {
+    item_id,
+    src,
+    dst,
+    name_src,
+    name_dst,
+    file_path,
+    row_number,
+    status,
+    fp,
+  };
+}
+
+function project_workspace_name_text(value: unknown): string {
+  if (value === null || value === undefined || value === "") return "";
+  if (typeof value === "string") return value;
+  return read_item_name_text(value);
 }
 
 /** 存储与公开字段在工作区读取边界转换一次，内部意图只消费已收窄事实。 */

@@ -26,6 +26,9 @@ import { register_post_json_route, register_api_request } from "./api-request";
 import { register_api_routes, type ApiRouteContext } from "./api-routes";
 
 const CORS_ALLOWED_HEADERS = "Content-Type"; // 上传与 JSON 请求共用标准 Content-Type，renderer 不依赖私有请求头
+// 放宽本地长连接超时，避免大工程同步写盘或长耗时请求触发 Node 默认 5 秒空闲关闭导致 ECONNRESET。
+export const API_GATEWAY_KEEP_ALIVE_TIMEOUT_MS = 60_000;
+export const API_GATEWAY_HEADERS_TIMEOUT_MS = 65_000;
 
 /**
  * Gateway 启动参数由 GUI Backend 组合根注入，路由层只消费已组装的服务与传输端口。
@@ -94,6 +97,8 @@ export class ApiGatewayServer {
           resolve(pending_server);
         },
       ) as Server;
+      pending_server.keepAliveTimeout = API_GATEWAY_KEEP_ALIVE_TIMEOUT_MS;
+      pending_server.headersTimeout = API_GATEWAY_HEADERS_TIMEOUT_MS;
 
       pending_server.once("error", handle_start_error);
     });

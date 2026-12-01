@@ -16,7 +16,11 @@ import { BackendServices } from "../bootstrap/backend-services";
 import { ProjectDatabase } from "../database/database-operations";
 import type { BackendWorkerExecution } from "../worker/worker-execution";
 import { LogManager } from "../log/log-manager";
-import { ApiGatewayServer } from "./api-gateway-server";
+import {
+  API_GATEWAY_HEADERS_TIMEOUT_MS,
+  API_GATEWAY_KEEP_ALIVE_TIMEOUT_MS,
+  ApiGatewayServer,
+} from "./api-gateway-server";
 import { ApiStreamHub } from "./api-stream-hub";
 import { AppError } from "../../shared/error";
 
@@ -85,6 +89,28 @@ describe("ApiGatewayServer", () => {
         version: "9.8.7",
       },
     });
+  });
+
+  it("启动 HTTP 服务器显式拉长 keepAliveTimeout 与 headersTimeout，避免长请求期间短连接被主动断开", async () => {
+    const captured: http.Server[] = [];
+    const original_listen = http.Server.prototype.listen;
+    const listen_spy = vi.spyOn(http.Server.prototype, "listen").mockImplementation(function (
+      this: http.Server,
+      ...args: Parameters<http.Server["listen"]>
+    ) {
+      captured.push(this);
+      return original_listen.apply(this, args);
+    });
+    cleanup_callbacks.push(() => listen_spy.mockRestore());
+
+    const gateway = create_gateway();
+    await gateway.start();
+
+    expect(captured).toHaveLength(1);
+    expect(captured[0]!.keepAliveTimeout).toBe(API_GATEWAY_KEEP_ALIVE_TIMEOUT_MS);
+    expect(captured[0]!.headersTimeout).toBe(API_GATEWAY_HEADERS_TIMEOUT_MS);
+    expect(API_GATEWAY_KEEP_ALIVE_TIMEOUT_MS).toBeGreaterThanOrEqual(60_000);
+    expect(API_GATEWAY_HEADERS_TIMEOUT_MS).toBeGreaterThan(API_GATEWAY_KEEP_ALIVE_TIMEOUT_MS);
   });
 
   it("文档与配图通过真实 HTTP 返回正文和原始字节，响应不缓存", async () => {

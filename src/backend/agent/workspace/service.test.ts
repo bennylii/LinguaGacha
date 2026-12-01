@@ -953,17 +953,11 @@ describe("AgentWorkspaceService", () => {
         if (test.phase === "open") {
           stream = fs.createWriteStream(path.join(temp_dir, "missing-parent", "warnings.jsonl"));
         } else if (test.phase === "write") {
-          let first_write = true;
           stream = fs.createWriteStream(file_path, {
             fs: {
               open: fs.open,
               close: fs.close,
-              write: (fd, data, offset, length, position, callback) => {
-                if (first_write) {
-                  first_write = false;
-                  fs.write(fd, data, offset, length, position, callback);
-                  return;
-                }
+              write: (_fd, _data, _offset, _length, _position, callback) => {
                 setImmediate(() => callback(failure, 0));
               },
             },
@@ -1029,6 +1023,161 @@ describe("AgentWorkspaceService", () => {
     for (const file of [entries, extra]) {
       expect(read_jsonl(file).map((row) => row["item_id"])).toEqual([2, 1]);
     }
+  });
+
+  it.each([
+    AGENT_WORKSPACE_PATHS.items,
+    AGENT_WORKSPACE_PATHS.itemExtra,
+    AGENT_WORKSPACE_PATHS.warnings,
+  ])("JSONL %s 写入失败保留旧快照、等待句柄关闭并允许重建", async (relative_path) => {
+    const native_fs = new NativeFs();
+    const fixture = await create_fixture(temp_dir, native_fs);
+    await run_workspace(fixture);
+    const previous = fs.readFileSync(
+      path.join(fixture.workspace_root, AGENT_WORKSPACE_PATHS.items),
+    );
+    fixture.snapshot.sectionRevisions.items =
+      Number(fixture.snapshot.sectionRevisions.items ?? 0) + 1;
+    const failure = Object.assign(new Error("simulated ENOSPC"), { code: "ENOSPC" });
+    const original = native_fs.create_write_stream.bind(native_fs);
+    const streams: fs.WriteStream[] = [];
+    const failing = vi.spyOn(native_fs, "create_write_stream").mockImplementation((file) => {
+      const stream = original(file);
+      streams.push(stream);
+      if (file.replaceAll("\\", "/").endsWith(relative_path)) {
+        vi.spyOn(stream, "_write").mockImplementation((_chunk, _encoding, callback) =>
+          callback(failure),
+        );
+      }
+      return stream;
+    });
+    await expect(run_workspace(fixture)).rejects.toMatchObject({ cause: failure });
+    expect(streams.every((stream) => stream.closed)).toBe(true);
+    expect(fs.existsSync(path.join(fixture.workspace_root, AGENT_WORKSPACE_SNAPSHOT_STAGING))).toBe(
+      false,
+    );
+    expect(fs.readFileSync(path.join(fixture.workspace_root, AGENT_WORKSPACE_PATHS.items))).toEqual(
+      previous,
+    );
+    failing.mockRestore();
+    await run_workspace(fixture);
+    expect(read_jsonl(path.join(fixture.workspace_root, AGENT_WORKSPACE_PATHS.items))).toHaveLength(
+      2,
+    );
+  });
+
+  it("多页 warnings 导出在分页间让出事件循环并完整落盘", async () => {
+    const native_fs = new NativeFs();
+    const fixture = await create_fixture(temp_dir, native_fs);
+    const events: string[] = [];
+    fixture.query_warnings.mockImplementation(async (query) => {
+      const offset = query.offset ?? 0;
+      events.push(`page:${offset}`);
+      if (offset === 0) {
+        setImmediate(() => events.push("yielded"));
+      }
+      const item_id = offset === 0 ? 1 : 2;
+      return {
+        projectPath: fixture.snapshot.projectPath,
+        sectionRevisions: { ...fixture.snapshot.sectionRevisions },
+        data: {
+          total_item_count: 2,
+          items: [
+            {
+              item_id,
+              file_path: "script.txt",
+              internal_file_path: null,
+              row_number: offset,
+              src: `src-${item_id}`,
+              dst: `dst-${item_id}`,
+              name_src: null,
+              name_dst: null,
+              status: "PROCESSED" as const,
+              row_id: `item:${item_id}`,
+              compressed_src: `src-${item_id}`,
+              compressed_dst: `dst-${item_id}`,
+              warnings: [{ code: "GLOSSARY" as const, target_field: "dst" as const }],
+              glossary_applications: [],
+            },
+          ],
+        },
+      };
+    });
+
+    await run_workspace(fixture);
+
+    expect(events).toEqual(["page:0", "yielded", "page:1"]);
+    const exported = read_jsonl(path.join(fixture.workspace_root, AGENT_WORKSPACE_PATHS.warnings));
+    expect(exported.map((row) => row["item_id"])).toEqual([1, 2]);
+  });
+
+  it("第二条 JSONL 流创建同步失败也会关闭第一条流", async () => {
+    const native_fs = new NativeFs();
+    const fixture = await create_fixture(temp_dir, native_fs);
+    const original = native_fs.create_write_stream.bind(native_fs);
+    const streams: fs.WriteStream[] = [];
+    const failure = new Error("extra stream creation failed");
+    vi.spyOn(native_fs, "create_write_stream").mockImplementation((file) => {
+      if (file.replaceAll("\\", "/").endsWith(AGENT_WORKSPACE_PATHS.itemExtra)) throw failure;
+      const stream = original(file);
+      streams.push(stream);
+      return stream;
+    });
+    await expect(run_workspace(fixture)).rejects.toMatchObject({ cause: failure });
+    expect(streams.every((stream) => stream.closed)).toBe(true);
+    expect(fs.existsSync(path.join(fixture.workspace_root, AGENT_WORKSPACE_SNAPSHOT_STAGING))).toBe(
+      false,
+    );
+    expect(fixture.active_path()).toBe("");
+  });
+
+  it("extra 严格序列化失败不会发布半套条目文件", async () => {
+    const native_fs = new NativeFs();
+    const fixture = await create_fixture(temp_dir, native_fs);
+    await run_workspace(fixture);
+    const original_entries = fs.readFileSync(
+      path.join(fixture.workspace_root, AGENT_WORKSPACE_PATHS.items),
+    );
+    const original_extra = fs.readFileSync(
+      path.join(fixture.workspace_root, AGENT_WORKSPACE_PATHS.itemExtra),
+    );
+    fixture.snapshot.sectionRevisions.items = 2;
+    const circular: JsonRecord = {};
+    circular["self"] = circular;
+    fixture.items[0]!.extra_field = circular;
+    await expect(run_workspace(fixture)).rejects.toBeInstanceOf(Error);
+    expect(fs.readFileSync(path.join(fixture.workspace_root, AGENT_WORKSPACE_PATHS.items))).toEqual(
+      original_entries,
+    );
+    expect(
+      fs.readFileSync(path.join(fixture.workspace_root, AGENT_WORKSPACE_PATHS.itemExtra)),
+    ).toEqual(original_extra);
+    expect(fs.existsSync(path.join(fixture.workspace_root, AGENT_WORKSPACE_SNAPSHOT_STAGING))).toBe(
+      false,
+    );
+  });
+
+  it("条目源失败执行迭代器 finally 并回收两条 JSONL 流", async () => {
+    const native_fs = new NativeFs();
+    const fixture = await create_fixture(temp_dir, native_fs);
+    const failure = new Error("item iterator failed");
+    let released = false;
+    fixture.read_items_in_asset_order.mockImplementationOnce(async (_project, consume) => {
+      function* items(): IterableIterator<JsonRecord> {
+        try {
+          yield fixture.items[0]! as unknown as JsonRecord;
+          throw failure;
+        } finally {
+          released = true;
+        }
+      }
+      return await consume(items());
+    });
+    await expect(run_workspace(fixture)).rejects.toMatchObject({ cause: failure });
+    expect(released).toBe(true);
+    expect(fs.existsSync(path.join(fixture.workspace_root, AGENT_WORKSPACE_SNAPSHOT_STAGING))).toBe(
+      false,
+    );
   });
 
   it("替换快照中途失败会清空混合结果并允许重建", async () => {
@@ -2144,6 +2293,15 @@ it("警告投影满足字段契约并只输出关联证据", () => {
     { code: "SIMILARITY", target_field: "dst" },
     { code: "LINE_COUNT_MISMATCH", target_field: "dst" },
   ];
+  const glossary_applications = [
+    {
+      entry_id: "hp",
+      src: "HP",
+      dst: "生命值",
+      case_sensitive: false,
+      fields: [{ source_field: "src" as const, target_field: "dst" as const, applied: false }],
+    },
+  ];
   const output = project_agent_workspace_warning({
     item_id: 1,
     row_id: "1",
@@ -2157,11 +2315,20 @@ it("警告投影满足字段契约并只输出关联证据", () => {
     status: "PROCESSED",
     compressed_src: "原文",
     compressed_dst: "译文",
-    glossary_applications: [],
+    glossary_applications,
     warnings,
   });
   expect(Check(AGENT_WORKSPACE_WARNING_SCHEMA, output)).toBe(true);
-  expect(output).toEqual({ item_id: 1, warnings, glossary_applications: [] });
+  expect(output).toEqual({ item_id: 1, warnings, glossary_applications });
+  // 验证深拷贝隔离：修改输入嵌套数组与字段对象不得污染工作区投影结果。
+  if (warnings[0]?.code === "FOREIGN_CHAR_RESIDUE") warnings[0].fragments.push("mutated");
+  glossary_applications[0]!.fields[0]!.applied = true;
+  expect(output.warnings[0]).toEqual({
+    code: "FOREIGN_CHAR_RESIDUE",
+    target_field: "name_dst",
+    fragments: ["かな"],
+  });
+  expect(output.glossary_applications[0]?.fields[0]?.applied).toBe(false);
   expect(
     Check(AGENT_WORKSPACE_WARNING_SCHEMA, {
       ...output,

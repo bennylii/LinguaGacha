@@ -4528,7 +4528,8 @@ describe("AgentService", () => {
       reason: "remaining_count 仍是 4。",
     });
     const original_submit = AgentChat.prototype.submit;
-    vi.spyOn(AgentChat.prototype, "submit").mockImplementation(function (
+    // 原型 spy 不会被用例级 mockReset 恢复，显式还原避免后续用例命中这里的抛错实现。
+    const submit = vi.spyOn(AgentChat.prototype, "submit").mockImplementation(function (
       this: AgentChat,
       message,
       prepared,
@@ -4549,23 +4550,26 @@ describe("AgentService", () => {
         commandId,
       );
     });
+    try {
+      await service.send_message({ text: "提交失败", attachments: [] });
+      await wait_for_idle(service);
 
-    await service.send_message({ text: "提交失败", attachments: [] });
-    await wait_for_idle(service);
-
-    // 提交失败不写入历史，因此次数仍按 0 推导，原轮次保持成功收口。
-    const rounds = service
-      .get_snapshot()
-      .entries.filter(
-        (entry): entry is Extract<AgentEntry, { kind: "user_message" }> =>
-          entry.kind === "user_message",
-      );
-    expect(rounds).toHaveLength(1);
-    expect(rounds[0]).toMatchObject({ delivery: "round", status: "success" });
-    expect(service.get_snapshot()).toMatchObject({ state: "idle", autoContinue: null });
-    expect(diagnostics()).toMatchObject([
-      { level: "warning", content: { event: "operation_end", operation: "cleanup" } },
-    ]);
+      // 提交失败不写入历史，因此次数仍按 0 推导，原轮次保持成功收口。
+      const rounds = service
+        .get_snapshot()
+        .entries.filter(
+          (entry): entry is Extract<AgentEntry, { kind: "user_message" }> =>
+            entry.kind === "user_message",
+        );
+      expect(rounds).toHaveLength(1);
+      expect(rounds[0]).toMatchObject({ delivery: "round", status: "success" });
+      expect(service.get_snapshot()).toMatchObject({ state: "idle", autoContinue: null });
+      expect(diagnostics()).toMatchObject([
+        { level: "warning", content: { event: "operation_end", operation: "cleanup" } },
+      ]);
+    } finally {
+      submit.mockRestore();
+    }
   });
 
   it("自动继续轮次失败后自动重试定位该轮次", async () => {
