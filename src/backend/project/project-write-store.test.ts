@@ -277,34 +277,22 @@ describe("ProjectWriteStore", () => {
     ]);
   });
 
-  it("事务范围读取目标及同文协调成员，不依赖全量缓存", async () => {
+  it("事务内按目标主键读取条目，不依赖全量缓存", async () => {
     const { database, project_path, store } = await create_store("scope");
-    await seed_duplicate_items(database, project_path);
+    await seed_items(database, project_path);
     const all = vi.spyOn(database, "get_all_items");
-    const scope = vi.spyOn(ProjectDatabaseAccess.prototype, "read_item_write_scope");
+    const by_ids = vi.spyOn(ProjectDatabaseAccess.prototype, "get_items_by_ids");
     const first = await store.apply_translation_item_patches({
       projectPath: project_path,
-      items: [{ item_id: 1, patch: { status: "EXCLUDED" } }],
+      items: [{ item_id: 1, patch: { dst: "已译", status: "PROCESSED" } }],
       translationExtras: {},
     });
-    expect(first).toEqual({ changed_item_ids: [1, 2], section_revisions: { items: 1 } });
+    expect(first).toEqual({ changed_item_ids: [1], section_revisions: { items: 1 } });
     expect(all).not.toHaveBeenCalled();
-    expect(scope).toHaveBeenCalledWith(project_path, [1]);
-    await database.transaction(project_path, async (writer) =>
-      writer.set_items(project_path, [
-        ...(await writer.get_all_items(project_path)),
-        create_item({ id: 3, src: "同文", status: "DUPLICATED", file_path: "demo.txt", row: 2 }),
-      ]),
-    );
-    const second = await store.apply_translation_item_patches({
-      projectPath: project_path,
-      items: [{ item_id: 2, patch: { status: "EXCLUDED" } }],
-      translationExtras: {},
-    });
-    expect(second).toEqual({ changed_item_ids: [2, 3], section_revisions: { items: 2 } });
-    expect(scope).toHaveBeenLastCalledWith(project_path, [2]);
-    expect((await database.get_items_by_ids(project_path, [3]))[0]).toMatchObject({
-      status: "NONE",
+    expect(by_ids).toHaveBeenCalledWith(project_path, [1]);
+    expect((await database.get_items_by_ids(project_path, [1]))[0]).toMatchObject({
+      dst: "已译",
+      status: "PROCESSED",
     });
   });
 
@@ -483,81 +471,6 @@ describe("ProjectWriteStore", () => {
       source: "proofreading_apply_item_changes",
       updatedSections: ["items", "proofreading"],
       items: { mode: "delta", records: [{ item_id: 1 }] },
-    });
-  });
-
-  it("重翻重复项后同步收敛同文组并提交任务结果", async () => {
-    const { database, project_path, store, published_changes } =
-      await create_store("retranslation-duplicate");
-    await seed_duplicate_items(database, project_path);
-
-    const ack = await store.apply_retranslation_item_patches({
-      projectPath: project_path,
-      items: [
-        {
-          item_id: 2,
-          patch: { dst: "任务译文", status: "PROCESSED" },
-        },
-      ],
-      translationExtras: {
-        total_line: 1,
-        processed_line: 1,
-        error_line: 0,
-        line: 1,
-        total_tokens: 10,
-      },
-    });
-
-    expect(ack.changed_item_ids).toEqual([1, 2]);
-    expect(
-      (await read_items(database, project_path)).map(({ id, status }) => ({
-        id,
-        status,
-      })),
-    ).toEqual([
-      { id: 1, status: "DUPLICATED" },
-      { id: 2, status: "PROCESSED" },
-    ]);
-    expect((await read_meta(database, project_path)).translation_extras).toMatchObject({
-      total_line: 1,
-      processed_line: 1,
-      error_line: 0,
-      line: 1,
-      total_tokens: 10,
-    });
-    expect(published_changes.at(-1)).toMatchObject({
-      items: { mode: "delta", records: [{ item_id: 1 }, { item_id: 2 }] },
-    });
-  });
-
-  it("人工状态变化与同文组晋升使用同一事务和事件", async () => {
-    const { database, project_path, store, published_changes } =
-      await create_store("duplicate-coordination");
-    await seed_duplicate_items(database, project_path);
-
-    await store.apply_project_item_changes({
-      projectPath: project_path,
-      expectedSectionRevisions: { items: 0, proofreading: 0 },
-      source: "proofreading_apply_item_changes",
-      itemIds: [1],
-      prepareChanges: () => [
-        {
-          item_id: 1,
-          current: { dst: "", name_dst: null, status: "NONE" },
-          next: { dst: "", name_dst: null, status: "EXCLUDED" },
-        },
-      ],
-    });
-
-    expect(
-      (await read_items(database, project_path)).map(({ id, status }) => ({ id, status })),
-    ).toEqual([
-      { id: 1, status: "EXCLUDED" },
-      { id: 2, status: "NONE" },
-    ]);
-    expect(published_changes.at(-1)).toMatchObject({
-      updatedSections: ["items", "proofreading"],
-      items: { mode: "delta", records: [{ item_id: 1 }, { item_id: 2 }] },
     });
   });
 
@@ -1000,42 +913,6 @@ describe("ProjectWriteStore", () => {
     });
   });
 
-  it("Agent 提交按事务内同文组事实返回全部实际 Item 变化", async () => {
-    const { database, project_path, store, published_changes } = await create_store(
-      "agent-duplicate-coordination",
-    );
-    await seed_duplicate_items(database, project_path);
-    const representative = (await read_items(database, project_path))[0]!;
-
-    const ack = await store.apply_agent_workspace_changes({
-      projectPath: project_path,
-      source: "agent_workspace_apply",
-      batch: agent_batch({
-        items: [
-          {
-            line: 1,
-            item_id: 1,
-            fp: String(project_agent_workspace_item(representative)["fp"]),
-            update: { status: "EXCLUDED" },
-          },
-        ],
-        quality: {},
-        prompts: [],
-      }),
-    });
-
-    expect(ack.applied.items).toEqual({ updated: 2 });
-    expect(
-      (await read_items(database, project_path)).map(({ id, status }) => ({ id, status })),
-    ).toEqual([
-      { id: 1, status: "EXCLUDED" },
-      { id: 2, status: "NONE" },
-    ]);
-    expect(published_changes.at(-1)).toMatchObject({
-      items: { mode: "delta", records: [{ item_id: 1 }, { item_id: 2 }] },
-    });
-  });
-
   it("Agent 无实际变化时不推进 revision 或发布事件", async () => {
     const project_event_handler = vi.fn();
     const { database, project_path, store, published_changes } = await create_store(
@@ -1259,40 +1136,6 @@ describe("ProjectWriteStore", () => {
   }
 
   /** 为各写入入口提供同一组代表与被动重复事实，只让测试覆盖自身差异。 */
-  async function seed_duplicate_items(
-    database: ProjectDatabase,
-    project_path: string,
-  ): Promise<void> {
-    await database.transaction(project_path, (writer) =>
-      writer.set_items(
-        project_path,
-        [
-          {
-            id: 1,
-            src: "同文",
-            dst: "",
-            name_dst: null,
-            status: "NONE",
-            file_path: "demo.txt",
-            row: 0,
-          },
-          {
-            id: 2,
-            src: "同文",
-            dst: "",
-            name_dst: null,
-            status: "DUPLICATED",
-            file_path: "demo.txt",
-            row: 1,
-          },
-        ].map((item) => create_item(item)),
-      ),
-    );
-    await database.transaction(project_path, (writer) =>
-      writer.set_meta(project_path, "skip_duplicate_source_text_enable", true),
-    );
-  }
-
   async function read_items(
     database: ProjectDatabase,
     project_path: string,

@@ -1,9 +1,12 @@
 import type { ItemMigrationPayload } from "./item-migration";
 import type { DatabaseSync } from "node:sqlite";
 
-import { is_item_status } from "../../../domain/item";
 import { read_json_integer } from "../../../domain/json";
-import { write_item_migration, normalize_migration_file_type } from "./item-migration";
+import {
+  is_legacy_item_status,
+  write_item_migration,
+  normalize_migration_file_type,
+} from "./item-migration";
 
 // item 持久状态的旧值与当前稳定值映射，迁移后业务层不再过滤旧运行态。
 const LEGACY_PROCESSED_IN_PAST = "PROCESSED_IN_PAST";
@@ -81,5 +84,5 @@ function normalize_item_status_value(value: unknown): string {
   if (raw_value === LEGACY_PROCESSING) {
     return CURRENT_NONE;
   }
-  return is_item_status(raw_value) ? raw_value : CURRENT_NONE;
+  return is_legacy_item_status(raw_value) ? raw_value : CURRENT_NONE;
 }

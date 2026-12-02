@@ -2,63 +2,33 @@ import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { expect, it } from "vitest";
 import { JsonTool } from "../../shared/utils/json-tool";
-import {
-  ITEM_DUPLICATE_SCOPE_HASH_INDEX,
-  ITEM_DUPLICATE_SCOPE_TABLE,
-} from "../database/item-duplicate-scope";
 import type { DatabaseWritebackMigration } from "./migration-types";
 import {
-  mark_project_writeback_migration_applied,
   run_project_database_migrations,
   PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY,
 } from "./database-migrations";
-import { ITEM_DUPLICATE_SCOPE_MIGRATION_ID } from "./database/project-item-duplicate-scope-migration";
 /** 按持久化 JSON 读取迁移完成标记。 */
 function read_meta(db: DatabaseSync, key: string): unknown {
   const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(key);
   return row === undefined ? null : JsonTool.parseStrict(String(row["value"]));
 }
 
-it("schema 幂等创建重复范围表和哈希索引", () => {
+it("schema 幂等清理旧版分叉遗留的重复范围表和哈希索引", () => {
   using db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE item_duplicate_scope (item_id INTEGER PRIMARY KEY, hash BLOB NOT NULL);
+    CREATE INDEX idx_item_duplicate_scope_hash ON item_duplicate_scope(hash);
+  `);
   run_project_database_migrations(db, "1.0.0", []);
   const read_schema_names = () =>
     db
-      .prepare("SELECT type, name FROM sqlite_master WHERE name IN (?, ?) ORDER BY type, name")
-      .all(ITEM_DUPLICATE_SCOPE_TABLE, ITEM_DUPLICATE_SCOPE_HASH_INDEX);
-  const expected = [
-    { type: "index", name: ITEM_DUPLICATE_SCOPE_HASH_INDEX },
-    { type: "table", name: ITEM_DUPLICATE_SCOPE_TABLE },
-  ];
-  expect(read_schema_names()).toEqual(expected);
+      .prepare(
+        "SELECT type, name FROM sqlite_master WHERE name IN ('item_duplicate_scope', 'idx_item_duplicate_scope_hash')",
+      )
+      .all();
+  expect(read_schema_names()).toEqual([]);
   run_project_database_migrations(db, "1.0.0", []);
-  expect(read_schema_names()).toEqual(expected);
-});
-
-it("打开流程可延迟重复范围回填并由调用方补记完成", () => {
-  using db = new DatabaseSync(":memory:");
-  db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, data TEXT NOT NULL)");
-  db.prepare("INSERT INTO items VALUES (1, ?)").run(
-    JSON.stringify({ src: "正文", file_path: "a.txt", status: "NONE" }),
-  );
-  expect(
-    run_project_database_migrations(db, "1.0.0", undefined, {
-      defer_duplicate_scope_migration: true,
-    }),
-  ).toEqual({ duplicate_scope_migration_pending: true });
-  expect(read_meta(db, PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY)).not.toContain(
-    ITEM_DUPLICATE_SCOPE_MIGRATION_ID,
-  );
-
-  mark_project_writeback_migration_applied(db, ITEM_DUPLICATE_SCOPE_MIGRATION_ID);
-  expect(read_meta(db, PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY)).toContain(
-    ITEM_DUPLICATE_SCOPE_MIGRATION_ID,
-  );
-  expect(
-    run_project_database_migrations(db, "1.0.0", undefined, {
-      defer_duplicate_scope_migration: true,
-    }),
-  ).toEqual({ duplicate_scope_migration_pending: false });
+  expect(read_schema_names()).toEqual([]);
 });
 
 it("按顺序建库和写回，失败原子回滚，重试及重复打开保留完成记录", () => {
@@ -259,20 +229,12 @@ it.each([false, true])("真实旧工程完整升级及早期步骤已完成：%s
     dst: "译文",
     extra_field: { renpy_rpy: { v: 1 } },
   });
-  expect(
-    db.prepare(`SELECT item_id FROM ${ITEM_DUPLICATE_SCOPE_TABLE} ORDER BY item_id`).all(),
-  ).toEqual([{ item_id: 1 }, { item_id: 2 }, { item_id: 4 }]);
-  expect(
-    db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
-      .get(ITEM_DUPLICATE_SCOPE_HASH_INDEX),
-  ).toBeDefined();
   expect(read_meta(db, PROJECT_DATABASE_APPLIED_WRITEBACK_MIGRATIONS_META_KEY)).toEqual([
     ...early_ids,
     "project-item-public-contract",
     "asset-file-type",
     "renpy-rpy-file-type",
-    "project-item-duplicate-scope",
+    "item-duplicated-status",
   ]);
   expect(db.prepare("SELECT sort_order FROM assets").get()?.["sort_order"]).toBe(0);
   const meta = db.prepare("SELECT * FROM meta ORDER BY key").all();

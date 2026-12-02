@@ -1,8 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import { create_item } from "../../../domain/item";
 import { is_json_record } from "../../../domain/json";
 import { JsonTool } from "../../../shared/utils/json-tool";
-import { create_item_duplicate_scope_writer } from "../../database/item-duplicate-scope";
 import { row_number, row_text } from "../migration-row";
 
 // 固定已发布 `.lg` 的条目类型，新增解析器不应扩大历史迁移值域；`MD` 留给打开期重建。
@@ -23,6 +21,21 @@ const LEGACY_ITEM_FILE_TYPES = new Set<string>([
   "KVJSON",
   "MESSAGEJSON",
 ]);
+// 固定已发布条目状态值域，使历史迁移在 `item-duplicated-status` 运行前仍保留旧状态。
+const LEGACY_ITEM_STATUSES = new Set<string>([
+  "NONE",
+  "PROCESSED",
+  "ERROR",
+  "EXCLUDED",
+  "RULE_SKIPPED",
+  "LANGUAGE_SKIPPED",
+  "DUPLICATED",
+]);
+
+export function is_legacy_item_status(value: unknown): boolean {
+  return typeof value === "string" && LEGACY_ITEM_STATUSES.has(value);
+}
+
 export type ItemMigrationPayload = Record<string, unknown>;
 
 /** 历史条目迁移共用逐行写回机制，各迁移步骤拥有字段和顺序语义。 */
@@ -30,34 +43,27 @@ export function write_item_migration(
   db: DatabaseSync,
   normalize: (item: ItemMigrationPayload) => { data: ItemMigrationPayload; changed: boolean },
 ): void {
-  const scope_writer = create_item_duplicate_scope_writer(db);
-  const rows = db.prepare("SELECT id, data FROM items ORDER BY id").iterate();
   const update = db.prepare("UPDATE items SET data = ? WHERE id = ?");
+  for (const { id, data } of read_migration_items(db)) {
+    const result = normalize(data);
+    if (result.changed) update.run(JsonTool.stringifyStrict(result.data), id);
+  }
+}
+
+/** 按主键顺序读取可迁移的条目，保留损坏的原始记录。 */
+export function* read_migration_items(
+  db: DatabaseSync,
+): Generator<{ id: number; data: ItemMigrationPayload }> {
+  const rows = db.prepare("SELECT id, data FROM items ORDER BY id").iterate();
   for (const row of rows) {
-    const item_id = row_number(row, "id");
-    let written: ItemMigrationPayload | null = null;
+    let parsed: unknown;
     try {
-      const parsed = JsonTool.parseStrict<unknown>(row_text(row, "data"));
-      if (!is_json_record(parsed)) continue;
-      const result = normalize(parsed);
-      if (result.changed) {
-        update.run(JsonTool.stringifyStrict(result.data), item_id);
-        written = result.data;
-      }
+      parsed = JsonTool.parseStrict<unknown>(row_text(row, "data"));
     } catch {
-      // 保留历史逐行容错边界：失败行原文留存。收窄到解析异常属于独立行为修正。
+      continue; // 保留仍可恢复的原始内容。
     }
-    // 范围成员写入失败不能静默留缺口，因此放在逐行容错边界之外。
-    if (written !== null && scope_writer !== null) {
-      const item = create_item(written);
-      scope_writer.write({
-        item_id,
-        status: item.status,
-        file_path: item.file_path,
-        src: item.src,
-        name_src: item.name_src,
-      });
-    }
+    if (!is_json_record(parsed)) continue;
+    yield { id: row_number(row, "id"), data: parsed };
   }
 }
 

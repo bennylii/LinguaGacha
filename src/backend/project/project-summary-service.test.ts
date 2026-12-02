@@ -598,7 +598,9 @@ describe("ProjectSummaryService", () => {
     first_counts.resolve({
       revision: 10,
       counts: [
-        ...build_status_counts([create_item({ id: 1, file_path: "a.txt", status: "DUPLICATED" })]),
+        ...build_status_counts([
+          create_item({ id: 1, file_path: "a.txt", status: "RULE_SKIPPED" }),
+        ]),
       ],
     });
     await clearing;
@@ -697,7 +699,7 @@ describe("ProjectSummaryService", () => {
     await session_state.mark_loaded(project_path);
     let counts = build_status_counts([
       create_item({ id: 1, file_path: "a.txt", status: "NONE" }),
-      create_item({ id: 2, file_path: "b.txt", status: "DUPLICATED" }),
+      create_item({ id: 2, file_path: "b.txt", status: "RULE_SKIPPED" }),
     ]);
     const status_counts_reader = {
       read: async (): Promise<ProjectStatusCountsSnapshot> => ({

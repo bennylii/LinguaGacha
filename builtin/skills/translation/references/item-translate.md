@@ -17,7 +17,7 @@
 
 - 用户按文件、状态、文本条件或排除项限定范围时，在同一脚本中解析为 `item_id` 列表。
 - 范围内有 `ERROR` 条目且用户没有决定时，说明数量，并用 `ask_user` 提供重试或跳过选项。
-- `PROCESSED`、`EXCLUDED`、`RULE_SKIPPED`、`LANGUAGE_SKIPPED`、`DUPLICATED` 只在用户指定时，或经「可见文本补漏」确认后纳入。
+- `PROCESSED`、`EXCLUDED`、`RULE_SKIPPED`、`LANGUAGE_SKIPPED` 只在用户指定时，或经「可见文本补漏」确认后纳入。
 
 开始翻译前只确认格式、范围和数量。不通读正文，不分析人物、剧情或警告，不搜索原稿。
 

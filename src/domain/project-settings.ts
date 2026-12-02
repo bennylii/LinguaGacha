@@ -20,11 +20,8 @@ export const DEFAULT_PROJECT_LANGUAGE_SETTINGS: ProjectLanguageSettings = Object
   target_language: "ZH",
 });
 
-/** 两个开关属于应用设置；项目 meta 只记录最近一次预过滤采用的值。 */
-export const APP_PREFILTER_SETTING_KEYS = [
-  "mtool_optimizer_enable",
-  "skip_duplicate_source_text_enable",
-] as const;
+/** 预过滤开关属于应用设置；项目 meta 只记录最近一次预过滤采用的值。 */
+export const APP_PREFILTER_SETTING_KEYS = ["mtool_optimizer_enable"] as const;
 export type AppPrefilterSettingKey = (typeof APP_PREFILTER_SETTING_KEYS)[number];
 export type AppPrefilterSettings = Readonly<Pick<SettingSnapshot, AppPrefilterSettingKey>>;
 
@@ -61,13 +58,6 @@ export function read_project_prefilter_settings(meta: unknown): AppPrefilterSett
         DEFAULT_SETTING.mtool_optimizer_enable,
       ),
     ),
-    skip_duplicate_source_text_enable: read_json_boolean(
-      record["skip_duplicate_source_text_enable"],
-      read_json_boolean(
-        prefilter_config["skip_duplicate_source_text_enable"],
-        DEFAULT_SETTING.skip_duplicate_source_text_enable,
-      ),
-    ),
   };
 }
 
@@ -76,7 +66,6 @@ export function read_app_prefilter_settings(setting: unknown): AppPrefilterSetti
   const snapshot = normalize_setting_snapshot(setting);
   return {
     mtool_optimizer_enable: snapshot.mtool_optimizer_enable,
-    skip_duplicate_source_text_enable: snapshot.skip_duplicate_source_text_enable,
   };
 }
 

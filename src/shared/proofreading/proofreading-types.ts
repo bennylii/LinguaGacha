@@ -72,7 +72,7 @@ export const PROOFREADING_OUTCOME_GROUPS = [
   {
     code: "not_required",
     selected_by_default: false,
-    outcome_codes: ["EXCLUDED", "DUPLICATED", "RULE_SKIPPED", "LANGUAGE_SKIPPED"],
+    outcome_codes: ["EXCLUDED", "RULE_SKIPPED", "LANGUAGE_SKIPPED"],
   },
 ] as const;
 
@@ -87,7 +87,6 @@ export const PROOFREADING_STATUS_ORDER = [
   "LANGUAGE_SKIPPED",
   "EXCLUDED",
   "RULE_SKIPPED",
-  "DUPLICATED",
 ] as const;
 
 export type ProofreadingFilterOptions = {

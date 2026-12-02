@@ -45,7 +45,6 @@ export function classify_project_translation_status(
     case "EXCLUDED":
     case "RULE_SKIPPED":
     case "LANGUAGE_SKIPPED":
-    case "DUPLICATED":
       return "skipped";
     default:
       return "pending";

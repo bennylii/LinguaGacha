@@ -3,7 +3,6 @@ import {
   Ban,
   CircleCheck,
   CircleMinus,
-  CopyX,
   Eraser,
   Eye,
   ListChecks,
@@ -107,9 +106,6 @@ function resolve_status_icon(status: string): typeof AlertCircle | null {
   }
   if (status === "RULE_SKIPPED") {
     return ListX;
-  }
-  if (status === "DUPLICATED") {
-    return CopyX;
   }
 
   return null;

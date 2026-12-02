@@ -31,7 +31,7 @@ function create_item(
   };
 }
 
-/** 项目条目快照供预过滤与重复协调共同使用。 */
+/** 项目条目快照供预过滤测试使用。 */
 function create_state(items: ProjectItemPublicRecord[]): ProjectWriteState {
   return {
     files: {
@@ -58,7 +58,6 @@ describe("apply_remote_translations", () => {
       ]),
       source_language: "ALL",
       mtool_optimizer_enable: false,
-      skip_duplicate_source_text_enable: false,
     });
 
     const result = apply_remote_translations(
@@ -86,7 +85,6 @@ describe("apply_remote_translations", () => {
       state: create_state([create_item(1, { src: "a" })]),
       source_language: "ALL",
       mtool_optimizer_enable: false,
-      skip_duplicate_source_text_enable: false,
     });
 
     expect(apply_remote_translations(output, new Map(), "script.txt")).toBe(output);
@@ -114,7 +112,6 @@ describe("compute_project_prefilter_write", () => {
       state,
       source_language: "JA",
       mtool_optimizer_enable: false,
-      skip_duplicate_source_text_enable: false,
     });
     const progress = build_translation_extras_from_items({
       progress: normalize_batch_translation_progress(undefined),
@@ -132,20 +129,19 @@ describe("compute_project_prefilter_write", () => {
     result.items["1"]!.status = "PROCESSED";
     expect(original.status).toBe("NONE");
   });
-  it("稀疏身份与输入顺序不影响重复代表项，输出仍按身份索引", () => {
+  it("稀疏身份与输入顺序不影响输出按身份索引，重复原文保留各自独立状态", () => {
     const later = create_item(9001, { src: "同文" });
-    const first = create_item(7, { src: "同文", status: "DUPLICATED" });
+    const first = create_item(7, { src: "同文" });
     const result = compute_project_prefilter_write({
       state: { files: create_state([]).files, items: { later, first } },
       source_language: "ZH",
       mtool_optimizer_enable: false,
-      skip_duplicate_source_text_enable: true,
     });
     expect(Object.keys(result.items)).toEqual(["7", "9001"]);
     expect(result.items["7"]!.status).toBe("NONE");
-    expect(result.items["9001"]!.status).toBe("DUPLICATED");
-    expect(result.translation_extras.total_line).toBe(1);
-    expect([later.status, first.status]).toEqual(["NONE", "DUPLICATED"]);
+    expect(result.items["9001"]!.status).toBe("NONE");
+    expect(result.translation_extras.total_line).toBe(2);
+    expect([later.status, first.status]).toEqual(["NONE", "NONE"]);
   });
   it("按正文与可见姓名判断翻译候选，正文特殊规则不作用于姓名", () => {
     const result = compute_project_prefilter_write({
@@ -160,7 +156,6 @@ describe("compute_project_prefilter_write", () => {
       ]),
       source_language: "JA",
       mtool_optimizer_enable: false,
-      skip_duplicate_source_text_enable: false,
     });
 
     expect(Object.values(result.items).map((item) => item.status)).toEqual([
@@ -183,7 +178,6 @@ describe("compute_project_prefilter_write", () => {
       ]),
       source_language: "JA",
       mtool_optimizer_enable: false,
-      skip_duplicate_source_text_enable: false,
     });
 
     expect(result.items["1"]?.status).toBe("LANGUAGE_SKIPPED");
@@ -203,7 +197,6 @@ describe("compute_project_prefilter_write", () => {
       ]),
       source_language: "JA",
       mtool_optimizer_enable: false,
-      skip_duplicate_source_text_enable: false,
     });
 
     expect(result.items["1"]).toMatchObject({
@@ -225,54 +218,8 @@ describe("compute_project_prefilter_write", () => {
       ]),
       source_language: "ZH",
       mtool_optimizer_enable: false,
-      skip_duplicate_source_text_enable: false,
     });
 
     expect(result.items["1"]?.status).toBe("RULE_SKIPPED");
-  });
-
-  it("启用同文件重复过滤时只保留首个可翻译条目", () => {
-    const result = compute_project_prefilter_write({
-      state: create_state([create_item(1, { src: "同文" }), create_item(2, { src: "同文" })]),
-      source_language: "ZH",
-      mtool_optimizer_enable: false,
-      skip_duplicate_source_text_enable: true,
-    });
-
-    expect(result.items["1"]?.status).toBe("NONE");
-    expect(result.items["2"]?.status).toBe("DUPLICATED");
-  });
-
-  it("不同角色分别保留可翻译条目", () => {
-    const result = compute_project_prefilter_write({
-      state: create_state([
-        create_item(1, { src: "同文", name_src: "甲" }),
-        create_item(2, { src: "同文", name_src: "乙" }),
-        create_item(3, { src: "同文", name_src: "甲" }),
-      ]),
-      source_language: "ZH",
-      mtool_optimizer_enable: false,
-      skip_duplicate_source_text_enable: true,
-    });
-
-    expect(Object.values(result.items).map((item) => item.status)).toEqual([
-      "NONE",
-      "NONE",
-      "DUPLICATED",
-    ]);
-  });
-
-  it("关闭重复过滤时旧 DUPLICATED 会回到可处理状态", () => {
-    const result = compute_project_prefilter_write({
-      state: create_state([
-        create_item(1, { src: "同文" }),
-        create_item(2, { src: "同文", status: "DUPLICATED" }),
-      ]),
-      source_language: "ZH",
-      mtool_optimizer_enable: false,
-      skip_duplicate_source_text_enable: false,
-    });
-
-    expect(result.items["2"]?.status).toBe("NONE");
   });
 });

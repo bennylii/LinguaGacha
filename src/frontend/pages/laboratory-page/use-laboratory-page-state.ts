@@ -9,11 +9,7 @@ import { is_runtime_busy } from "@frontend/app/state/runtime-activity-store";
 import { useSettingsEditor } from "@frontend/features/settings-editor/use-settings-editor";
 import type { SettingsSnapshot } from "@frontend/app/state/desktop-state-context";
 
-const LABORATORY_PENDING_FIELDS = [
-  "prompt_enhancement_enable",
-  "mtool_optimizer_enable",
-  "skip_duplicate_source_text_enable",
-] as const;
+const LABORATORY_PENDING_FIELDS = ["prompt_enhancement_enable", "mtool_optimizer_enable"] as const;
 
 export type LaboratoryField = (typeof LABORATORY_PENDING_FIELDS)[number];
 type LaboratorySnapshot = Pick<SettingsSnapshot, LaboratoryField>;
@@ -30,7 +26,6 @@ function build_laboratory_snapshot(settings: SettingsSnapshot): LaboratorySnapsh
   return {
     prompt_enhancement_enable: settings.prompt_enhancement_enable,
     mtool_optimizer_enable: settings.mtool_optimizer_enable,
-    skip_duplicate_source_text_enable: settings.skip_duplicate_source_text_enable,
   };
 }
 

@@ -10,7 +10,6 @@ it("完成接受正文原值，其余状态不提供写回结果", () => {
       "EXCLUDED",
       "RULE_SKIPPED",
       "LANGUAGE_SKIPPED",
-      "DUPLICATED",
     ] as const) {
       expect(read_translation_for_generation({ status, dst })).toBeUndefined();
     }

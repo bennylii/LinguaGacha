@@ -28,7 +28,7 @@ const meta = JSON.parse(await readFile(ws.contract.datasets.project_meta.path, '
 
 - `src` 非空
 - `dst` 或 `name_dst` 至少一个非空
-- 状态不是 `EXCLUDED`、`DUPLICATED`、`RULE_SKIPPED`、`LANGUAGE_SKIPPED`
+- 状态不是 `EXCLUDED`、`RULE_SKIPPED`、`LANGUAGE_SKIPPED`
 
 用户指定文件、条目或起止条目时按用户范围收窄，并把收窄条件写入进度文件。范围一经确定不再变动，中途发现范围不合理时先向用户说明再重新开始。
 

@@ -16,10 +16,5 @@ export const en_us_laboratory_page = {
       description:
         "For MTool text, <emphasis> cuts translation time and tokens by up to 40%</emphasis>, enabled by default",
     },
-    skip_duplicate_source_text_enable: {
-      title: "Skip Duplicate Source Text",
-      description:
-        "Entries with identical text across the project share <emphasis>one translation</emphasis>, enabled by default",
-    },
   },
 } satisfies LocaleMessageSchema<typeof zh_cn_laboratory_page>;

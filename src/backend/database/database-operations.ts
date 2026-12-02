@@ -11,10 +11,7 @@ import { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/no
 import { NativeFs, default_native_fs } from "../../native/native-fs";
 import * as AppErrors from "../../shared/error";
 import { database_error, database_cleanup_error } from "./database-error";
-import {
-  run_project_database_migrations,
-  type ProjectDatabaseMigrationResult,
-} from "../migration/database-migrations";
+import { run_project_database_migrations } from "../migration/database-migrations";
 import { ZstdTool } from "./zstd-tool";
 import { AgentChatStorage } from "./agent-chat-storage";
 import { ProjectDatabaseAccess } from "./project-database-access";
@@ -177,9 +174,8 @@ export class ProjectDatabase {
   public async prepare(
     project_path: string,
     confirmed_target_app_version?: unknown,
-    options: Readonly<{ defer_duplicate_scope_migration?: boolean }> = {},
-  ): Promise<ProjectDatabaseMigrationResult> {
-    return await this.use_connection(
+  ): Promise<void> {
+    await this.use_connection(
       project_path,
       async (record) => {
         const target = read_project_file_version(record.db);
@@ -197,21 +193,12 @@ export class ProjectDatabase {
           });
         }
         this.enable_project_writes(record);
-        let migrations: ProjectDatabaseMigrationResult;
         try {
-          migrations = run_project_database_migrations(
-            record.db,
-            this.current_app_version,
-            undefined,
-            options.defer_duplicate_scope_migration === true
-              ? { defer_duplicate_scope_migration: true }
-              : {},
-          );
+          run_project_database_migrations(record.db, this.current_app_version);
         } catch (error) {
           throw database_error(error, project_path, "migration");
         }
         this.apply_project_storage_mode(record.identity_key, record.db);
-        return migrations;
       },
       true,
       "query",
@@ -435,11 +422,6 @@ export class ProjectDatabase {
   ): Promise<ReturnType<ProjectDatabaseAccess["get_all_items"]>> {
     return this.read(args[0], (reader) => reader.get_all_items(...args));
   }
-  public get_duplicate_coordination_items(
-    ...args: Parameters<ProjectDatabaseAccess["get_duplicate_coordination_items"]>
-  ): Promise<ReturnType<ProjectDatabaseAccess["get_duplicate_coordination_items"]>> {
-    return this.read(args[0], (reader) => reader.get_duplicate_coordination_items(...args));
-  }
   public get_item_count(
     ...args: Parameters<ProjectDatabaseAccess["get_item_count"]>
   ): Promise<ReturnType<ProjectDatabaseAccess["get_item_count"]>> {
@@ -459,11 +441,6 @@ export class ProjectDatabase {
     ...args: Parameters<ProjectDatabaseAccess["read_items_window"]>
   ): Promise<ReturnType<ProjectDatabaseAccess["read_items_window"]>> {
     return this.read(args[0], (reader) => reader.read_items_window(...args));
-  }
-  public read_item_write_scope(
-    ...args: Parameters<ProjectDatabaseAccess["read_item_write_scope"]>
-  ): Promise<ReturnType<ProjectDatabaseAccess["read_item_write_scope"]>> {
-    return this.read(args[0], (reader) => reader.read_item_write_scope(...args));
   }
   /**
    * 连接作用域内按资产顺序流式消费条目，回调结束后连接关闭。

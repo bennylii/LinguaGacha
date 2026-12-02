@@ -2069,7 +2069,6 @@ describe("ProjectContentService", () => {
     const settings = {
       source_language: "ALL",
       mtool_optimizer_enable: true,
-      skip_duplicate_source_text_enable: false,
     };
     await database.transaction(lg_path, (writer) => writer.upsert_meta_entries(lg_path, settings));
     const summary = new ProjectSummaryService(session_state, database, {
@@ -2228,7 +2227,6 @@ describe("ProjectContentService", () => {
     expect(await read_meta(database, lg_path, "prefilter_config", {})).toEqual({
       source_language: "JA",
       mtool_optimizer_enable: true,
-      skip_duplicate_source_text_enable: true,
     });
     expect(publish_project_change.mock.calls[0]?.[0]).toMatchObject({
       projectPath: lg_path,

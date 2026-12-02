@@ -39,7 +39,6 @@ import {
   type QualityRuleEntry,
   type QualityRuleKind,
 } from "../../../domain/quality";
-import { read_project_prefilter_settings } from "../../../domain/project-settings";
 import * as AppErrors from "../../../shared/error";
 import {
   AGENT_DOCUMENT_MAX_BYTES,
@@ -210,7 +209,7 @@ export class AgentWorkspaceService {
         | "read_pdf_document"
         | "read_pdf_documents"
         | "read_file_counts"
-        | "read_item_write_scope"
+        | "get_items_by_ids"
         | "read_items_in_asset_order"
       >;
       knowledge: Pick<ProjectKnowledgeService, "read">; // 投影与知识页共用补位模板
@@ -907,14 +906,10 @@ export class AgentWorkspaceService {
         const quality = this.options.cache.quality.readBlock(); // 读取边界已校验规则，预演只借用当前事实。
         const item_target_ids = parsed.batch.items.map((intent) => intent.item_id);
         const current: AgentWorkspaceCurrentFacts = {
-          // 与事务侧共用写入范围，显式目标之外的重复组由协调成员补齐。
           items:
             item_target_ids.length === 0
               ? []
-              : await this.options.database.read_item_write_scope(
-                  active.projectPath,
-                  item_target_ids,
-                ),
+              : await this.options.database.get_items_by_ids(active.projectPath, item_target_ids),
           pdfDocuments: (
             await Promise.all(
               [...new Set(parsed.batch.pages.map((intent) => intent.file_path))].map(
@@ -935,7 +930,6 @@ export class AgentWorkspaceService {
           ...(parsed.batch.knowledge.length > 0
             ? { knowledge: await this.options.database.read_knowledge(active.projectPath) }
             : {}),
-          duplicateFilterEnabled: await this.read_duplicate_filter_enabled(active.projectPath),
         };
         preview = resolve_agent_workspace_writes({ batch: parsed.batch, current });
         all_rejected = normalize_workspace_rejections(
@@ -1022,12 +1016,6 @@ export class AgentWorkspaceService {
           read_json_integer(active.revisions[section], 0),
       );
     return { snapshotFresh: snapshot_fresh, projectCompatible: project_compatible };
-  }
-
-  /** Agent 预演读取项目持久镜像，确保审批采用与事务提交相同的重复过滤口径。 */
-  private async read_duplicate_filter_enabled(project_path: string): Promise<boolean> {
-    const meta = await this.options.database.get_all_meta(project_path);
-    return read_project_prefilter_settings(meta).skip_duplicate_source_text_enable;
   }
 
   /** apply 仍要求已有脚本准备出的活动快照。 */

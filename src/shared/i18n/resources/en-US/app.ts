@@ -99,7 +99,6 @@ export const en_us_app = {
   project_settings_alignment: {
     field: {
       mtool_optimizer_enable: "MTool optimizer",
-      skip_duplicate_source_text_enable: "Skip duplicate source text",
     },
   },
   close_confirm: {

@@ -8,7 +8,6 @@ import { normalize_item_name_field, type ProjectItemPublicRecord } from "../../d
 
 import { should_skip_by_language_prefilter } from "../../shared/prefilter/language-prefilter";
 import { read_item_translation_candidates } from "../../shared/prefilter/item-prefilter";
-import { coordinate_project_duplicate_statuses } from "../../shared/project/project-item-duplicates";
 
 export type ProjectWriteState = {
   files: Record<string, ProjectFileRecord>; // 按 `rel_path` 索引的完整文件集合。
@@ -21,7 +20,6 @@ export type ProjectPrefilterWriteOutput = {
   prefilter_config: {
     source_language: string; // 旧项目读取仍需要的预过滤源语言镜像
     mtool_optimizer_enable: boolean; // 旧项目读取仍需要的 MTool 镜像
-    skip_duplicate_source_text_enable: boolean; // 旧项目读取仍需要的重复过滤镜像
   };
 };
 
@@ -30,7 +28,6 @@ export type ProjectPrefilterWriteInput = {
   progress?: BatchTranslationProgress; // 缺省时从空翻译进度开始
   source_language: string; // 源语言预过滤口径
   mtool_optimizer_enable: boolean; // 是否启用 KVJSON 优化预过滤
-  skip_duplicate_source_text_enable: boolean; // 是否启用重复项过滤
 };
 
 /**
@@ -95,7 +92,7 @@ export function compute_project_prefilter_write(
 
   for (const item of items) {
     const file_type = input.state.files[item.file_path]?.file_type;
-    if (item.status === "LANGUAGE_SKIPPED" || item.status === "DUPLICATED") {
+    if (item.status === "LANGUAGE_SKIPPED") {
       item.status = "NONE";
     }
     // KVJSON 的 RULE_SKIPPED 可能来自可切换的 MTool 优化，需按通用规则和当前开关重算。
@@ -154,15 +151,6 @@ export function compute_project_prefilter_write(
     }
   }
 
-  const duplicate_changes = coordinate_project_duplicate_statuses(
-    items,
-    input.skip_duplicate_source_text_enable,
-  );
-  for (const change of duplicate_changes) {
-    const item = item_index[String(change.item_id)];
-    if (item !== undefined) item.status = change.status;
-  }
-
   const translation_extras = build_translation_extras_from_items({
     progress: input.progress ?? normalize_batch_translation_progress(undefined),
     items,
@@ -175,14 +163,13 @@ export function compute_project_prefilter_write(
     prefilter_config: {
       source_language: input.source_language,
       mtool_optimizer_enable: input.mtool_optimizer_enable,
-      skip_duplicate_source_text_enable: input.skip_duplicate_source_text_enable,
     },
   };
 }
 
 /**
  * 新建远程小说工程时套用站点已有译文；只补齐预过滤后仍待翻译的条目，
- * 过滤、重复与人工排除状态保持预过滤结果。
+ * 过滤与人工排除状态保持预过滤结果。
  */
 export function apply_remote_translations(
   output: ProjectPrefilterWriteOutput,

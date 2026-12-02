@@ -18,6 +18,7 @@ import {
   build_project_item_public_record,
   PROJECT_ITEM_WRITE_SCHEMA,
   type Item,
+  type ProjectItemPublicRecord,
 } from "../../domain/item";
 import { Type } from "typebox";
 import { Compile } from "typebox/compile";
@@ -31,7 +32,6 @@ import {
   is_task_progress_status,
   normalize_batch_translation_progress,
 } from "../../domain/batch-translation";
-import { read_project_prefilter_settings } from "../../domain/project-settings";
 
 import type {
   ProjectDataSection,
@@ -40,11 +40,6 @@ import type {
 } from "../../shared/project-event";
 import * as AppErrors from "../../shared/error";
 import { apply_project_item_field_patch } from "../../shared/project/project-item-update";
-import {
-  plan_project_item_changes,
-  type ProjectItemPlannedChange,
-  type ProjectItemWriteRecord,
-} from "../../shared/project/project-item-write-planner";
 import { create_quality_rule_entry_id } from "../../shared/quality/quality-rule-entry";
 import { get_section_revision } from "./project-data-reader";
 import type { ProjectChangePublisher } from "./project-write-event-adapter";
@@ -216,14 +211,14 @@ export class ProjectWriteStore {
     });
   }
 
-  /** 人工 Item 意图与重复组被动状态在同一事务快照上规划并提交。 */
+  /** 人工 Item 意图在同一事务快照上规划并提交。 */
   public async apply_project_item_changes(request: {
     projectPath: string;
     expectedSectionRevisions: ProjectExpectedSectionRevisions;
     source: string;
     itemIds: number[];
     prepareChanges: (
-      items: ReadonlyMap<number, ProjectItemWriteRecord>,
+      items: ReadonlyMap<number, ProjectItemPublicRecord>,
     ) => ProjectItemWriteChange[];
   }): Promise<ProjectWriteResult> {
     if (request.itemIds.length === 0) {
@@ -242,13 +237,9 @@ export class ProjectWriteStore {
           request.projectPath,
           request.itemIds,
         );
-        const actual_changes = plan_project_item_changes({
-          items,
-          explicit_changes: request.prepareChanges(
-            new Map(items.map((item) => [item.item_id, item])),
-          ),
-          duplicate_filter_enabled: this.is_duplicate_filter_enabled(revision_context.meta),
-        });
+        const actual_changes = request.prepareChanges(
+          new Map(items.map((item) => [item.item_id, item])),
+        );
         if (actual_changes.length === 0) return { writes: [], updatedSections: [] };
         const translation_extras = this.has_translation_status_change(actual_changes)
           ? this.build_translation_extras_after_status_changes(
@@ -673,11 +664,7 @@ export class ProjectWriteStore {
         source: request.source,
         updatedSections: [],
         prepare: (revision_context) => {
-          const outcome = this.resolve_agent_workspace_changes(
-            revision_context.database,
-            request,
-            revision_context.meta,
-          );
+          const outcome = this.resolve_agent_workspace_changes(revision_context.database, request);
           actual = outcome;
           const updated_sections = this.build_agent_updated_sections(outcome);
           if (updated_sections.length === 0) return { writes: [], updatedSections: [] };
@@ -722,20 +709,18 @@ export class ProjectWriteStore {
     };
   }
 
-  /** Agent resolver 在项目事务内读取目标对象，确保指纹、派生状态与写入共享同一事实。 */
+  /** Agent resolver 在项目事务内读取目标对象，确保指纹与写入共享同一事实。 */
   private resolve_agent_workspace_changes(
     database: ProjectDatabaseAccess,
     request: {
       projectPath: string;
       batch: AgentWorkspaceIntentBatch;
     },
-    meta: JsonRecord,
   ): AgentWorkspaceWriteOutcome {
     const items =
       request.batch.items.length === 0
         ? []
-        : this.read_item_scope_records(
-            database,
+        : database.get_items_by_ids(
             request.projectPath,
             request.batch.items.map((item) => item.item_id),
           );
@@ -773,7 +758,6 @@ export class ProjectWriteStore {
         ...(request.batch.knowledge.length > 0
           ? { knowledge: database.read_knowledge(request.projectPath) }
           : {}),
-        duplicateFilterEnabled: this.is_duplicate_filter_enabled(meta),
       },
       createQualityEntryId: create_quality_rule_entry_id,
     });
@@ -880,7 +864,6 @@ export class ProjectWriteStore {
               : this.plan_item_patch_changes(
                   revision_context.database,
                   request.projectPath,
-                  revision_context.meta,
                   patches,
                 );
           changed_item_ids = actual_changes.map((change) => change.item_id);
@@ -1111,43 +1094,32 @@ export class ProjectWriteStore {
     return (database) => database.delete_asset(project_path, write.path);
   }
 
-  /** 事务快照内按显式目标与同组协调成员读取，不再依赖全量条目缓存。 */
-  private read_item_scope_records(
-    database: ProjectDatabaseAccess,
-    project: string,
-    ids: readonly number[],
-  ): JsonRecord[] {
-    return database.read_item_write_scope(project, ids);
-  }
-
-  /** 事务内读取并归一候选 Item，供局部意图和重复组协调共同使用。 */
+  /** 事务内按目标主键读取并归一候选 Item，不再依赖全量条目缓存。 */
   private read_item_write_records(
     database: ProjectDatabaseAccess,
     project_path: string,
     ids: readonly number[],
-  ): ProjectItemWriteRecord[] {
-    const raw_items = this.read_item_scope_records(database, project_path, ids);
-    return raw_items.flatMap((value) => {
+  ): ProjectItemPublicRecord[] {
+    return database.get_items_by_ids(project_path, ids).flatMap((value) => {
       const item = create_item(value);
       if (item.id === undefined || item.id <= 0) return [];
       return [build_project_item_public_record(item)];
     });
   }
 
-  /** 在事务快照上校验批次目标并计算前后事实，再进入统一重复组写入规划。 */
+  /** 在事务快照上校验批次目标并计算前后事实。 */
   private plan_item_patch_changes(
     database: ProjectDatabaseAccess,
     project_path: string,
-    meta: JsonRecord,
     patches: readonly TranslationItemPatch[],
-  ): ProjectItemPlannedChange[] {
+  ): ProjectItemWriteChange[] {
     const items = this.read_item_write_records(
       database,
       project_path,
       patches.map((patch) => patch.item_id),
     );
     const current_by_id = new Map(items.map((item) => [item.item_id, item]));
-    const explicit_changes = patches.flatMap((item_patch) => {
+    return patches.flatMap((item_patch) => {
       const current = current_by_id.get(item_patch.item_id);
       if (current === undefined) {
         throw new AppErrors.AppError("runtime.internal_invariant", {
@@ -1160,16 +1132,6 @@ export class ProjectWriteStore {
       const next = apply_project_item_field_patch(current, item_patch.patch);
       return next === null ? [] : [{ item_id: item_patch.item_id, current, next }];
     });
-    return plan_project_item_changes({
-      items,
-      explicit_changes,
-      duplicate_filter_enabled: this.is_duplicate_filter_enabled(meta),
-    });
-  }
-
-  /** 项目 meta 优先于旧 prefilter 镜像，读取当前重复过滤设置。 */
-  private is_duplicate_filter_enabled(meta: JsonRecord): boolean {
-    return read_project_prefilter_settings(meta).skip_duplicate_source_text_enable;
   }
 
   /** 状态和译名不参与质量文本统计，正文实际变化只影响译后规则。 */

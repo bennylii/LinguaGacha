@@ -1474,28 +1474,6 @@ describe("AgentWorkspaceService", () => {
     });
   });
 
-  it("预演按写入范围补齐重复组并保持事务提交口径", async () => {
-    const fixture = await create_fixture(temp_dir);
-    await run_workspace(fixture);
-    fixture.items[1]!.src = fixture.items[0]!.src; // 同文件同文同姓名，构成一个重复组。
-    fixture.read_meta.mockResolvedValue({
-      skip_duplicate_source_text_enable: true,
-    } as JsonRecord);
-    write_rows(fixture.active_path(), AGENT_WORKSPACE_CHANGE_PATHS.items.updates, [
-      { item_id: 1, fp: item_fp(fixture.active_path(), 1), dst: "译文" },
-    ]);
-    fixture.read_item_write_scope.mockResolvedValueOnce([
-      fixture.items[0]!,
-      fixture.items[1]!,
-    ] as unknown as JsonRecord[]);
-    const request_approval = vi.fn(async () => undefined);
-
-    await fixture.service.apply_workspace(request_approval);
-
-    expect(fixture.read_item_write_scope).toHaveBeenCalledWith(fixture.snapshot.projectPath, [1]);
-    expect(request_approval).toHaveBeenCalledWith(expect.objectContaining({ items: 2 }));
-  });
-
   it("对象内冲突返回 rejected 并保留工作区供脚本修复", async () => {
     const fixture = await create_fixture(temp_dir);
     await run_workspace(fixture);
@@ -1756,7 +1734,6 @@ async function create_fixture(temp_dir: string, native_fs?: NativeFs) {
         ),
         prompts: { translation: "翻译正文" },
         knowledge: null,
-        duplicateFilterEnabled: false,
       },
     });
     const destroyed =
@@ -1824,12 +1801,10 @@ async function create_fixture(temp_dir: string, native_fs?: NativeFs) {
     originalHeight: 1,
   }));
   const read_meta = vi.fn(async () => ({}) as JsonRecord);
-  const read_item_write_scope = vi.fn(
-    async (_project_path: string, item_ids: readonly number[]) => {
-      const wanted = new Set(item_ids);
-      return items.filter((item) => wanted.has(item.item_id)) as unknown as JsonRecord[];
-    },
-  );
+  const get_items_by_ids = vi.fn(async (_project_path: string, item_ids: readonly number[]) => {
+    const wanted = new Set(item_ids);
+    return items.filter((item) => wanted.has(item.item_id)) as unknown as JsonRecord[];
+  });
   const read_items_in_asset_order = vi.fn(
     async <T>(
       _project_path: string,
@@ -1852,7 +1827,7 @@ async function create_fixture(temp_dir: string, native_fs?: NativeFs) {
       read_pdf_document: async () => null,
       read_pdf_documents: async () => [],
       read_file_counts: async () => new Map(),
-      read_item_write_scope,
+      get_items_by_ids,
       read_items_in_asset_order: read_items_in_asset_order as unknown as <T>(
         project_path: string,
         consume: (items: IterableIterator<JsonRecord>) => T | Promise<T>,
@@ -1889,7 +1864,7 @@ async function create_fixture(temp_dir: string, native_fs?: NativeFs) {
     items,
     read_asset_content,
     read_meta,
-    read_item_write_scope,
+    get_items_by_ids,
     read_items_in_asset_order,
     active_path: () =>
       fs.existsSync(path.join(workspace_root, AGENT_WORKSPACE_PATHS.contract))
@@ -2041,7 +2016,6 @@ it("PDF 零条目工程按页保存、隔离旧指纹，语言变化后重建工
   });
   try {
     resources.settings.set_transient_overrides({
-      skip_duplicate_source_text_enable: true,
       mtool_optimizer_enable: false,
     });
     await services.project.lifecycle.create_project_commit({

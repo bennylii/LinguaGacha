@@ -100,7 +100,6 @@ export const ja_jp_app = {
   project_settings_alignment: {
     field: {
       mtool_optimizer_enable: "MTool オプティマイザー",
-      skip_duplicate_source_text_enable: "重複する原文をスキップ",
     },
   },
   close_confirm: {

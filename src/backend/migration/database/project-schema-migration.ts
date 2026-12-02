@@ -1,9 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
 
-import {
-  CREATE_ITEM_DUPLICATE_SCOPE_HASH_INDEX_SQL,
-  CREATE_ITEM_DUPLICATE_SCOPE_TABLE_SQL,
-} from "../../database/item-duplicate-scope";
 import { row_number, row_text } from "../migration-row";
 
 /**
@@ -61,8 +57,8 @@ function ensure_current_schema(db: DatabaseSync): void {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         data TEXT NOT NULL
       );
-      ${CREATE_ITEM_DUPLICATE_SCOPE_TABLE_SQL}
-      ${CREATE_ITEM_DUPLICATE_SCOPE_HASH_INDEX_SQL}
+      DROP INDEX IF EXISTS idx_item_duplicate_scope_hash;
+      DROP TABLE IF EXISTS item_duplicate_scope;
       CREATE TABLE IF NOT EXISTS rules (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         type TEXT NOT NULL,

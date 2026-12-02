@@ -8,14 +8,12 @@ export type ProjectSettingsAlignmentSettings = {
   source_language?: string; // 项目语言修改时展示新的源语言
   target_language?: string; // 项目语言修改时展示新的目标语言
   mtool_optimizer_enable?: boolean; // MTool 开关展示为已启用或已禁用
-  skip_duplicate_source_text_enable?: boolean; // 重复原文开关展示为已启用或已禁用
 };
 
 export type ProjectSettingsAlignmentChangedFields = Partial<{
   source_language: boolean;
   target_language: boolean;
   mtool_optimizer_enable: boolean;
-  skip_duplicate_source_text_enable: boolean;
 }>;
 
 /** 已知语言显示本地化名称，历史未知值保留原始代码以便识别。 */
@@ -68,18 +66,6 @@ export function format_project_settings_aligned_toast(args: {
       args.t("app.tooltip.value", {
         TITLE: args.t("app.project_settings_alignment.field.mtool_optimizer_enable"),
         VALUE: mtool_label,
-      }),
-    );
-  }
-
-  if (args.changed_fields.skip_duplicate_source_text_enable === true) {
-    const skip_duplicate_source_text_label = args.settings.skip_duplicate_source_text_enable
-      ? args.t("app.state.enabled")
-      : args.t("app.state.disabled");
-    rows.push(
-      args.t("app.tooltip.value", {
-        TITLE: args.t("app.project_settings_alignment.field.skip_duplicate_source_text_enable"),
-        VALUE: skip_duplicate_source_text_label,
       }),
     );
   }

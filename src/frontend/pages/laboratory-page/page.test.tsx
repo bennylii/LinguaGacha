@@ -47,12 +47,10 @@ function create_laboratory_state_fixture() {
     snapshot: {
       prompt_enhancement_enable: true,
       mtool_optimizer_enable: true,
-      skip_duplicate_source_text_enable: true,
     },
     pending_state: {
       prompt_enhancement_enable: false,
       mtool_optimizer_enable: false,
-      skip_duplicate_source_text_enable: false,
     },
     runtime_locked: false,
     update_setting: vi.fn(async (_field: string, _next_value: boolean) => {}),

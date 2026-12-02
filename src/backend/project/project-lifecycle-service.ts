@@ -4,7 +4,6 @@ import { project_knowledge_template, record_source_paths } from "./project-knowl
 import { read_godot_pack_orders } from "../file/godot/source";
 import type { GamePrepareExecution } from "../file/shared/game/prepare-worker";
 import { normalize_batch_translation_progress } from "../../domain/batch-translation";
-import { coordinate_project_duplicate_statuses } from "../../shared/project/project-item-duplicates";
 import type { ProjectDatabaseAccess } from "../database/database-operations";
 import type { ProjectPreviewResponse } from "../../shared/project-preview";
 import type { PDFExecution } from "../file/pdf/pdf-worker";
@@ -54,7 +53,6 @@ import type { ProjectWriteResult } from "../../shared/project-event";
 import {
   apply_remote_translations,
   compute_project_prefilter_write,
-  build_translation_extras_from_items,
   type ProjectPrefilterWriteInput,
   type ProjectPrefilterWriteOutput,
 } from "./project-write-state";
@@ -71,10 +69,6 @@ import {
 import type { RuntimeOperationGate } from "../runtime-operation-gate";
 import type { RemoteNovelImport, RemoteNovelImportPort } from "../remote/novel-source-service";
 import { REMOTE_EPUB_MAP_META_KEY, REMOTE_SOURCE_META_KEY } from "../remote/remote-source";
-import {
-  has_current_duplicate_coordination,
-  ITEM_DUPLICATE_COORDINATION_ITEMS_REVISION_META_KEY,
-} from "./project-open-coordination";
 import { ProjectSessionState } from "./project-session-state";
 import type { ProjectWriteStore } from "./project-write-store";
 import {
@@ -201,11 +195,7 @@ export class ProjectLifecycleService {
     const project_path = this.require_body_string(body, "path");
     let committed = false; // 包含连接释放在内的提交后步骤都只能要求恢复。
     try {
-      const preparation = await this.database.prepare(
-        project_path,
-        body["confirmed_target_app_version"],
-        { defer_duplicate_scope_migration: true },
-      );
+      await this.database.prepare(project_path, body["confirmed_target_app_version"]);
       // 打开期迁移只生成 operation，和 updated_at 一起提交后才暴露 loaded 状态
       const migration_writes = await build_project_open_writes({
         project_path,
@@ -221,38 +211,11 @@ export class ProjectLifecycleService {
         const reader = new ProjectDataReader(writer);
         const snapshot = reader.read_snapshot(project_path);
         const alignment = this.plan_open_project_settings_alignment(snapshot.meta);
-        // 内容迁移、设置对齐或旧版协调标记失效都会改写协调状态；
-        // 只有标记与当前 items revision 相同才证明全部条目已按同文件规则协调。
-        const needs_coordination =
-          alignment !== null ||
-          migration_writes.length > 0 ||
-          !has_current_duplicate_coordination(snapshot.meta, snapshot.section_revisions.items);
-        const items: readonly ProjectItemPublicRecord[] | null = !needs_coordination
-          ? null
-          : alignment !== null
-            ? reader.read_items(project_path)
-            : reader.read_duplicate_coordination_items(project_path);
-        // 延迟的范围表回填复用同一批已解析条目；没有已解析集合时在事务内流式窄读。
-        if (preparation.duplicate_scope_migration_pending) {
-          writer.complete_item_duplicate_scope_migration(project_path, items);
-        }
-        if (items === null) {
+        if (alignment === null) {
           return { snapshot, alignment: null };
         }
-        const opened = this.apply_open_project_settings(
-          writer,
-          project_path,
-          snapshot,
-          items,
-          alignment,
-        );
-        // 协调与应用开关对齐在同一打开事务内完成，标记与条目状态一起提交。
-        writer.set_meta(
-          project_path,
-          ITEM_DUPLICATE_COORDINATION_ITEMS_REVISION_META_KEY,
-          snapshot.section_revisions.items,
-        );
-        return opened;
+        const items = reader.read_items(project_path);
+        return this.apply_open_project_settings(writer, project_path, snapshot, items, alignment);
       });
       committed = true;
       const response = await this.activate_project(project_path, opened.snapshot);
@@ -286,23 +249,16 @@ export class ProjectLifecycleService {
   }
 
   /**
-   * 打开事务内对齐应用级预过滤开关，开关一致时只协调迁移后的重复条目。
+   * 打开事务内对齐应用级预过滤开关，只回写状态变化的条目。
    */
   private apply_open_project_settings(
     writer: ProjectDatabaseAccess,
     project_path: string,
     snapshot: ProjectDataSnapshot,
     items: readonly ProjectItemPublicRecord[],
-    alignment: ProjectSettingsAlignment | null,
-  ): { snapshot: ProjectDataSnapshot; alignment: ProjectSettingsAlignment | null } {
+    alignment: ProjectSettingsAlignment,
+  ): { snapshot: ProjectDataSnapshot; alignment: ProjectSettingsAlignment } {
     const { meta } = snapshot;
-    if (alignment === null) {
-      return {
-        snapshot: this.coordinate_open_project_duplicates(writer, project_path, snapshot, items),
-        alignment: null,
-      };
-    }
-    // 预过滤同时完成重复条目协调，只回写状态变化的条目。
     const output = compute_project_prefilter_write({
       state: {
         files: { ...snapshot.files },
@@ -320,7 +276,6 @@ export class ProjectLifecycleService {
     );
     const meta_entries: MutableJsonRecord = {
       mtool_optimizer_enable: alignment.settings.mtool_optimizer_enable,
-      skip_duplicate_source_text_enable: alignment.settings.skip_duplicate_source_text_enable,
       prefilter_config: output.prefilter_config as unknown as JsonValue,
       translation_extras: output.translation_extras as unknown as JsonValue,
     };
@@ -329,36 +284,6 @@ export class ProjectLifecycleService {
       snapshot: { ...snapshot, meta: { ...meta, ...meta_entries } },
       alignment,
     };
-  }
-
-  /** 格式迁移可能改写原文。在同一打开事务内协调最终条目，再让缓存和会话消费。 */
-  private coordinate_open_project_duplicates(
-    writer: ProjectDatabaseAccess,
-    project_path: string,
-    snapshot: ProjectDataSnapshot,
-    items: readonly ProjectItemPublicRecord[],
-  ): ProjectDataSnapshot {
-    const { meta } = snapshot;
-    const changes = coordinate_project_duplicate_statuses(
-      items,
-      read_project_prefilter_settings(meta).skip_duplicate_source_text_enable,
-    );
-    if (changes.length === 0) return snapshot;
-    const statuses = new Map(changes.map(({ item_id, status }) => [item_id, status]));
-    const next_items = items.map((item) => {
-      const status = statuses.get(item.item_id);
-      return status === undefined ? item : { ...item, status };
-    });
-    const writes = next_items
-      .filter((item) => statuses.has(item.item_id))
-      .map((item) => ({ item_id: item.item_id, next: item }));
-    writer.patch_item_translation_fields(project_path, writes);
-    const translation_extras = build_translation_extras_from_items({
-      progress: normalize_batch_translation_progress(meta["translation_extras"]),
-      items: next_items,
-    }) as unknown as JsonValue;
-    writer.set_meta(project_path, "translation_extras", translation_extras);
-    return { ...snapshot, meta: { ...meta, translation_extras } };
   }
 
   /** 新建与加载共用提交后激活和恢复错误协议。 */
@@ -532,12 +457,6 @@ export class ProjectLifecycleService {
             writer.bump_section_revisions(project_path, ["knowledge"]);
             // 预过滤条目已分配身份并通过校验，写库只转换持久字段，提交后缓存可复用同一事实。
             snapshot = new ProjectDataReader(writer).read_snapshot(project_path);
-            // 新建预过滤已按同文件规则完成全量协调，记录可复用该事实的 revision。
-            writer.set_meta(
-              project_path,
-              ITEM_DUPLICATE_COORDINATION_ITEMS_REVISION_META_KEY,
-              snapshot.section_revisions.items,
-            );
           },
         );
 
@@ -733,17 +652,13 @@ export class ProjectLifecycleService {
     );
   }
 
-  /** 预过滤计算只消费源语言与两个应用开关。 */
+  /** 预过滤计算只消费源语言与 MTool 开关。 */
   private build_prefilter_input(
     settings: ProjectSettingsSnapshot,
-  ): Pick<
-    ProjectPrefilterWriteInput,
-    "source_language" | "mtool_optimizer_enable" | "skip_duplicate_source_text_enable"
-  > {
+  ): Pick<ProjectPrefilterWriteInput, "source_language" | "mtool_optimizer_enable"> {
     return {
       source_language: settings.source_language,
       mtool_optimizer_enable: settings.mtool_optimizer_enable,
-      skip_duplicate_source_text_enable: settings.skip_duplicate_source_text_enable,
     };
   }
 
@@ -918,7 +833,6 @@ export class ProjectLifecycleService {
       source_language: args.project_settings.source_language,
       target_language: args.project_settings.target_language,
       mtool_optimizer_enable: args.project_settings.mtool_optimizer_enable,
-      skip_duplicate_source_text_enable: args.project_settings.skip_duplicate_source_text_enable,
       prefilter_config: args.prefilter_output.prefilter_config as unknown as JsonValue,
       translation_extras: args.prefilter_output.translation_extras as unknown as JsonValue,
     };

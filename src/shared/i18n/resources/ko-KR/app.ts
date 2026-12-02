@@ -98,7 +98,6 @@ export const ko_kr_app = {
   project_settings_alignment: {
     field: {
       mtool_optimizer_enable: "MTool 최적화",
-      skip_duplicate_source_text_enable: "중복 원문 건너뛰기",
     },
   },
   close_confirm: {

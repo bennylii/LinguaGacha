@@ -53,7 +53,7 @@ describe("ItemColumnStore", () => {
         status: "ERROR",
         row_number: 42,
       }),
-      create_item(5, { extra_field: [1, "x", null], tag: "loc", status: "DUPLICATED" }),
+      create_item(5, { extra_field: [1, "x", null], tag: "loc", status: "RULE_SKIPPED" }),
     ];
     const store = ItemColumnStore.from_records(records);
 
@@ -106,7 +106,7 @@ describe("ItemColumnStore", () => {
       create_item(i + 1, {
         src: `原文-${i}`,
         dst: i % 3 === 0 ? "" : `译文-${i}`,
-        status: (["NONE", "PROCESSED", "ERROR", "DUPLICATED"] as const)[i % 4]!,
+        status: (["NONE", "PROCESSED", "ERROR", "RULE_SKIPPED"] as const)[i % 4]!,
         skip_internal_filter: i % 7 === 0,
         name_src: i % 5 === 0 ? ["名", `槽${i}`] : null,
         extra_field: i % 11 === 0 ? { key: i } : "",

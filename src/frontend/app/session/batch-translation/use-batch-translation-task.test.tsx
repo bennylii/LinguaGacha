@@ -24,7 +24,6 @@ type RuntimeFixture = {
   };
   settings_snapshot: {
     mtool_optimizer_enable: boolean;
-    skip_duplicate_source_text_enable: boolean;
   };
   sync_task_snapshot: ReturnType<typeof vi.fn>;
   task_snapshot: BatchTranslationSnapshot;
@@ -80,7 +79,6 @@ function create_runtime_fixture(
     },
     settings_snapshot: {
       mtool_optimizer_enable: false,
-      skip_duplicate_source_text_enable: true,
     },
     sync_task_snapshot: vi.fn(),
     task_snapshot,

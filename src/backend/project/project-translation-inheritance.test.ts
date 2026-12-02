@@ -132,7 +132,7 @@ describe("inherit_completed_translations", () => {
     ];
     const next_items = [
       item("x.txt", "早安"),
-      item("x.txt", "你好", { status: "DUPLICATED" }),
+      item("x.txt", "你好", { status: "ERROR" }),
       item("x.txt", "你好", { name_src: ["太郎", "附加"] }),
       item("x.txt", "你好", { dst: "已有", status: "PROCESSED" }),
     ];

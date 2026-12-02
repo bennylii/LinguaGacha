@@ -50,7 +50,6 @@ const REMOTE_TRANSLATION_BLOCKED_STATUSES: ReadonlySet<ItemStatus> = new Set([
   "EXCLUDED",
   "RULE_SKIPPED",
   "LANGUAGE_SKIPPED",
-  "DUPLICATED",
 ]);
 // 站点导出对缺失译文写固定标记；带标记的内容不能当作译文写入工程。
 const REMOTE_MISSING_TRANSLATION_MARKERS = ["gpt翻译缺失。", "该章节缺失。"] as const;

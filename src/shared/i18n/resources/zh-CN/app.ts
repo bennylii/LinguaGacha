@@ -97,7 +97,6 @@ export const zh_cn_app = {
   project_settings_alignment: {
     field: {
       mtool_optimizer_enable: "MTool 优化器",
-      skip_duplicate_source_text_enable: "跳过重复原文",
     },
   },
   close_confirm: {

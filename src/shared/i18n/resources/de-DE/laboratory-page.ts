@@ -16,10 +16,5 @@ export const de_de_laboratory_page = {
       description:
         "Für MTool-Text <emphasis>reduziert dies die Übersetzungszeit und Token um bis zu 40%</emphasis>, standardmäßig aktiviert",
     },
-    skip_duplicate_source_text_enable: {
-      title: "Doppelten Quelltext überspringen",
-      description:
-        "Einträge mit identischem Text im gesamten Projekt teilen <emphasis>eine Übersetzung</emphasis>, standardmäßig aktiviert",
-    },
   },
 } satisfies LocaleMessageSchema<typeof zh_cn_laboratory_page>;

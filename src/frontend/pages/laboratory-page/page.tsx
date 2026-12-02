@@ -53,7 +53,6 @@ export function LaboratoryPage(_props: ScreenComponentProps): JSX.Element {
             className="laboratory-page__help-button"
           />,
         )}
-        {render_setting("skip_duplicate_source_text_enable")}
         {render_setting("prompt_enhancement_enable")}
       </section>
     </div>

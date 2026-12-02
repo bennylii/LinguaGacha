@@ -32,7 +32,7 @@ async function create_service() {
   const settings = new AppSettingService(
     new AppPathService({ appRoot: root, builtinRoot: path.join(root, "builtin") }),
   );
-  settings.save_setting({ mtool_optimizer_enable: true, skip_duplicate_source_text_enable: true });
+  settings.save_setting({ mtool_optimizer_enable: true });
   const session = new ProjectSessionState();
   const project_path = path.join(root, "test.lg");
   await database.create_project(project_path, "test");
@@ -42,7 +42,6 @@ async function create_service() {
       source_language: "EN",
       target_language: "DE",
       mtool_optimizer_enable: true,
-      skip_duplicate_source_text_enable: true,
     }),
   );
   session.mark_loaded(project_path);
@@ -177,16 +176,16 @@ describe("AppSettingsCommandService", () => {
   it("预过滤保存采用当前工程语言，更新开关和条目 revision 并保留项目语言", async () => {
     const f = await create_service();
     const before = (await f.database.get_all_meta(f.project_path)) as JsonRecord;
-    await f.service.update({ skip_duplicate_source_text_enable: false });
+    await f.service.update({ mtool_optimizer_enable: false });
     const after = (await f.database.get_all_meta(f.project_path)) as JsonRecord;
     expect(after).toMatchObject({
       source_language: "EN",
       target_language: "DE",
-      skip_duplicate_source_text_enable: false,
-      prefilter_config: { source_language: "EN", skip_duplicate_source_text_enable: false },
+      mtool_optimizer_enable: false,
+      prefilter_config: { source_language: "EN", mtool_optimizer_enable: false },
     });
     expect(get_section_revision(after, "items")).toBe(get_section_revision(before, "items") + 1);
-    expect(f.settings.read_setting()).toMatchObject({ skip_duplicate_source_text_enable: false });
+    expect(f.settings.read_setting()).toMatchObject({ mtool_optimizer_enable: false });
   });
 
   it("数据库提交失败补偿配置，释放租约且不发布成功事件", async () => {

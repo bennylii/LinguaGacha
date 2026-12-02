@@ -12,30 +12,11 @@ import { JsonTool } from "../../shared/utils/json-tool";
 import { read_item_status_counts_with_db } from "./project-status-counts";
 import { row_number, row_text, type DatabaseRow } from "./sqlite-row";
 import * as AppErrors from "../../shared/error";
-import {
-  collect_project_item_missing_public_fields,
-  create_item,
-  normalize_item_status,
-  normalize_project_item_public_record,
-} from "../../domain/item";
 import type { ProjectItemWriteFields } from "../../shared/project/project-item-update";
 import { normalize_project_item_field_patch } from "../../shared/project/project-item-update";
-import {
-  build_project_item_duplicate_key,
-  is_project_item_coordinator_status,
-} from "../../shared/project/project-item-duplicates";
-import {
-  build_project_item_duplicate_hash,
-  create_item_duplicate_scope_writer,
-  replace_item_duplicate_scope,
-  type ItemDuplicateScopeEntry,
-} from "./item-duplicate-scope";
-import { mark_project_writeback_migration_applied } from "../migration/database-migrations";
-import { ITEM_DUPLICATE_SCOPE_MIGRATION_ID } from "../migration/database/project-item-duplicate-scope-migration";
 import { type ProjectTranslationStatusCounts } from "../../shared/project-translation-stats";
 
 import {
-  is_json_record,
   read_json_record,
   type JsonRecord,
   type JsonValue,
@@ -83,9 +64,6 @@ const READ_ITEMS_IN_ASSET_ORDER_SQL = `
   FROM sorted_ids AS s
   CROSS JOIN items AS i ON i.id = s.id
 `;
-
-// 打开期协调沿主键游标读取全部条目；状态口径由项目解析器统一归一。
-const READ_ITEMS_IN_ID_ORDER_SQL = "SELECT id, data FROM items ORDER BY id";
 
 /** 让所有 IN 查询共享同一存储分块边界，避免调用方各自猜测 SQLite 参数容量。 */
 function for_each_sqlite_in_clause_chunk<T>(
@@ -376,16 +354,6 @@ export class ProjectDatabaseAccess {
     return this.with_project_connection(project_path, (db) => this.read_all_items(db));
   }
 
-  /**
-   * 打开期只读取重复协调可能改写的状态。
-   * 这些状态同时覆盖翻译进度统计口径，调用方无需再全量解析条目。
-   */
-  public get_duplicate_coordination_items(project_path: string): JsonRecord[] {
-    return this.with_project_connection(project_path, (db) =>
-      this.read_duplicate_coordination_items(db),
-    );
-  }
-
   /** 直接统计条目数量，避免解析 JSON 正文。 */
   public get_item_count(project_path: string): number {
     return this.with_project_connection(project_path, (db) => this.read_item_count(db));
@@ -404,7 +372,7 @@ export class ProjectDatabaseAccess {
   }
 
   /** 按请求 id 顺序回查存在的条目，并去重请求。 */
-  public get_items_by_ids(project_path: string, item_ids: number[]): JsonRecord[] {
+  public get_items_by_ids(project_path: string, item_ids: readonly number[]): JsonRecord[] {
     return this.with_project_connection(project_path, (db) => this.read_items_by_ids(db, item_ids));
   }
 
@@ -424,40 +392,6 @@ export class ProjectDatabaseAccess {
     return this.with_project_connection(project_path, (db) =>
       this.read_items_window_records(db, after_item_id, budget),
     );
-  }
-
-  /**
-   * 事务快照内读取显式目标及同组协调成员；显式目标无论状态都保留。
-   * 哈希只作候选索引，命中后按完整重复身份确认，避免碰撞混入写入范围。
-   */
-  public read_item_write_scope(project_path: string, item_ids: readonly number[]): JsonRecord[] {
-    return this.with_project_connection(project_path, (db) =>
-      this.read_item_write_scope_records(db, item_ids),
-    );
-  }
-
-  /**
-   * 打开事务内补建延迟的重复范围表。
-   * `items` 为本次已解析条目时直接复用；为 `null` 时在同一连接作用域内流式窄读，
-   * 不把活动游标传出事务。标记随数据在同一事务提交；失败时下次打开仍会重试。
-   */
-  public complete_item_duplicate_scope_migration(
-    project_path: string,
-    items: readonly ItemDuplicateScopeEntry[] | null,
-  ): void {
-    this.with_project_connection(project_path, (db) => {
-      replace_item_duplicate_scope(db, items ?? this.iterate_item_duplicate_scope_entries(db));
-      mark_project_writeback_migration_applied(db, ITEM_DUPLICATE_SCOPE_MIGRATION_ID);
-    });
-  }
-
-  /**
-   * 范围表只保存重复身份与协调状态；读取口跳过公开条目校验与正文转换。
-   */
-  public get_item_duplicate_scope_entries(project_path: string): ItemDuplicateScopeEntry[] {
-    return this.with_project_connection(project_path, (db) => [
-      ...this.iterate_item_duplicate_scope_entries(db),
-    ]);
   }
 
   /**
@@ -693,100 +627,6 @@ export class ProjectDatabaseAccess {
   }
 
   /**
-   * 打开期协调成员必须与项目解析器使用同一状态口径。
-   * SQLite JSON 在 BOM、重复键和深嵌套上与 JavaScript 解析不同，不能把 SQL 预筛视为等价过滤；
-   * 损坏或非对象 JSON 默认跳过，保持逐行回填原有的容错边界；需要打开校验时由调用方要求抛出。
-   */
-  private *iterate_duplicate_coordination_items(
-    db: DatabaseSync,
-    file_types: ReadonlyMap<string, string>,
-    options: Readonly<{ skip_corrupt?: boolean }> = {},
-  ): IterableIterator<JsonRecord> {
-    const skip_corrupt = options.skip_corrupt !== false;
-    const rows = db.prepare(READ_ITEMS_IN_ID_ORDER_SQL).iterate();
-    try {
-      for (const row of rows) {
-        const fail_or_skip = (error: AppErrors.AppError): void => {
-          if (!skip_corrupt) throw error;
-        };
-        if (typeof row["data"] !== "string") {
-          fail_or_skip(
-            new AppErrors.AppError("file.invalid_structure", {
-              diagnostic_context: { reason: "item_payload_missing_text" },
-            }),
-          );
-          continue;
-        }
-        let payload: JsonValue;
-        try {
-          payload = json_parse(row["data"]);
-        } catch (error) {
-          // 范围回填容忍损坏历史行；打开协调必须让坏 JSON 回滚，不能提交完成标记。
-          fail_or_skip(
-            new AppErrors.AppError("file.invalid_structure", {
-              cause: error,
-              diagnostic_context: { reason: "item_payload_unreadable" },
-            }),
-          );
-          continue;
-        }
-        // 顶层 `null`、数组等不是条目对象；不能像空对象那样默认化成协调状态成员。
-        if (!is_json_record(payload)) {
-          fail_or_skip(
-            new AppErrors.AppError("file.invalid_structure", {
-              diagnostic_context: { reason: "item_payload_not_object" },
-            }),
-          );
-          continue;
-        }
-        const item = this.build_item_record(row_number(row, "id"), payload, file_types);
-        if (!skip_corrupt && normalize_project_item_public_record(item) === null) {
-          fail_or_skip(
-            new AppErrors.AppError("file.invalid_structure", {
-              diagnostic_context: {
-                reason: "item_payload_incomplete",
-                item_id: row_number(row, "id"),
-                missing_fields: collect_project_item_missing_public_fields(item),
-              },
-            }),
-          );
-          continue;
-        }
-        if (!is_project_item_coordinator_status(normalize_item_status(item["status"]))) continue;
-        yield item;
-      }
-    } finally {
-      rows.return?.();
-    }
-  }
-
-  /** 打开期协调读取沿用 id 顺序与资产身份，成员集合由项目解析器决定；坏行阻断打开。 */
-  private read_duplicate_coordination_items(db: DatabaseSync): JsonRecord[] {
-    const file_types = this.read_asset_file_types(db);
-    return [...this.iterate_duplicate_coordination_items(db, file_types, { skip_corrupt: false })];
-  }
-
-  /**
-   * 范围表回填只要重复身份与状态，按 `create_item` 归一后丢弃其余字段。
-   * 与打开期协调共用同一筛选口径；调用方必须在同一连接作用域内消费完并关闭游标。
-   */
-  private *iterate_item_duplicate_scope_entries(
-    db: DatabaseSync,
-  ): IterableIterator<ItemDuplicateScopeEntry> {
-    const file_types = this.read_asset_file_types(db);
-    for (const record of this.iterate_duplicate_coordination_items(db, file_types)) {
-      const item = create_item(record);
-      yield {
-        item_id: item.id ?? 0,
-        file_path: item.file_path,
-        src: item.src,
-        name_src: item.name_src,
-        status: item.status,
-      };
-    }
-  }
-
-  /**
    * 按主键游标流式读取一段条目；预算只截断批次，不跳过后续条目。
    */
   private read_items_window_records(
@@ -867,7 +707,7 @@ export class ProjectDatabaseAccess {
   /**
    * 按 id 读取条目，减少校对和任务提交后的回查范围
    */
-  private read_items_by_ids(db: DatabaseSync, item_ids: number[]): JsonRecord[] {
+  private read_items_by_ids(db: DatabaseSync, item_ids: readonly number[]): JsonRecord[] {
     const normalized_ids = [
       ...new Set(
         item_ids.map((item_id) => Number(item_id)).filter((item_id) => Number.isFinite(item_id)),
@@ -910,80 +750,10 @@ export class ProjectDatabaseAccess {
   }
 
   /**
-   * 显式目标直接按主键读取；同组成员先按哈希取候选，再比较完整重复身份。
-   * 结果按持久 id 升序，调用方无需依赖请求顺序。
-   */
-  private read_item_write_scope_records(
-    db: DatabaseSync,
-    item_ids: readonly number[],
-  ): JsonRecord[] {
-    const requested_ids = [
-      ...new Set(
-        item_ids
-          .map((item_id) => Number(item_id))
-          .filter((item_id) => Number.isInteger(item_id) && item_id > 0),
-      ),
-    ];
-    if (requested_ids.length === 0) {
-      return [];
-    }
-    const file_types = this.read_asset_file_types(db);
-    const records_by_id = new Map<number, JsonRecord>();
-    const requested_keys = new Set<string>();
-    const requested_hashes = new Map<string, Buffer>();
-    for_each_sqlite_in_clause_chunk(requested_ids, (chunk) => {
-      const placeholders = chunk.map(() => "?").join(",");
-      for (const row of db
-        .prepare(`SELECT id, data FROM items WHERE id IN (${placeholders})`)
-        .all(...chunk)) {
-        const record = this.read_item_record(row, file_types);
-        const item = create_item(record);
-        const item_id = row_number(row, "id");
-        records_by_id.set(item_id, record);
-        const key = build_project_item_duplicate_key(item);
-        requested_keys.add(key);
-        const hash = build_project_item_duplicate_hash(item);
-        requested_hashes.set(hash.toString("hex"), hash);
-      }
-    });
-    if (requested_hashes.size === 0) {
-      return [];
-    }
-
-    for_each_sqlite_in_clause_chunk([...requested_hashes.values()], (chunk) => {
-      const placeholders = chunk.map(() => "?").join(",");
-      const rows = db
-        .prepare(
-          `SELECT i.id, i.data
-           FROM item_duplicate_scope AS scope
-           JOIN items AS i ON i.id = scope.item_id
-           WHERE scope.hash IN (${placeholders})
-           ORDER BY i.id`,
-        )
-        .all(...chunk);
-      for (const row of rows) {
-        const item_id = row_number(row, "id");
-        const record = this.read_item_record(row, file_types);
-        const item = create_item(record);
-        // 范围表只应保存协调状态成员；读取侧再确认一次，避免历史缺口改变写入语义。
-        if (!is_project_item_coordinator_status(item.status)) continue;
-        if (!requested_keys.has(build_project_item_duplicate_key(item))) continue;
-        records_by_id.set(item_id, record);
-      }
-    });
-
-    return [...records_by_id.entries()]
-      .sort(([left_id], [right_id]) => left_id - right_id)
-      .map(([, record]) => record);
-  }
-
-  /**
    * 批量写入条目事实，确保导入和重置链路高效落盘
    */
   private replace_items(db: DatabaseSync, items: JsonValue[]): number[] {
     db.prepare("DELETE FROM items").run();
-    const scope_writer = create_item_duplicate_scope_writer(db);
-    scope_writer?.clear();
     const insert_with_id = db.prepare("INSERT INTO items (id, data) VALUES (?, ?)");
     const insert = db.prepare("INSERT INTO items (data) VALUES (?)");
     const ids: number[] = [];
@@ -994,7 +764,6 @@ export class ProjectDatabaseAccess {
       delete data["id"];
       delete data["file_type"];
       delete data["text_type"];
-      const scope_item = create_item(data);
       let stored_id: number;
       if (item_id !== undefined && item_id !== null && item_id !== "") {
         stored_id = Number(item_id);
@@ -1003,13 +772,6 @@ export class ProjectDatabaseAccess {
         stored_id = Number(insert.run(JsonTool.stringifyStrict(data)).lastInsertRowid);
       }
       ids.push(stored_id);
-      scope_writer?.write({
-        item_id: stored_id,
-        status: scope_item.status,
-        file_path: scope_item.file_path,
-        src: scope_item.src,
-        name_src: scope_item.name_src,
-      });
     }
     return ids;
   }
@@ -1020,9 +782,8 @@ export class ProjectDatabaseAccess {
     patches: readonly ProjectItemTranslationWrite[],
   ): void {
     const statement = db.prepare(
-      "UPDATE items SET data = json_set(data, '$.dst', ?, '$.name_dst', json(?), '$.status', ?) WHERE id = ? RETURNING data",
+      "UPDATE items SET data = json_set(data, '$.dst', ?, '$.name_dst', json(?), '$.status', ?) WHERE id = ?",
     );
-    const scope_writer = create_item_duplicate_scope_writer(db);
     for (const { item_id, next } of patches) {
       const fields = normalize_project_item_field_patch(next);
       if (
@@ -1037,25 +798,15 @@ export class ProjectDatabaseAccess {
           diagnostic_context: { reason: "invalid_translation_fields", item_id },
         });
       }
-      const row = statement.get(
+      const result = statement.run(
         fields.dst,
         JsonTool.stringifyStrict(fields.name_dst),
         fields.status,
         item_id,
       );
-      if (row === undefined) {
+      if (result.changes === 0) {
         throw new AppErrors.AppError("request.validation_failed", {
           diagnostic_context: { reason: "translation_patch_item_not_found", item_id },
-        });
-      }
-      if (scope_writer !== null) {
-        const item = create_item(json_parse(row["data"]));
-        scope_writer.write({
-          item_id,
-          status: item.status,
-          file_path: item.file_path,
-          src: item.src,
-          name_src: item.name_src,
         });
       }
     }
@@ -1146,8 +897,7 @@ export class ProjectDatabaseAccess {
   }
 
   /**
-   * 条目身份只来自 `items.id`。历史载荷里的 `item_id` 或重复 JSON `id` 不能改变公开主键，
-   * 否则打开协调和范围回填会把状态写到另一条目或另一范围成员。
+   * 条目身份只来自 `items.id`。历史载荷里的 `item_id` 或重复 JSON `id` 不能改变公开主键。
    */
   private build_item_record(
     item_id: number,

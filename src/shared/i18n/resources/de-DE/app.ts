@@ -103,7 +103,6 @@ export const de_de_app = {
   project_settings_alignment: {
     field: {
       mtool_optimizer_enable: "MTool-Optimierer",
-      skip_duplicate_source_text_enable: "Doppelten Quelltext überspringen",
     },
   },
   close_confirm: {

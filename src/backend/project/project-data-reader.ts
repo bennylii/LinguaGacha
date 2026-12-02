@@ -219,15 +219,6 @@ export class ProjectDataReader {
   }
 
   /**
-   * 打开期重复协调与进度统计只依赖协调状态成员，读取口在数据库侧先过滤。
-   */
-  public read_duplicate_coordination_items(project_path: string): ProjectItemPublicRecord[] {
-    return this.database
-      .get_duplicate_coordination_items(project_path)
-      .map((item) => this.normalize_item_record(item));
-  }
-
-  /**
    * 任务启动等快照消费者按持久 id 游标冻结完整条目；调用方需在同一个读取作用域内消费，
    * 避免跨窗口混入中途提交，同时不复制常驻条目缓存。
    */

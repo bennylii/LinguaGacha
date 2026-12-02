@@ -75,12 +75,12 @@
     - 已将 `@earendil-works/{chord,pi-ai,pi-durable,pi-mcp}` 升级至 `1.6.1`，同步移植模型索引、请求观测、`ToolTask` 工具实测计时（`ae084555`）与 `ff2145bb` 会话清理。
     - 已完整移植 `#1112`（`AgentRun` + `QueuedInterrupt` + `AgentInputQueue.begin_next` + 前端即时应用停止事件与隐藏运行期失败继续入口），并与本分叉的 `auto_resume` / `auto_continue`、历史 `.lg` 兼容和 SQLite/时间线窗口机制协同保留。
 
-- [ ] **移除“重复原文预过滤”，让同文条目独立翻译（`#1155` / `7cf11558`）**
-  - **目标**：移除 `skip_duplicate_source_text_enable` 开关与 `DUPLICATED` 预过滤状态，允许“はい”“大丈夫”等短句按各自上下文独立翻译；新增数据库迁移将旧工程中的 `DUPLICATED` 条目恢复为 `NONE`。
+- [x] **移除“重复原文预过滤”，让同文条目独立翻译（`#1155` / `7cf11558`）**
+  - **目标**：移除 `skip_duplicate_source_text_enable` 开关与 `DUPLICATED` 预过滤状态，允许“はい”“大丈夫”等短句按各自上下文独立翻译；新增数据库迁移将旧工程中的 `DUPLICATED` 条目按同文件、同原文、同可见原名回填同组已完成译文（无代表则恢复为 `NONE`）并同步重建 `translation_extras` 计数。
   - **本分叉特殊影响（重要）**：
-    1. **可顺带清理分叉专用复杂度**：本分叉在 `perf/memory-query-sqlite-store`（含 `49f8d96e`）为规避全量内存扫描特意维护了 `item_duplicate_scope` 表与延迟回填（`src/backend/database/item-duplicate-scope.ts`、`project-database-access.ts`、`database-operations.ts`、`project-lifecycle-service.ts`）；移除重复预过滤后该辅助表与延迟迁移可整体移除，进一步减轻数据库写入和开工程开销。
-    2. **远端小说同步联动**：`src/backend/remote/novelia-source.ts:53` 引用了 `"DUPLICATED"`，必须同步清理并回归远端同步测试。
-    3. **派生查询库联动**：同步检查 `src/backend/database/proofreading-query-adapter*.ts`、`src/backend/cache/item-column-store*.ts` 与校对页状态筛选（`proofreading-table.tsx`、`proofreading-label-keys.ts`）。
+    1. **已清理分叉专用复杂度**：移除了 `perf/memory-query-sqlite-store` 为规避全量扫描维护的 `item_duplicate_scope` 表、延迟回填与打开期协调标记，并在 Schema 迁移中幂等清理旧 `.lg` 遗留的 `item_duplicate_scope` 表与索引。
+    2. **远端小说同步联动**：已同步清理 `src/backend/remote/novelia-source.ts` 与 `src/frontend/pages/remote-page/page.tsx` 中的 `DUPLICATED` 引用。
+    3. **派生查询库联动**：已同步检查并更新 `proofreading-query-adapter`、`item-column-store` 与校对页状态映射。
 
 - [ ] **空闲工程/最近工程直接改名（`#1136` / `#1142`）+ 未命名工程按需转正与回收（`#1148` / `#1153`）**
   - **探索结论（强适配项，因已排除 `#1127`/`#1128` 多工程工作区）**：

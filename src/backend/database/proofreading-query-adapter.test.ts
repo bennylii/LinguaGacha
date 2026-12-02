@@ -1765,7 +1765,6 @@ describe("proofreading-query-adapter", () => {
         "ERROR",
         "NONE",
         "EXCLUDED",
-        "DUPLICATED",
         "RULE_SKIPPED",
         "LANGUAGE_SKIPPED",
         "CUSTOM",

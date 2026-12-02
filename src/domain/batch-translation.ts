@@ -45,12 +45,7 @@ export const BATCH_TRANSLATION_ACTIVE_STATUSES = ["requested", "running", "stopp
 export const TASK_PROGRESS_STATUSES = ["NONE", "PROCESSED", "ERROR"] as const; // 进度状态是 item 统计口径，不等同于任务生命周期状态
 
 // 这些 item 状态不会进入翻译进度统计
-export const TASK_SKIPPED_ITEM_STATUSES = [
-  "EXCLUDED",
-  "RULE_SKIPPED",
-  "LANGUAGE_SKIPPED",
-  "DUPLICATED",
-] as const;
+export const TASK_SKIPPED_ITEM_STATUSES = ["EXCLUDED", "RULE_SKIPPED", "LANGUAGE_SKIPPED"] as const;
 
 export const BATCH_TRANSLATION_STOP_SOURCES = ["user", "parent", "shutdown"] as const;
 export type BatchTranslationStopSource = (typeof BATCH_TRANSLATION_STOP_SOURCES)[number];

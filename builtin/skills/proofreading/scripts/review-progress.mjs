@@ -17,7 +17,7 @@ const CONTEXT_NEIGHBORS = 3;
 const MAX_ITEM_ATTEMPTS = 2;
 
 /** 无需人工校对的状态。 */
-const EXCLUDED_STATUSES = new Set(["EXCLUDED", "DUPLICATED", "RULE_SKIPPED", "LANGUAGE_SKIPPED"]);
+const EXCLUDED_STATUSES = new Set(["EXCLUDED", "RULE_SKIPPED", "LANGUAGE_SKIPPED"]);
 
 /** 可读取的条目标量字段。 */
 const REVIEW_FIELDS = ["src", "dst", "name_src", "name_dst"];

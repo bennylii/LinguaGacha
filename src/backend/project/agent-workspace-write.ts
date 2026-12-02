@@ -14,6 +14,7 @@ import {
   create_item,
   build_project_item_public_record,
   normalize_item_status,
+  type ProjectItemPublicRecord,
 } from "../../domain/item";
 import { read_json_integer, type JsonRecord, type JsonValue } from "../../domain/json";
 import { PROMPT_KINDS, type PromptKind } from "../../domain/prompt";
@@ -36,10 +37,6 @@ import {
   apply_project_item_manual_update,
   type ProjectItemManualUpdate,
 } from "../../shared/project/project-item-update";
-import {
-  plan_project_item_changes,
-  type ProjectItemWriteRecord,
-} from "../../shared/project/project-item-write-planner";
 import type { ProjectItemWriteChange } from "./project-write-request";
 
 export type AgentWorkspaceRejectionReason =
@@ -114,11 +111,10 @@ export type AgentWorkspaceIntentBatch = Readonly<{
 
 export type AgentWorkspaceCurrentFacts = Readonly<{
   pdfDocuments: readonly PDFDocumentRecord[];
-  items: readonly JsonRecord[]; // 本批目标及同组协调成员，供指纹校验与重复组协调
+  items: readonly JsonRecord[]; // 本批目标条目，供指纹校验与变更合并
   quality: Partial<Record<QualityRuleKind, readonly JsonRecord[]>>; // 本批涉及的质量规则
   prompts: Partial<Record<PromptKind, string | null>>; // 本批涉及的提示词覆盖
   knowledge?: string | null; // 已保存的工程知识正文，尚未保存时为 null
-  duplicateFilterEnabled: boolean; // 项目持久设置中的重复过滤口径
 }>;
 
 export type AgentWorkspaceQualitySummary = Readonly<{
@@ -219,14 +215,14 @@ function project_workspace_name_text(value: unknown): string {
 }
 
 /** 存储与公开字段在工作区读取边界转换一次，内部意图只消费已收窄事实。 */
-function read_item_write_record(item: JsonRecord): ProjectItemWriteRecord {
+function read_item_write_record(item: JsonRecord): ProjectItemPublicRecord {
   return build_project_item_public_record(
     create_item({ ...item, id: item["item_id"] ?? item["id"] }),
   );
 }
 
 /** 工作区显示姓名第 0 槽，指纹绑定同一字段视图。 */
-function project_workspace_item(item: ProjectItemWriteRecord): JsonRecord {
+function project_workspace_item(item: ProjectItemPublicRecord): JsonRecord {
   const row = {
     item_id: item.item_id,
     src: item.src,
@@ -279,11 +275,7 @@ export function resolve_agent_workspace_writes(args: {
     .map(read_item_write_record)
     .filter((item) => item.item_id > 0);
   const item_result = resolve_items(args.batch.items, current_items);
-  const item_changes = plan_project_item_changes({
-    items: current_items,
-    explicit_changes: item_result.changes,
-    duplicate_filter_enabled: args.current.duplicateFilterEnabled,
-  });
+  const item_changes = item_result.changes;
   const prompt_result = resolve_prompts(args.batch.prompts, args.current.prompts);
   const knowledge_result = resolve_knowledge(args.batch.knowledge, args.current.knowledge ?? null);
   const quality_results = QUALITY_RULE_KINDS.map((kind) =>
@@ -390,7 +382,7 @@ function quality_fingerprint_tuple(kind: QualityRuleKind, row: JsonRecord): Json
 /** 同一 item 的互补字段可合并，异值字段与对象漂移按 item 整体拒绝。 */
 function resolve_items(
   intents: readonly AgentWorkspaceItemUpdateIntent[],
-  current_items: readonly ProjectItemWriteRecord[],
+  current_items: readonly ProjectItemPublicRecord[],
 ): {
   changes: ProjectItemWriteChange[];
   rejected: AgentWorkspaceRejectedChange[];

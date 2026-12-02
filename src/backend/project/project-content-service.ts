@@ -626,8 +626,7 @@ export class ProjectContentService {
           previous !== undefined &&
           (previous.status === "EXCLUDED" ||
             previous.status === "RULE_SKIPPED" ||
-            previous.status === "LANGUAGE_SKIPPED" ||
-            previous.status === "DUPLICATED");
+            previous.status === "LANGUAGE_SKIPPED");
         const remote_dst = row.remote_dst ?? "";
         const use_remote =
           override === undefined &&
@@ -1148,7 +1147,6 @@ export class ProjectContentService {
       progress: args.progress ?? (await this.read_translation_progress(args.project_path)),
       source_language: args.settings.source_language,
       mtool_optimizer_enable: args.settings.mtool_optimizer_enable,
-      skip_duplicate_source_text_enable: args.settings.skip_duplicate_source_text_enable,
     });
   }
 
@@ -1163,7 +1161,6 @@ export class ProjectContentService {
       source_language: settings.source_language,
       target_language: settings.target_language,
       mtool_optimizer_enable: settings.mtool_optimizer_enable,
-      skip_duplicate_source_text_enable: settings.skip_duplicate_source_text_enable,
       prefilter_config: output.prefilter_config as unknown as JsonValue,
       translation_extras: output.translation_extras as unknown as JsonValue,
     };

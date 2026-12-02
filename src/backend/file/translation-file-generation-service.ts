@@ -28,7 +28,6 @@ import {
 import { create_text_resolver, format_i18n_message, type LocaleKey } from "../../shared/i18n";
 import { NativeFs, default_native_fs } from "../../native/native-fs";
 import type { GeneratedFilePaths } from "./file-format-types";
-import { build_project_item_duplicate_key } from "../../shared/project/project-item-duplicates";
 
 /**
  * 译文生成层只依赖日志的公开 info/error 能力，避免把完整 LogManager 生命周期传进文件域
@@ -188,7 +187,6 @@ export class TranslationFileGenerationService {
     excluded_files: readonly string[] = [],
   ): Promise<void> {
     const output_items = items.filter((item) => !excluded_files.includes(item.file_path));
-    this.fill_duplicated_translations(output_items);
     const format_service = new FileFormatService(
       this.game_directory_operations,
       {
@@ -329,32 +327,6 @@ export class TranslationFileGenerationService {
   private async read_project_items(project_path: string): Promise<Item[]> {
     const raw_items = await this.database.get_all_items(project_path);
     return raw_items.map((item) => create_item(item));
-  }
-
-  /**
-   * `DUPLICATED` 条目复用组内首个已完成译文，只修改导出副本。
-   */
-  private fill_duplicated_translations(items: Item[]): void {
-    const translations = new Map<string, Item>(); // 条目按数据库 ID 顺序读取，首个成果即组内最小 ID。
-    for (const item of items) {
-      if (item.status !== "PROCESSED") {
-        continue;
-      }
-      const key = build_project_item_duplicate_key(item);
-      if (!translations.has(key)) translations.set(key, item);
-    }
-    for (const item of items) {
-      if (item.status !== "DUPLICATED") {
-        continue;
-      }
-      const translation = translations.get(build_project_item_duplicate_key(item));
-      if (translation === undefined) {
-        continue;
-      }
-      item.dst = translation.dst;
-      item.name_dst = translation.name_dst;
-      item.status = "PROCESSED";
-    }
   }
 
   /**

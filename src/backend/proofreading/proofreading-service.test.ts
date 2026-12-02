@@ -559,7 +559,7 @@ describe("ProofreadingService", () => {
     ]);
   });
 
-  it("清空并重置状态会恢复待翻译代表、协调重复项并同步进度", async () => {
+  it("清空并重置状态会恢复待翻译条目并同步进度", async () => {
     const { database, service, lg_path, publisher } = await create_service();
     await database.transaction(lg_path, (writer) =>
       writer.set_items(lg_path, [
@@ -589,10 +589,10 @@ describe("ProofreadingService", () => {
 
     expect(await database.get_all_items(lg_path)).toEqual([
       create_project_item({ id: 1, dst: "", name_dst: null, status: "NONE" }),
-      create_project_item({ id: 2, status: "DUPLICATED" }),
+      create_project_item({ id: 2, status: "NONE" }),
     ]);
     expect(await read_meta(database, lg_path, "translation_extras", {})).toMatchObject({
-      total_line: 1,
+      total_line: 2,
       processed_line: 0,
       error_line: 0,
       line: 0,

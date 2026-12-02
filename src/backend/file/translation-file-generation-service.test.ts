@@ -394,50 +394,6 @@ describe("TranslationFileGenerationService", () => {
     expect(fs.existsSync(directory)).toBe(false);
   });
 
-  it.each(["译文", ""])("普通译文生成复用已完成正文 %j 并写出 TXT", async (dst) => {
-    const project_path = path.join(temp_dir, "demo.lg");
-    const session_state = new ProjectSessionState();
-    session_state.mark_loaded(project_path);
-    const database = create_database([
-      {
-        id: 1,
-        src: "原文",
-        dst,
-        status: "PROCESSED",
-        file_type: "TXT",
-        file_path: "script.txt",
-        row: 0,
-      },
-      {
-        id: 2,
-        src: "原文",
-        dst: "",
-        status: "DUPLICATED",
-        file_type: "TXT",
-        file_path: "script.txt",
-        row: 1,
-      },
-    ]);
-    const output_folder_opener = vi.fn<OutputFolderOpener>();
-    const service = new TranslationFileGenerationService(
-      new GameDirectoryOperations(),
-      database,
-      create_setting_service(),
-      session_state,
-      output_folder_opener,
-      create_pdf_execution(),
-    );
-
-    const result = await service.generate_files({
-      project_path: session_state.require_loaded_project_path(),
-      output_directory: temp_dir,
-    });
-    expect(fs.readFileSync(path.join(String(result.output_path), "script.txt"), "utf-8")).toBe(
-      `${dst}\n${dst}`,
-    );
-    expect(output_folder_opener).not.toHaveBeenCalled();
-  });
-
   it("游戏导出读取附加原稿清单，保留输出目录中已安装的补丁", async () => {
     const output = path.join(temp_dir, "output");
     const patch = path.join(output, "game/custom/a.json");
@@ -510,68 +466,6 @@ describe("TranslationFileGenerationService", () => {
     expect(fs.readFileSync(path.join(String(result.output_path), "sub.vtt"), "utf-8")).toContain(
       "<lang en>Hello</lang>",
     );
-  });
-
-  it("MESSAGEJSON 译文生成只在相同可见角色间复用译文", async () => {
-    const project_path = path.join(temp_dir, "actors.lg");
-    const session_state = new ProjectSessionState();
-    session_state.mark_loaded(project_path);
-    const database = create_database([
-      {
-        id: 1,
-        src: "あうぅ……。",
-        dst: "嗷呜……。",
-        name_src: "アビゲイル",
-        name_dst: "阿比盖尔",
-        status: "PROCESSED",
-        file_type: "MESSAGEJSON",
-        file_path: "actors.json",
-        row: 0,
-      },
-      {
-        id: 2,
-        src: "あうぅ……。",
-        dst: "",
-        name_src: "アビゲイル",
-        name_dst: null,
-        status: "DUPLICATED",
-        file_type: "MESSAGEJSON",
-        file_path: "actors.json",
-        row: 1,
-      },
-      {
-        id: 3,
-        src: "あうぅ……。",
-        dst: "",
-        name_src: "武藏",
-        name_dst: null,
-        status: "DUPLICATED",
-        file_type: "MESSAGEJSON",
-        file_path: "actors.json",
-        row: 2,
-      },
-    ]);
-    const service = new TranslationFileGenerationService(
-      new GameDirectoryOperations(),
-      database,
-      create_setting_service(),
-      session_state,
-      vi.fn<OutputFolderOpener>(),
-      create_pdf_execution(),
-    );
-
-    const result = await service.generate_files({
-      project_path: session_state.require_loaded_project_path(),
-      output_directory: temp_dir,
-    });
-
-    expect(
-      JSON.parse(fs.readFileSync(path.join(String(result.output_path), "actors.json"), "utf-8")),
-    ).toEqual([
-      { name: "阿比盖尔", message: "嗷呜……。" },
-      { name: "阿比盖尔", message: "嗷呜……。" },
-      { name: "武藏", message: "あうぅ……。" },
-    ]);
   });
 
   it("译文生成时直接写出 Markdown 块中的资源引用", async () => {

@@ -34,10 +34,14 @@ describe("项目设置", () => {
         mtool_optimizer_enable: false,
         prefilter_config: {
           mtool_optimizer_enable: true,
-          skip_duplicate_source_text_enable: false,
         },
       }),
-    ).toEqual({ mtool_optimizer_enable: false, skip_duplicate_source_text_enable: false });
+    ).toEqual({ mtool_optimizer_enable: false });
+    expect(
+      read_project_prefilter_settings({
+        prefilter_config: { mtool_optimizer_enable: false },
+      }),
+    ).toEqual({ mtool_optimizer_enable: false });
   });
 
   it("请求边界拒绝未知字段与不支持的语言", () => {

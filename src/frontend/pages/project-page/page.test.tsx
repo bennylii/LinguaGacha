@@ -152,7 +152,6 @@ function create_settings_snapshot(overrides: Record<string, unknown> = {}) {
     preceding_lines_threshold: 0,
     following_lines_threshold: 0,
     mtool_optimizer_enable: true,
-    skip_duplicate_source_text_enable: true,
     glossary_default_preset: "",
     pre_translation_replacement_default_preset: "",
     post_translation_replacement_default_preset: "",
