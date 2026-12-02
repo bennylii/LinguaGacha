@@ -1,0 +1,84 @@
+name: Fork Build Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "目标分支/标签/提交"
+        required: true
+        default: "perf/memory-query-sqlite-store"
+      create_release:
+        description: "同时创建 Draft Release"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-x64:
+    name: Build Windows x64 Zip
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: buildtools/builder/win-cli/go.mod
+          cache-dependency-path: buildtools/builder/**/go.mod
+
+      - name: Resolve Version
+        id: meta
+        shell: bash
+        run: |
+          version="$(tr -d '\r\n' < version.txt)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "app_name=LinguaGacha" >> "$GITHUB_OUTPUT"
+
+      - name: Sync Manifest Versions
+        shell: bash
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          npm version "$version" --no-git-tag-version --allow-same-version
+
+      - name: Install Dependencies
+        shell: bash
+        run: npm ci
+
+      - name: Build Windows x64 Zip Package
+        shell: bash
+        run: npm run build -- --win zip --x64 --publish never
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.app_name }}_${{ steps.meta.outputs.version }}_Windows_x64
+          compression-level: 0
+          path: |
+            build/release/${{ steps.meta.outputs.version }}/LinguaGacha_v${{ steps.meta.outputs.version }}_Windows_x64.zip
+
+      - name: Create Draft Release
+        if: ${{ inputs.create_release }}
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: FORK_BUILD_v${{ steps.meta.outputs.version }}
+          name: ${{ steps.meta.outputs.app_name }}_${{ steps.meta.outputs.version }}_Windows_x64
+          draft: true
+          prerelease: false
+          files: |
+            build/release/${{ steps.meta.outputs.version }}/LinguaGacha_v${{ steps.meta.outputs.version }}_Windows_x64.zip

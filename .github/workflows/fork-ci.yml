@@ -1,0 +1,84 @@
+name: Fork CI
+
+on:
+  push:
+    branches:
+      - main
+      - perf/memory-query-sqlite-store
+  pull_request:
+    branches:
+      - main
+      - perf/memory-query-sqlite-store
+  workflow_dispatch:
+
+concurrency:
+  group: fork-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Static Checks (typecheck / check / lint)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install Dependencies
+        shell: bash
+        run: npm ci
+
+      - name: Typecheck
+        shell: bash
+        run: npm run typecheck
+
+      - name: Boundary & Contract Check
+        shell: bash
+        run: npm run check
+
+      - name: Lint
+        shell: bash
+        run: npm run lint
+
+  test-windows:
+    name: Tests (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install Dependencies
+        shell: bash
+        run: npm ci
+
+      - name: Prepare Workspace And PDF Print Resources
+        shell: bash
+        run: |
+          node buildtools/build-workspace.mjs
+          node buildtools/build-pdf-print.mjs
+
+      - name: Run Renderer Tests
+        shell: bash
+        run: npm test -- --project renderer
+
+      - name: Run Node Tests
+        shell: bash
+        run: npm test -- --project node
