@@ -38,6 +38,7 @@ type RuntimeSnapshot = {
   proofreadingUpdatedSections: string[];
   proofreadingItemIds: Array<number | string>;
   projectPath: string;
+  projectTemporary: boolean;
   taskStatus: string;
   taskLine: number;
   taskProcessedLine: number;
@@ -50,6 +51,7 @@ type RuntimeSnapshot = {
 
 type StateHandle = Pick<
   ReturnType<typeof useDesktopState>,
+  | "apply_project_snapshot"
   | "refresh_project_snapshot"
   | "refresh_project_state"
   | "refresh_batch_translation"
@@ -183,6 +185,7 @@ function RuntimeProbe(props: {
       proofreadingUpdatedSections: current_proofreading_signal?.updated_sections ?? [],
       proofreadingItemIds: current_proofreading_signal?.item_ids ?? [],
       projectPath: state.project_snapshot.path,
+      projectTemporary: state.project_snapshot.temporary,
       taskStatus: task_snapshot.status,
       taskLine: task_snapshot.progress.line,
       taskProcessedLine: task_snapshot.progress.processed_line,
@@ -204,6 +207,7 @@ function RuntimeProbe(props: {
     task_snapshot.status,
     task_snapshot.progress.total_output_tokens,
     state.project_snapshot.path,
+    state.project_snapshot.temporary,
     workbench_signal,
   ]);
 
@@ -1612,6 +1616,102 @@ describe("DesktopStateProvider", () => {
       proofreadingUpdatedSections: ["proofreading"],
       proofreadingItemIds: [],
       taskStatus: "running",
+    });
+  });
+
+  it("apply_project_snapshot 立即提交临时工程转正结果，并屏蔽在途旧快照回写", async () => {
+    const snapshots: RuntimeSnapshot[] = [];
+    const event_stream = create_event_source_stub();
+    let state_handle: StateHandleRef = null;
+    const stale_refresh = Promise.withResolvers<Record<string, unknown>>();
+    let snapshot_calls = 0;
+
+    api_fetch_mock.mockImplementation(async (endpoint: string) => {
+      if (endpoint === "/api/settings/app") {
+        return { settings: { app_language: "ZH" } };
+      }
+      if (endpoint === "/api/session/project/snapshot") {
+        snapshot_calls += 1;
+        if (snapshot_calls === 1) {
+          return {
+            project: {
+              path: "E:/temp/instance-1/untitled.lg",
+              loaded: true,
+              temporary: true,
+              languages: { source_language: "JA", target_language: "ZH" },
+            },
+          };
+        }
+        return stale_refresh.promise;
+      }
+      if (endpoint === "/api/batch-translation/snapshot") {
+        return { batch_translation: { status: "idle", progress: {} } };
+      }
+      if (endpoint === "/api/runtime/snapshot") {
+        return { runtime: { revision: 1, owner: null } };
+      }
+      if (endpoint === "/api/session/project/manifest") {
+        return create_project_read_response(endpoint, {
+          sections: {
+            project: { path: "E:/demo/promoted.lg", loaded: true },
+          },
+        });
+      }
+      throw new Error(`未预期的请求：${endpoint}`);
+    });
+
+    await mount_runtime(
+      event_stream.event_source,
+      <>
+        <RuntimeProbe onSnapshot={(snapshot) => snapshots.push(snapshot)} />
+        <StateHandleProbe onState={(state) => (state_handle = state)} />
+      </>,
+    );
+
+    await wait_for_condition(
+      () =>
+        state_handle !== null &&
+        snapshots.at(-1)?.projectPath === "E:/temp/instance-1/untitled.lg" &&
+        snapshots.at(-1)?.projectTemporary === true,
+    );
+
+    // 发起一次在途补读，随后用 apply_project_snapshot 提交转正后的正式快照。
+    let refresh_promise!: Promise<unknown>;
+    await act(async () => {
+      refresh_promise = state_handle!.refresh_project_snapshot();
+      state_handle!.apply_project_snapshot({
+        project: {
+          path: "E:/demo/promoted.lg",
+          loaded: true,
+          temporary: false,
+          languages: { source_language: "EN", target_language: "ZH" },
+        },
+      });
+      await Promise.resolve();
+    });
+
+    await wait_for_condition(
+      () =>
+        snapshots.at(-1)?.projectPath === "E:/demo/promoted.lg" &&
+        snapshots.at(-1)?.projectTemporary === false,
+    );
+
+    // 迟到的旧快照返回后必须被序号屏蔽，不得把已转正工程回滚为临时态。
+    await act(async () => {
+      stale_refresh.resolve({
+        project: {
+          path: "E:/temp/instance-1/untitled.lg",
+          loaded: true,
+          temporary: true,
+        },
+      });
+      await refresh_promise;
+    });
+
+    expect(snapshots.at(-1)).toMatchObject({
+      projectPath: "E:/demo/promoted.lg",
+      projectTemporary: false,
+      projectTargetLanguage: "ZH",
     });
   });
 });

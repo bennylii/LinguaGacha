@@ -856,6 +856,179 @@ describe("GuiBackendBootstrap 集成", () => {
     expect(fs.existsSync(saved_workspace)).toBe(true);
     expect(fs.existsSync(temp2_dir)).toBe(false);
   });
+
+  it("经由 HTTP 串联临时工程隐藏、转正、空闲已打开改名、关闭后改名及切换工程静默回收", async ({
+    onTestFinished,
+  }) => {
+    const app_root = fs.mkdtempSync(path.join(os.tmpdir(), "linguagacha-gui-p14-lifecycle-"));
+    onTestFinished(() => fs.rmSync(app_root, { recursive: true, force: true }));
+    const options = create_options(app_root);
+    const paths = new AppPathService(options);
+    const instance_file = path.join(paths.get_user_data_path("instances"), `${process.pid}.json`);
+
+    const post_json = async (api_base_url: string, endpoint: string, body: unknown = {}) => {
+      const response = await fetch(`${api_base_url}${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return (await response.json()) as { ok: boolean; data?: Record<string, unknown> };
+    };
+    const read_registered_project_path = (): string => {
+      const record = JSON.parse(fs.readFileSync(instance_file, "utf8")) as {
+        project_path?: string;
+      };
+      return record.project_path ?? "";
+    };
+    const read_recent_projects = async (
+      api_base_url: string,
+    ): Promise<Array<{ path: string; name: string }>> => {
+      const res = await post_json(api_base_url, "/api/settings/app");
+      const settings = (res.data?.settings ?? {}) as {
+        recent_projects?: Array<{ path: string; name: string }>;
+      };
+      return settings.recent_projects ?? [];
+    };
+
+    const bootstrap = new GuiBackendBootstrap(options);
+    try {
+      const { apiBaseUrl } = await bootstrap.start();
+
+      // 1. 创建未命名临时工程：携带语言偏好，但对实例注册表和最近列表不可见。
+      const created = await post_json(apiBaseUrl, "/api/session/project/create-temporary", {
+        languages: { source_language: "EN", target_language: "ZH" },
+      });
+      expect(created).toMatchObject({
+        ok: true,
+        data: {
+          project: {
+            loaded: true,
+            temporary: true,
+            languages: { source_language: "EN", target_language: "ZH" },
+          },
+        },
+      });
+      expect(read_registered_project_path()).toBe("");
+      expect(await read_recent_projects(apiBaseUrl)).toEqual([]);
+
+      const upload_keep = await (
+        await fetch(`${apiBaseUrl}/api/agent/uploads?name=lifecycle.txt`, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: Buffer.from("keep-me"),
+        })
+      ).json();
+      expect(upload_keep.ok).toBe(true);
+      const before_promote_agent = await (await fetch(`${apiBaseUrl}/api/agent/snapshot`)).json();
+      const kept_chat_id = before_promote_agent.data.chatId as string;
+      const kept_workspace = path.join(paths.get_agent_workspace_root_dir(), kept_chat_id);
+      expect(fs.existsSync(path.join(kept_workspace, "uploads"))).toBe(true);
+
+      // 2. 转正为正式工程后，实例注册表和最近列表同步更新，Agent 工作区保持连续。
+      const alpha_path = path.join(app_root, "alpha.lg");
+      const promoted = await post_json(apiBaseUrl, "/api/session/project/save-temporary", {
+        path: alpha_path,
+        conflict_mode: "fail",
+      });
+      expect(promoted).toMatchObject({
+        ok: true,
+        data: { project: { loaded: true, temporary: false, path: alpha_path } },
+      });
+      expect(read_registered_project_path()).toBe(alpha_path);
+      expect(await read_recent_projects(apiBaseUrl)).toEqual([
+        expect.objectContaining({ path: alpha_path, name: "alpha" }),
+      ]);
+
+      // 3. 当前已打开且空闲时改名：文件改名、实例注册表与最近列表同步、Agent 工作区保留。
+      const beta_path = path.join(app_root, "beta.lg");
+      const renamed_open = await post_json(apiBaseUrl, "/api/session/project/rename", {
+        path: alpha_path,
+        new_name: "beta",
+      });
+      expect(renamed_open).toMatchObject({
+        ok: true,
+        data: {
+          project: { loaded: true, temporary: false, path: beta_path },
+          settings: {
+            recent_projects: [expect.objectContaining({ path: beta_path, name: "beta" })],
+          },
+        },
+      });
+      expect(fs.existsSync(alpha_path)).toBe(false);
+      expect(fs.existsSync(beta_path)).toBe(true);
+      expect(read_registered_project_path()).toBe(beta_path);
+      expect(await read_recent_projects(apiBaseUrl)).toEqual([
+        expect.objectContaining({ path: beta_path, name: "beta" }),
+      ]);
+      const after_rename_agent = await (await fetch(`${apiBaseUrl}/api/agent/snapshot`)).json();
+      expect(after_rename_agent.data.chatId).toBe(kept_chat_id);
+      expect(fs.existsSync(path.join(kept_workspace, "uploads"))).toBe(true);
+
+      // 4. 关闭后对最近工程改名：仅改写磁盘文件与最近列表，不重新加载工程。
+      const closed = await post_json(apiBaseUrl, "/api/session/project/close");
+      expect(closed).toMatchObject({ ok: true, data: { project: { loaded: false } } });
+      expect(read_registered_project_path()).toBe("");
+
+      const gamma_path = path.join(app_root, "gamma.lg");
+      const renamed_closed = await post_json(apiBaseUrl, "/api/session/project/rename", {
+        path: beta_path,
+        new_name: "gamma",
+      });
+      expect(renamed_closed).toMatchObject({
+        ok: true,
+        data: {
+          settings: {
+            recent_projects: [expect.objectContaining({ path: gamma_path, name: "gamma" })],
+          },
+        },
+      });
+      expect(renamed_closed.data?.project).toBeUndefined();
+      expect(fs.existsSync(beta_path)).toBe(false);
+      expect(fs.existsSync(gamma_path)).toBe(true);
+      expect(read_registered_project_path()).toBe("");
+      expect(await read_recent_projects(apiBaseUrl)).toEqual([
+        expect.objectContaining({ path: gamma_path, name: "gamma" }),
+      ]);
+
+      // 5. 新建未转正临时工程并写入上传物后，直接切换到正式工程时静默回收临时工程与工作区。
+      const throwaway = await post_json(apiBaseUrl, "/api/session/project/create-temporary");
+      expect(throwaway).toMatchObject({
+        ok: true,
+        data: { project: { loaded: true, temporary: true } },
+      });
+      const throwaway_project = throwaway.data?.project as { path: string } | undefined;
+      const throwaway_path = throwaway_project?.path ?? "";
+      expect(throwaway_path).not.toBe("");
+      const upload_throwaway = await (
+        await fetch(`${apiBaseUrl}/api/agent/uploads?name=throwaway.txt`, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: Buffer.from("discard-me"),
+        })
+      ).json();
+      expect(upload_throwaway.ok).toBe(true);
+      const throwaway_agent = await (await fetch(`${apiBaseUrl}/api/agent/snapshot`)).json();
+      const throwaway_workspace = path.join(
+        paths.get_agent_workspace_root_dir(),
+        throwaway_agent.data.chatId as string,
+      );
+      expect(fs.existsSync(throwaway_path)).toBe(true);
+      expect(fs.existsSync(throwaway_workspace)).toBe(true);
+
+      const reopened = await post_json(apiBaseUrl, "/api/session/project/open", {
+        path: gamma_path,
+      });
+      expect(reopened).toMatchObject({
+        ok: true,
+        data: { project: { loaded: true, temporary: false, path: gamma_path } },
+      });
+      expect(fs.existsSync(throwaway_path)).toBe(false);
+      expect(fs.existsSync(throwaway_workspace)).toBe(false);
+      expect(read_registered_project_path()).toBe(gamma_path);
+    } finally {
+      await bootstrap.stop();
+    }
+  });
 });
 
 /** 用测试自有资源启动真实服务，避免动态内置技能影响生命周期验证。 */
