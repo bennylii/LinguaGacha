@@ -117,8 +117,8 @@
 - [x] **统一提问审批与决策卡片快捷键（`#1102` / `b2ee6fd7`、`4ba9585a`）**
   - 已完成窗口注意力与提示音统一（`b2ee6fd7`）：`requestUserAttention` 升级为返回焦点判定布尔值的 `invoke` IPC，引入 `public/sounds/attention.ogg`、`desktop-attention.ts` 与 `AgentAttention`，跨路由统一覆盖待决提问、写入审批与轮次终态提醒。
   - 已完成 `CountdownRing`、单调时钟与决策卡片快捷键（`4ba9585a`）：`AgentDecisionCountdown` 切换 `performance.now()` 并移除冗余 `paused` 字段，抽取自包含脉冲动画的 `CountdownRing`，统一 `AgentDecision` 的取消按钮与前台捕获期 `Esc` 快捷键并清理对应国际化冗余键（跳过多工程 `project-sidebar` 部分）。
-- [ ] **RP / 写作提示词优化（`f52a990a`、`2eb41bfa`、`b2bbd398`）**
-  - 纯 `builtin/` 提示词与技能文本（`roleplay`、`writing-guide`、`personality`、`system`），按实际翻译/写作体感挑选吸收。
+- [x] **翻译质量指南优化（挑选自 `f52a990a`；跳过 RP / 创作 / 聊天人设改动 `2eb41bfa`、`b2bbd398`）**
+  - 仅吸收与小说翻译直接相关的 `builtin/skills/writing-guide/references/translation.md` 与 `builtin/skills/writing-guide/SKILL.md` 衔接（独立完备、声纹/潜台词/拟态感官词重铸与 5 项质量核对清单），跳过 `roleplay`、`creative.md`、`personality.md` 与聊天风格调整。
 - [ ] **前后端模块按需加载（`fb43d671`）与 Electron 46 / Node 26 升级（`2df6d820`、`83d928fb`）**
   - 改动面大（85 + 143 文件）且触及打包脚本、SQLite 驱动、沙箱预加载与发行产物结构；建议待 `Q6-N1` 内存优化主线收口并合并后，再作为独立专项升级评估。
 
