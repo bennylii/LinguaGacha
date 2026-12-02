@@ -1,10 +1,12 @@
 import { act, type ComponentProps } from "react";
-import { ReplaceAll } from "lucide-react";
+import { Grid2x2Check, ReplaceAll } from "lucide-react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { AppLanguage } from "@domain/app-language";
+import type { ProjectTranslationStats } from "@shared/project-translation-stats";
 import { LocaleProvider } from "@frontend/app/locale/locale-provider";
+import { ProjectTranslationStatsContext } from "@frontend/app/session/project-translation-stats-context";
 import { SidebarProvider } from "@frontend/shadcn/sidebar";
 import { TooltipProvider } from "@frontend/shadcn/tooltip";
 import { AppSidebar } from "./app-sidebar";
@@ -26,7 +28,11 @@ describe("AppSidebar", () => {
   });
 
   /** 复用同一挂载点，验证宿主更新侧栏与导航状态后的交互。 */
-  async function render_sidebar(options: RenderSidebarOptions = {}, open = true): Promise<void> {
+  async function render_sidebar(
+    options: RenderSidebarOptions = {},
+    open = true,
+    translation_stats: ProjectTranslationStats | null = null,
+  ): Promise<void> {
     if (container === null) {
       container = document.createElement("div");
       document.body.append(container);
@@ -36,27 +42,29 @@ describe("AppSidebar", () => {
     await act(async () => {
       root?.render(
         <LocaleProvider locale="zh-CN">
-          <TooltipProvider>
-            <SidebarProvider open={open}>
-              <AppSidebar
-                groups={[]}
-                selected_route="project-home"
-                expanded_items={new Set()}
-                disabled_route_ids={new Set()}
-                app_language="ZH"
-                is_language_updating={false}
-                show_log_badge={false}
-                profile_label_key="app.profile.status"
-                profile_tooltip_key="app.profile.status_tooltip"
-                is_profile_update_available={false}
-                on_select_route={vi.fn()}
-                on_toggle_group={vi.fn()}
-                on_open_logs={vi.fn()}
-                on_select_app_language={vi.fn()}
-                on_profile_action={vi.fn()}
-                {...options}
-              />
-            </SidebarProvider>
+          <TooltipProvider delay={0}>
+            <ProjectTranslationStatsContext.Provider value={translation_stats}>
+              <SidebarProvider open={open}>
+                <AppSidebar
+                  groups={[]}
+                  selected_route="project-home"
+                  expanded_items={new Set()}
+                  disabled_route_ids={new Set()}
+                  app_language="ZH"
+                  is_language_updating={false}
+                  show_log_badge={false}
+                  profile_label_key="app.profile.status"
+                  profile_tooltip_key="app.profile.status_tooltip"
+                  is_profile_update_available={false}
+                  on_select_route={vi.fn()}
+                  on_toggle_group={vi.fn()}
+                  on_open_logs={vi.fn()}
+                  on_select_app_language={vi.fn()}
+                  on_profile_action={vi.fn()}
+                  {...options}
+                />
+              </SidebarProvider>
+            </ProjectTranslationStatsContext.Provider>
           </TooltipProvider>
         </LocaleProvider>,
       );
@@ -165,5 +173,67 @@ describe("AppSidebar", () => {
     await render_sidebar(options, false);
     expect([enabled_child.tabIndex, disabled_child.tabIndex]).toEqual([-1, -1]);
     expect(enabled_child.closest("[aria-hidden]")?.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("校对菜单收到工程进度后显示胶囊、共用导航点击且折叠时隐藏", async () => {
+    const on_select_route = vi.fn();
+    const options: RenderSidebarOptions = {
+      groups: [
+        {
+          id: "task",
+          items: [
+            {
+              id: "proofreading",
+              title_key: "proofreading_page.title",
+              icon: Grid2x2Check,
+            },
+          ],
+        },
+      ],
+      on_select_route,
+    };
+
+    // 无统计快照时不显示胶囊。
+    await render_sidebar(options, true, null);
+    const proofreading_button = container!.querySelector<HTMLButtonElement>(
+      'button[aria-label="校对"]',
+    )!;
+    expect(proofreading_button.querySelector(".app-badge")).toBeNull();
+
+    // 收到工程统计后显示完成率，不单独进入焦点顺序，点击胶囊仍导航到校对页。
+    const partial_stats: ProjectTranslationStats = {
+      total_items: 25,
+      skipped_count: 1,
+      failed_count: 0,
+      completed_count: 8,
+      pending_count: 16,
+      completion_percent: 36,
+    };
+    await render_sidebar(options, true, partial_stats);
+    const badge = proofreading_button.querySelector<HTMLElement>(".app-badge")!;
+    expect(badge).not.toBeNull();
+    expect(badge.textContent).toBe("36.00%");
+    expect(badge.hasAttribute("tabindex")).toBe(false);
+
+    await act(async () => {
+      badge.dispatchEvent(
+        new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body }),
+      );
+      badge.dispatchEvent(new MouseEvent("mouseenter", { relatedTarget: document.body }));
+    });
+    const open_tooltips = Array.from(
+      document.querySelectorAll('[role="tooltip"][data-open]'),
+      (tip) => tip.textContent,
+    );
+    expect(open_tooltips).toEqual([expect.stringContaining("25")]);
+
+    await act(async () => {
+      badge.click();
+    });
+    expect(on_select_route).toHaveBeenCalledExactlyOnceWith("proofreading");
+
+    // 侧栏折叠后隐藏进度胶囊，避免与折叠后的窄图标列冲突。
+    await render_sidebar(options, false, partial_stats);
+    expect(proofreading_button.querySelector(".app-badge")).toBeNull();
   });
 });

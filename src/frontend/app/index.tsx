@@ -55,6 +55,7 @@ import { UpdateDialog } from "@frontend/app/shell/update-dialog";
 import { AppSidebar } from "@frontend/app/shell/app-sidebar";
 import { AppTitlebar } from "@frontend/app/shell/app-titlebar";
 import { ProjectSwitcher } from "@frontend/app/shell/project-switcher";
+import { useAppSidebar } from "@frontend/app/shell/use-app-sidebar";
 import { ProjectRenameDialog } from "@frontend/features/project-rename/project-rename-dialog";
 import { useProjectRename } from "@frontend/features/project-rename/use-project-rename";
 import { format_project_settings_aligned_toast } from "@frontend/app/feedback/project-settings-alignment-feedback";
@@ -80,25 +81,12 @@ import {
   type AppLanguage,
 } from "@domain/app-language";
 
-// SIDEBAR STORAGE KEY 是持久化或快捷键契约，集中保存避免调用点散落魔术字符串。
-const SIDEBAR_STORAGE_KEY = "lg-sidebar-collapsed";
 const LOG_WINDOW_APP_LANGUAGE_STORAGE_KEY = "lg-log-window-app-language"; // 日志窗口不启动主运行态，首屏语言用独立缓存兜底
 const GITHUB_REPOSITORY_URL = "https://github.com/neavo/LinguaGacha";
 
 /** 导航只开放注册表中实际存在的页面。 */
 function has_registered_screen(route_id: RouteId): boolean {
   return SCREEN_REGISTRY[route_id] !== undefined;
-}
-
-/** 从窗口本地偏好恢复侧栏折叠状态。 */
-function read_sidebar_state(): boolean {
-  const stored_sidebar_state = window.localStorage.getItem(SIDEBAR_STORAGE_KEY);
-
-  if (stored_sidebar_state === "true") {
-    return true;
-  } else {
-    return false;
-  }
 }
 
 /** 根据宿主窗口角色选择 renderer 组合根。 */
@@ -138,9 +126,8 @@ function AppContent(): JSX.Element {
   // 请求与实际导航共同提交，工程选择期间保留，离开目标流程时清除。
   const [agent_input_request, set_agent_input_request] = useState<AgentInputRequest | null>(null);
   const [expanded_items, set_expanded_items] = useState<Set<RouteId>>(() => new Set());
-  const [is_sidebar_collapsed, set_is_sidebar_collapsed] = useState<boolean>(() =>
-    read_sidebar_state(),
-  );
+  const { is_sidebar_collapsed, on_open_change: handle_sidebar_open_change } =
+    useAppSidebar(selected_route);
   const app_version = window.desktopApp.appVersion;
   const [update_dialog_state, set_update_dialog_state] = useState<UpdateDialogState>({
     phase: "idle",
@@ -171,9 +158,6 @@ function AppContent(): JSX.Element {
   const app_title = t("app.metadata.app_name");
   const update_release = read_update_release(update_dialog_state);
   const update_release_url = update_release?.release_url ?? null;
-  useEffect(() => {
-    window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(is_sidebar_collapsed));
-  }, [is_sidebar_collapsed]);
 
   useEffect(() => {
     let is_disposed = false;
@@ -348,7 +332,7 @@ function AppContent(): JSX.Element {
   /** 切换导航分组，并在侧栏折叠时先展开侧栏。 */
   function handle_toggle_group(route_id: RouteId): void {
     if (is_sidebar_collapsed) {
-      set_is_sidebar_collapsed(false);
+      handle_sidebar_open_change(true);
       set_expanded_items((previous_items) => {
         const next_items = new Set(previous_items);
         next_items.add(route_id);
@@ -633,109 +617,108 @@ function AppContent(): JSX.Element {
         project_path={project_snapshot.path}
         project_session_status={project_session_status}
       />
-      <SidebarProvider
-        open={!is_sidebar_collapsed}
-        onOpenChange={(is_open) => {
-          set_is_sidebar_collapsed(!is_open); // 统一由应用根持有折叠态，这样标题栏按钮和 sidebar 语义状态始终一致
-        }}
-        style={
-          {
-            "--sidebar-width": "256px",
-            "--sidebar-width-icon": "72px",
-          } as CSSProperties
-        }
-      >
-        <main
-          className="app-shell"
+      <ProjectTranslationStatsProvider>
+        <SidebarProvider
+          open={!is_sidebar_collapsed}
+          onOpenChange={handle_sidebar_open_change}
           style={
             {
-              "--titlebar-height": `${shell_info.titleBarHeight}px`,
-              "--titlebar-safe-area-start": `${shell_info.titleBarSafeAreaStart}px`,
-              "--titlebar-safe-area-end": `${shell_info.titleBarSafeAreaEnd}px`,
+              "--sidebar-width": "256px",
+              "--sidebar-width-icon": "72px",
             } as CSSProperties
           }
         >
-          <AppTitlebar
-            title={app_title}
-            actions={
-              <ProjectSwitcher
-                current_project_path={project_snapshot.loaded ? project_snapshot.path : ""}
-                current_project_temporary={project_snapshot.loaded && project_snapshot.temporary}
-                current_project_busy={is_runtime_busy_now}
-                recent_projects={settings_snapshot.recent_projects}
-                on_open_in_current_window={handle_switch_project}
-                on_create_project={handle_create_project}
-                on_rename_project={project_rename.request_rename}
-              />
+          <main
+            className="app-shell"
+            style={
+              {
+                "--titlebar-height": `${shell_info.titleBarHeight}px`,
+                "--titlebar-safe-area-start": `${shell_info.titleBarSafeAreaStart}px`,
+                "--titlebar-safe-area-end": `${shell_info.titleBarSafeAreaEnd}px`,
+              } as CSSProperties
             }
-          />
-          <section className="shell-body">
-            <AppSidebar
-              groups={visible_navigation_groups}
-              selected_route={selected_route}
-              expanded_items={expanded_items}
-              disabled_route_ids={disabled_route_ids}
-              app_language={settings_snapshot.app_language}
-              is_language_updating={is_app_language_updating}
-              show_log_badge={log_badge_visible}
-              profile_label_key={
-                update_release_url === null ? "app.profile.status" : "app.profile.update_available"
+          >
+            <AppTitlebar
+              title={app_title}
+              actions={
+                <ProjectSwitcher
+                  current_project_path={project_snapshot.loaded ? project_snapshot.path : ""}
+                  current_project_temporary={project_snapshot.loaded && project_snapshot.temporary}
+                  current_project_busy={is_runtime_busy_now}
+                  recent_projects={settings_snapshot.recent_projects}
+                  on_open_in_current_window={handle_switch_project}
+                  on_create_project={handle_create_project}
+                  on_rename_project={project_rename.request_rename}
+                />
               }
-              profile_tooltip_key={
-                update_release_url === null
-                  ? "app.profile.status_tooltip"
-                  : "app.profile.update_available_tooltip"
-              }
-              is_profile_update_available={update_release_url !== null}
-              on_select_route={handle_select_route}
-              on_toggle_group={handle_toggle_group}
-              on_open_logs={handle_open_logs}
-              on_select_app_language={handle_select_app_language}
-              on_profile_action={handle_profile_action}
             />
+            <section className="shell-body">
+              <AppSidebar
+                groups={visible_navigation_groups}
+                selected_route={selected_route}
+                expanded_items={expanded_items}
+                disabled_route_ids={disabled_route_ids}
+                app_language={settings_snapshot.app_language}
+                is_language_updating={is_app_language_updating}
+                show_log_badge={log_badge_visible}
+                profile_label_key={
+                  update_release_url === null
+                    ? "app.profile.status"
+                    : "app.profile.update_available"
+                }
+                profile_tooltip_key={
+                  update_release_url === null
+                    ? "app.profile.status_tooltip"
+                    : "app.profile.update_available_tooltip"
+                }
+                is_profile_update_available={update_release_url !== null}
+                on_select_route={handle_select_route}
+                on_toggle_group={handle_toggle_group}
+                on_open_logs={handle_open_logs}
+                on_select_app_language={handle_select_app_language}
+                on_profile_action={handle_profile_action}
+              />
 
-            <SidebarInset
-              className="workspace-frame"
-              data-layout={active_screen.workspace_layout}
-              aria-label={t(active_screen.title_key)}
-            >
-              {initial_state_status === "ready" ? (
-                <AppNavigationProvider
-                  selected_route={selected_route}
-                  navigate_to_route={handle_select_route}
-                  agent_input_request={agent_input_request}
-                  clear_agent_input_request={() => set_agent_input_request(null)}
-                >
-                  <AgentChatProvider>
-                    <AgentCompletionAttention />
-                    <ProjectSessionUiStateProvider>
-                      <TranslationGenerationProvider>
-                        <ProjectTranslationStatsProvider>
+              <SidebarInset
+                className="workspace-frame"
+                data-layout={active_screen.workspace_layout}
+                aria-label={t(active_screen.title_key)}
+              >
+                {initial_state_status === "ready" ? (
+                  <AppNavigationProvider
+                    selected_route={selected_route}
+                    navigate_to_route={handle_select_route}
+                    agent_input_request={agent_input_request}
+                    clear_agent_input_request={() => set_agent_input_request(null)}
+                  >
+                    <AgentChatProvider>
+                      <AgentCompletionAttention />
+                      <ProjectSessionUiStateProvider>
+                        <TranslationGenerationProvider>
                           <BatchTranslationSessionProvider>
                             <QualityRuleStatisticsProvider>
                               <ScreenComponent is_sidebar_collapsed={is_sidebar_collapsed} />
                             </QualityRuleStatisticsProvider>
                           </BatchTranslationSessionProvider>
-                        </ProjectTranslationStatsProvider>
-                      </TranslationGenerationProvider>
-                    </ProjectSessionUiStateProvider>
-                  </AgentChatProvider>
-                </AppNavigationProvider>
-              ) : initial_state_status === "error" ? (
-                <AppContentState
-                  status="error"
-
-                  on_retry={() => {
-                    void load_initial_state();
-                  }}
-                />
-              ) : (
-                <AppContentState status="loading" />
-              )}
-            </SidebarInset>
-          </section>
-        </main>
-      </SidebarProvider>
+                        </TranslationGenerationProvider>
+                      </ProjectSessionUiStateProvider>
+                    </AgentChatProvider>
+                  </AppNavigationProvider>
+                ) : initial_state_status === "error" ? (
+                  <AppContentState
+                    status="error"
+                    on_retry={() => {
+                      void load_initial_state();
+                    }}
+                  />
+                ) : (
+                  <AppContentState status="loading" />
+                )}
+              </SidebarInset>
+            </section>
+          </main>
+        </SidebarProvider>
+      </ProjectTranslationStatsProvider>
 
       <UpdateDialog
         state={update_dialog_state}

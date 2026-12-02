@@ -399,6 +399,7 @@ function ProjectPreviewPanel(props: ProjectPreviewPanelProps): JSX.Element {
               progress={preview.translation_stats}
               total={preview.translation_stats.total_items}
               unit="line"
+              tabIndex={0}
             />
           </dd>
         </div>

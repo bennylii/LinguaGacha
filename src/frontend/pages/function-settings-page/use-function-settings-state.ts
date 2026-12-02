@@ -21,6 +21,7 @@ import {
   DEFAULT_PROJECT_LANGUAGE_SETTINGS,
   type ProjectLanguageKey,
 } from "@domain/project-settings";
+import { save_project_language_preference } from "@frontend/app/project/project-language-preference";
 import { api_fetch } from "@frontend/app/desktop/desktop-api";
 import type { ProjectWriteResultPayload } from "@frontend/app/state/desktop-project-write";
 
@@ -148,6 +149,11 @@ export function useFunctionSettingsState(): UseFunctionSettingsStateResult {
               api_fetch<ProjectWriteResultPayload>("/api/project/settings/update", {
                 [field]: next_language,
               }),
+          });
+          // 确认后的项目翻译语言同时记为下次新建/临时工程的默认初始值。
+          save_project_language_preference({
+            ...languages,
+            [field]: next_language,
           });
           push_toast(
             "info",

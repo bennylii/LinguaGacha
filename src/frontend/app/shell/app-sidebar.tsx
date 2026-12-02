@@ -4,7 +4,9 @@ import { ChevronDown, Languages, ScrollText } from "lucide-react";
 import type { NavigationGroup, RouteId } from "@frontend/app/navigation/types";
 import { is_app_language, type AppLanguage } from "@domain/app-language";
 import { APP_LANGUAGE_DEFINITIONS } from "@domain/app-language";
+import { useProjectTranslationStats } from "@frontend/app/session/project-translation-stats-context";
 import { AppAppearanceMenu } from "@frontend/app/shell/app-appearance-menu";
+import { TranslationProgressBadge } from "@frontend/features/translation-progress/translation-progress-badge";
 import {
   Sidebar,
   SidebarContent,
@@ -105,6 +107,8 @@ export function AppSidebar(props: AppSidebarProps): JSX.Element {
                                 is_expanded && "sidebar-item__chevron--expanded",
                               )}
                             />
+                          ) : item.id === "proofreading" && !is_collapsed ? (
+                            <ProofreadingProgressBadge />
                           ) : null}
                         </SidebarMenuButton>
                         {has_children ? (
@@ -242,5 +246,19 @@ export function AppSidebar(props: AppSidebarProps): JSX.Element {
         </SidebarMenu>
       </SidebarFooter>
     </Sidebar>
+  );
+}
+
+/** 将高频工程统计的订阅收在胶囊内，避免带动侧栏和当前页面重渲染。 */
+function ProofreadingProgressBadge(): JSX.Element | null {
+  const stats = useProjectTranslationStats();
+  if (stats === null) return null;
+  return (
+    <TranslationProgressBadge
+      progress={stats}
+      total={stats.total_items}
+      unit="line"
+      className="sidebar-row__badge"
+    />
   );
 }

@@ -4,6 +4,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { api_fetch } from "@frontend/app/desktop/desktop-api";
+import {
+  PROJECT_LANGUAGE_PREFERENCE_STORAGE_KEY,
+  read_project_language_preference,
+  save_project_language_preference,
+} from "@frontend/app/project/project-language-preference";
 import type {
   SettingsSnapshot,
   SettingsSnapshotPayload,
@@ -149,6 +154,7 @@ describe("useFunctionSettingsState", () => {
     runtime_fixture.current = create_runtime_fixture();
     toast_fixture.current = create_toast_fixture();
     vi.mocked(api_fetch).mockReset();
+    window.localStorage.removeItem(PROJECT_LANGUAGE_PREFERENCE_STORAGE_KEY);
   });
 
   /** 通过 React 渲染暴露设置 Hook 的公开状态。 */
@@ -202,6 +208,10 @@ describe("useFunctionSettingsState", () => {
     ]);
     expect(toast_fixture.current.run_modal_progress_toast).toHaveBeenCalledOnce();
     expect(toast_fixture.current.push_toast).toHaveBeenCalledWith("info", expect.any(String));
+    expect(read_project_language_preference()).toEqual({
+      source_language: "EN",
+      target_language: "ZH",
+    });
   });
 
   it("未加载项目时显示默认语言并禁止修改", async () => {
@@ -216,12 +226,17 @@ describe("useFunctionSettingsState", () => {
   });
 
   it("项目语言保存失败恢复项目快照值，页面只提交一次命令", async () => {
+    save_project_language_preference({ source_language: "KO", target_language: "EN" });
     vi.mocked(api_fetch).mockRejectedValue(new Error("prefilter_failed"));
     await render_hook();
     await act(async () => {
       await latest_state?.update_source_language("EN");
     });
     expect(latest_state?.languages.source_language).toBe("JA");
+    expect(read_project_language_preference()).toEqual({
+      source_language: "KO",
+      target_language: "EN",
+    });
     expect(vi.mocked(api_fetch).mock.calls).toEqual([
       ["/api/project/settings/update", { source_language: "EN" }],
     ]);

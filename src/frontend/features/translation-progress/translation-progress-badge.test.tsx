@@ -31,6 +31,7 @@ it.each(["line", "page"] as const)("按 %s 单位显示计数，零保留、null
         <TranslationProgressBadge
           unit={unit}
           total={9}
+          tabIndex={0}
           progress={{
             completion_percent: 33,
             completed_count: 1,
@@ -63,4 +64,31 @@ it.each(["line", "page"] as const)("按 %s 单位显示计数，零保留、null
     { key: `task_progress.${unit}`, status: "task_progress.translation_pending", count: "6" },
     { key: `task_progress.${unit}`, status: "task_progress.total_lines", count: "9" },
   ]);
+});
+
+it("省略 tabIndex 时不单独进入焦点顺序，100% 使用 success 语气", async () => {
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  await act(async () =>
+    root.render(
+      <TooltipProvider delay={0}>
+        <TranslationProgressBadge
+          unit="line"
+          total={10}
+          progress={{
+            completion_percent: 100,
+            completed_count: 10,
+            skipped_count: 0,
+            failed_count: 0,
+            pending_count: 0,
+          }}
+        />
+      </TooltipProvider>,
+    ),
+  );
+  const badge = container.querySelector<HTMLElement>(".app-badge")!;
+  expect(badge.textContent).toBe("100.00%");
+  expect(badge.dataset.tone).toBe("success");
+  expect(badge.hasAttribute("tabindex")).toBe(false);
 });

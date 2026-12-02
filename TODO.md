@@ -105,12 +105,12 @@
 
 ## 四、后续可选 / 考虑项（P2）
 
-- [ ] **校对菜单直接显示工程翻译进度（`#1140` / `24076645`）**
-  - 上游改动在 `project-workspace.tsx`（多工程壳）与 `translation-progress-badge.tsx`；本分叉可低成本接入 `src/frontend/app/shell/app-sidebar.tsx` 的校对导航项。
-- [ ] **侧栏按页/按窗口宽度自动折叠并保留手动偏好（`e3a793d1`、`18127a93`）**
-  - 独立前端 hook（`use-app-sidebar.ts`，~120 行），与多工程工作区无耦合，易移植。
-- [ ] **修复新建工程对翻译语言选择的记忆（`effe0cba`）**
-  - 抽离共享 `project-language-preference.ts`（5 个业务文件），体量小，适合与新建工程流程一起整理。
+- [x] **校对菜单直接显示工程翻译进度（`#1140` / `24076645`）**
+  - 已提升 `ProjectTranslationStatsProvider` 覆盖壳层导航并在 `src/frontend/app/shell/app-sidebar.tsx` 的校对导航项接入独立订阅胶囊 `ProofreadingProgressBadge`；`TranslationProgressBadge` 去掉默认 `tabIndex` 以免与导航按钮产生嵌套焦点。
+- [x] **侧栏按页/按窗口宽度自动折叠并保留手动偏好（`e3a793d1`、`18127a93`）**
+  - 新增 `src/frontend/app/shell/use-app-sidebar.ts` 接入主窗口壳层：宽窄屏断点 `(min-width: 1440px)` 与进入 Agent 页按需临时折叠且不覆写 `localStorage`，手动切换立即生效并跨会话保留偏好。
+- [x] **修复新建工程对翻译语言选择的记忆（`effe0cba`）**
+  - 精简 `src/frontend/app/project/project-language-preference.ts` 复用领域解析，并接入 `useFunctionSettingsState` 语言更新成功回写，使新建工程、临时工程与项目语言修改共用同一本机记忆。
 - [ ] **翻译重置与提示词预设改进（`#1117` / `31a09566`）**
   - 涉及 `workbench-command-bar`、提示词预设管理及 `project-knowledge-service`，建议在“工程知识页”落地后再评估是否同步。
 - [ ] **统一提问审批与决策卡片快捷键（`#1102` / `b2ee6fd7`、`4ba9585a`）**

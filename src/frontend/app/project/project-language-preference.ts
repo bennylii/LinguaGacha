@@ -1,7 +1,7 @@
-import { is_json_record } from "@domain/json";
-import { normalize_source_language_code, normalize_target_language_code } from "@domain/language";
+import { read_json_record } from "@domain/json";
 import {
   DEFAULT_PROJECT_LANGUAGE_SETTINGS,
+  read_project_language_settings,
   type ProjectLanguageKey,
   type ProjectLanguageSettings,
 } from "@domain/project-settings";
@@ -13,19 +13,8 @@ export function read_project_language_preference(): ProjectLanguageSettings {
   try {
     const raw = window.localStorage.getItem(PROJECT_LANGUAGE_PREFERENCE_STORAGE_KEY);
     if (raw === null) return DEFAULT_PROJECT_LANGUAGE_SETTINGS;
-    const value: unknown = JSON.parse(raw);
-    if (!is_json_record(value)) return DEFAULT_PROJECT_LANGUAGE_SETTINGS;
-
-    return {
-      source_language:
-        (typeof value.source_language === "string"
-          ? normalize_source_language_code(value.source_language)
-          : null) ?? DEFAULT_PROJECT_LANGUAGE_SETTINGS.source_language,
-      target_language:
-        (typeof value.target_language === "string"
-          ? normalize_target_language_code(value.target_language)
-          : null) ?? DEFAULT_PROJECT_LANGUAGE_SETTINGS.target_language,
-    };
+    const { source_language, target_language } = read_json_record(JSON.parse(raw));
+    return read_project_language_settings({ source_language, target_language });
   } catch {
     // 辅助偏好丢失可接受，存储或解析失败时使用默认语言。
     return DEFAULT_PROJECT_LANGUAGE_SETTINGS;

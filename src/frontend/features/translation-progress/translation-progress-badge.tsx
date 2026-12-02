@@ -13,15 +13,17 @@ type TranslationProgressBadgeProps = {
   };
   total: number;
   unit: "line" | "page";
-  tabIndex?: number;
+  tabIndex?: number; // 文件表格与概览显式指定焦点顺序，导航按钮内的胶囊省略此属性。
+  className?: string;
 };
 
-/** 工程概览与工作台共用进度提示，胶囊外观由应用 Badge 拥有。 */
+/** 展示完成率，提示内容按条目状态列出统计。 */
 export function TranslationProgressBadge({
   progress,
   total,
   unit,
-  tabIndex = 0,
+  tabIndex,
+  className,
 }: TranslationProgressBadgeProps): JSX.Element {
   const { t } = useI18n();
   const entries = [
@@ -36,6 +38,7 @@ export function TranslationProgressBadge({
       <TooltipTrigger
         render={
           <Badge
+            className={className}
             tone={progress.completion_percent === 100 ? "success" : "neutral"}
             tabIndex={tabIndex}
           />
