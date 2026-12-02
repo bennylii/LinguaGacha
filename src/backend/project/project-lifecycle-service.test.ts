@@ -27,9 +27,11 @@ import { CacheManager } from "../cache/cache-manager";
 import { ComputeWorkerClient } from "../worker/compute-worker-client";
 import type { MutableJsonRecord } from "../../domain/json";
 import type { LogManager } from "../log/log-manager";
-import type { AppSettingService } from "../app/app-setting-service";
+import { AppSettingService } from "../app/app-setting-service";
 import { AppPathService } from "../app/app-path-service";
 import { InstanceRegistryService } from "../app/instance-registry-service";
+import { ProjectFileLock } from "./project-file-lock";
+import { RemoteSnapshotStore } from "../remote/remote-snapshot-store";
 import { TRANSLATION_PROMPT } from "../../domain/prompt";
 import {
   read_item_status_counts_with_db,
@@ -1684,6 +1686,176 @@ describe("ProjectLifecycleService", () => {
     } finally {
       await cache.dispose();
       await registry.stop();
+      await database.close();
+    }
+  });
+
+  it("重命名已关闭的最近工程时搬迁文件、迁移远端快照、更新最近列表并广播设置变化", async () => {
+    const root = create_temp_dir();
+    const database = new ProjectDatabase("1.0.0");
+    const paths = new AppPathService({
+      appRoot: root,
+      builtinRoot: path.join(root, "builtin"),
+    });
+    const published: Array<{ topic: string; payload: unknown }> = [];
+    const settings = new AppSettingService(paths, {
+      publish: (topic, payload) => {
+        published.push({ topic, payload });
+      },
+    });
+    const snapshots = new RemoteSnapshotStore({ paths });
+    const project_lock = new ProjectFileLock({ retries: 0 });
+    const source_path = path.join(root, "projects", "before.lg");
+    const expected_target = path.join(root, "projects", "after.lg");
+
+    try {
+      await database.create_project(source_path, "before");
+      settings.add_recent_project({ path: source_path });
+      snapshots.write(
+        source_path,
+        { origin: "https://n.novelia.cc", kind: "web", provider_id: "kakuyomu", novel_id: "42" },
+        "# C1\ncontent",
+      );
+      published.length = 0;
+
+      const service = new ProjectLifecycleService(
+        new GameDirectoryOperations(),
+        database,
+        create_runtime_gate(false),
+        create_session_state(),
+        settings,
+        paths,
+        create_log_manager(),
+        {
+          installProject: vi.fn(),
+          clearProject: vi.fn(),
+          pauseProjectReads: async () => () => {},
+          languages: { readBlock: () => DEFAULT_PROJECT_LANGUAGE_SETTINGS } as never,
+        },
+        new ProjectWriteStore(database, () => undefined, null),
+        create_pdf_execution(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          project_lock,
+          remote_snapshots: snapshots,
+          find_project_owner: async () => null,
+        },
+      );
+
+      const result = await service.rename_project({ path: source_path, new_name: "after" });
+      expect(fs.existsSync(source_path)).toBe(false);
+      expect(fs.existsSync(expected_target)).toBe(true);
+      expect(snapshots.read(source_path)).toBeNull();
+      expect(snapshots.read(expected_target)?.text).toBe("# C1\ncontent");
+      expect(result.settings.recent_projects).toEqual([
+        expect.objectContaining({
+          path: fs.realpathSync(expected_target),
+          name: "after",
+        }),
+      ]);
+      expect(published).toContainEqual({
+        topic: "settings.changed",
+        payload: expect.objectContaining({ keys: ["recent_projects"] }),
+      });
+    } finally {
+      await database.close();
+    }
+  });
+
+  it("重命名工程校验非法名称、占用状态，并在设置更新失败时回滚文件与远端快照", async () => {
+    const root = create_temp_dir();
+    const database = new ProjectDatabase("1.0.0");
+    const paths = new AppPathService({
+      appRoot: root,
+      builtinRoot: path.join(root, "builtin"),
+    });
+    const settings = new AppSettingService(paths);
+    const snapshots = new RemoteSnapshotStore({ paths });
+    const source_path = path.join(root, "projects", "alpha.lg");
+    const sibling_path = path.join(root, "projects", "beta.lg");
+
+    try {
+      await database.create_project(source_path, "alpha");
+      await database.create_project(sibling_path, "beta");
+      settings.add_recent_project({ path: source_path });
+      settings.add_recent_project({ path: sibling_path });
+      snapshots.write(
+        source_path,
+        { origin: "https://n.novelia.cc", kind: "web", provider_id: "kakuyomu", novel_id: "7" },
+        "snapshot-alpha",
+      );
+
+      const session_state = create_session_state({ loaded: true, projectPath: sibling_path });
+      let remote_owner: { pid: number; current: boolean } | null = null;
+      const service = new ProjectLifecycleService(
+        new GameDirectoryOperations(),
+        database,
+        create_runtime_gate(false),
+        session_state,
+        settings,
+        paths,
+        create_log_manager(),
+        {
+          installProject: vi.fn(),
+          clearProject: vi.fn(),
+          pauseProjectReads: async () => () => {},
+          languages: { readBlock: () => DEFAULT_PROJECT_LANGUAGE_SETTINGS } as never,
+        },
+        new ProjectWriteStore(database, () => undefined, null),
+        create_pdf_execution(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          project_lock: new ProjectFileLock({ retries: 0 }),
+          remote_snapshots: snapshots,
+          find_project_owner: async () =>
+            remote_owner === null
+              ? null
+              : {
+                  pid: remote_owner.pid,
+                  api_base_url: "http://127.0.0.1:4999",
+                  app_version: "1.0.0",
+                  project_path: source_path,
+                  started_at: "2026-01-01T00:00:00.000Z",
+                  heartbeat_at: "2026-01-01T00:00:00.000Z",
+                  current: remote_owner.current,
+                },
+        },
+      );
+
+      await expect(
+        service.rename_project({ path: source_path, new_name: "bad/name" }),
+      ).rejects.toMatchObject({ code: "request.validation_failed" });
+
+      await expect(
+        service.rename_project({ path: sibling_path, new_name: "beta-2" }),
+      ).rejects.toMatchObject({ code: "runtime.busy" });
+
+      remote_owner = { pid: 9999, current: false };
+      await expect(
+        service.rename_project({ path: source_path, new_name: "alpha-2" }),
+      ).rejects.toMatchObject({ code: "project.already_open" });
+      remote_owner = null;
+
+      await expect(
+        service.rename_project({ path: source_path, new_name: "beta" }),
+      ).rejects.toMatchObject({ code: "project.already_exists" });
+
+      vi.spyOn(settings, "replace_recent_project_path").mockImplementationOnce(() => {
+        throw new Error("config disk full");
+      });
+      await expect(
+        service.rename_project({ path: source_path, new_name: "alpha-rollback" }),
+      ).rejects.toMatchObject({ code: "file.io_failed" });
+      expect(fs.existsSync(source_path)).toBe(true);
+      expect(fs.existsSync(path.join(root, "projects", "alpha-rollback.lg"))).toBe(false);
+      expect(snapshots.read(source_path)?.text).toBe("snapshot-alpha");
+    } finally {
       await database.close();
     }
   });

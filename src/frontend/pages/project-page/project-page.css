@@ -300,7 +300,11 @@
   white-space: nowrap;
 }
 
-.project-home__recent-remove {
+.project-home__recent-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
   margin-right: var(--recent-row-inset);
   opacity: 0;
   pointer-events: none;
@@ -309,8 +313,8 @@
     background-color 180ms ease;
 }
 
-.project-home__recent-row:hover .project-home__recent-remove,
-.project-home__recent-row:focus-within .project-home__recent-remove {
+.project-home__recent-row:hover .project-home__recent-actions,
+.project-home__recent-row:focus-within .project-home__recent-actions {
   opacity: 1;
   pointer-events: auto;
 }

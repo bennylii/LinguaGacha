@@ -63,6 +63,7 @@ export const zh_cn_app = {
     select_folder: "选择文件夹",
   },
   feedback: {
+    invalid_file_name: "文件名中包含非法的字符 …",
     activate_link: "处理链接失败 …",
     load_failed: "加载失败 …",
     refresh_failed: "刷新失败 …",
@@ -191,6 +192,7 @@ export const zh_cn_app = {
     empty_recent: "暂无最近工程",
     open_current: "在当前窗口打开",
     open_new: "在新窗口打开",
+    rename: "修改工程名称",
     load_failed: "读取窗口列表失败 …",
     focus_failed: "切换窗口失败 …",
     open_failed: "打开工程窗口失败 …",

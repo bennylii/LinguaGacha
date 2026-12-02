@@ -37,6 +37,7 @@ type ProjectSwitcherProps = {
   recent_projects: readonly ProjectSwitcherRecentProject[];
   on_open_in_current_window: (project_path: string) => Promise<void>;
   on_create_project: () => void;
+  on_rename_project?: ((project: ProjectSwitcherRecentProject) => void) | undefined;
 };
 
 /** 从 .lg 路径取展示名，工程主页等无路径场景由调用文案兜底。 */
@@ -206,6 +207,16 @@ export function ProjectSwitcher(props: ProjectSwitcherProps): JSX.Element {
                   >
                     {t("app.project_switcher.open_new")}
                   </AppDropdownMenuItem>
+                  {props.on_rename_project !== undefined &&
+                  project.path !== props.current_project_path ? (
+                    <AppDropdownMenuItem
+                      onClick={() => {
+                        props.on_rename_project?.(project);
+                      }}
+                    >
+                      {t("app.project_switcher.rename")}
+                    </AppDropdownMenuItem>
+                  ) : null}
                 </AppDropdownMenuSubContent>
               </AppDropdownMenuSub>
             ))

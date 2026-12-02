@@ -67,6 +67,7 @@ export const de_de_app = {
     select_folder: "Ordner auswählen",
   },
   feedback: {
+    invalid_file_name: "Der Dateiname enthält unzulässige Zeichen …",
     activate_link: "Der Link konnte nicht verarbeitet werden …",
     load_failed: "Laden fehlgeschlagen …",
     refresh_failed: "Aktualisieren fehlgeschlagen …",
@@ -205,6 +206,7 @@ export const de_de_app = {
     empty_recent: "Keine letzten Projekte",
     open_current: "In diesem Fenster öffnen",
     open_new: "In neuem Fenster öffnen",
+    rename: "Projekt umbenennen",
     load_failed: "Fensterliste konnte nicht gelesen werden …",
     focus_failed: "Fensterwechsel fehlgeschlagen …",
     open_failed: "Projektfenster konnte nicht geöffnet werden …",

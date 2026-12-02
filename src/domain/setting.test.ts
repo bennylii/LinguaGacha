@@ -248,4 +248,29 @@ describe("设置快照", () => {
     });
     expect(setting).not.toHaveProperty(legacy_key);
   });
+
+  it("最近工程改名保留位置与访问时间并清理目标重复项", () => {
+    const setting = Setting.from_json({
+      recent_projects: [
+        { path: "E:/a.lg", name: "a", updated_at: "2026-01-01T00:00:00.000" },
+        { path: "E:/b.lg", name: "b", updated_at: "2026-01-02T00:00:00.000" },
+        { path: "E:/c.lg", name: "c", updated_at: "2026-01-03T00:00:00.000" },
+      ],
+    });
+    expect(setting.with_recent_project_path_changed("E:/missing.lg", "E:/x.lg")).toBeNull();
+    expect(setting.with_recent_project_path_changed("E:/b.lg", "E:/b.lg")).toBe(setting);
+
+    const renamed = setting.with_recent_project_path_changed("E:/b.lg", "E:/renamed.lg");
+    expect(renamed?.read_recent_projects()).toEqual([
+      { path: "E:/a.lg", name: "a", updated_at: "2026-01-01T00:00:00.000" },
+      { path: "E:/renamed.lg", name: "renamed", updated_at: "2026-01-02T00:00:00.000" },
+      { path: "E:/c.lg", name: "c", updated_at: "2026-01-03T00:00:00.000" },
+    ]);
+
+    const deduped = setting.with_recent_project_path_changed("E:/a.lg", "E:/c.lg");
+    expect(deduped?.read_recent_projects()).toEqual([
+      { path: "E:/c.lg", name: "c", updated_at: "2026-01-01T00:00:00.000" },
+      { path: "E:/b.lg", name: "b", updated_at: "2026-01-02T00:00:00.000" },
+    ]);
+  });
 });

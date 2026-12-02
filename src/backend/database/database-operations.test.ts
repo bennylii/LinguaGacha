@@ -1019,4 +1019,51 @@ describe("ProjectDatabase", () => {
 
     expect(await read_meta(database, lg_path, "probe", "")).toBe("ok");
   });
+
+  it("move_project_file 先收尾遗留 WAL 再搬迁，拒绝已存在目标并支持大小写同文件改名与 EXDEV 回退", async () => {
+    const { database, lg_path } = await create_database_project("rename-src");
+    const crashed_path = create_crashed_project(lg_path, "rename-crashed.lg");
+    expect(has_project_sidecar(crashed_path)).toBe(true);
+
+    const occupied_path = project_path("occupied.lg");
+    fs.writeFileSync(occupied_path, "taken");
+    expect(() => database.check_rename_project_target(crashed_path, occupied_path)).toThrow(
+      expect.objectContaining({ code: "project.already_exists" }),
+    );
+
+    const sidecar_only_target = project_path("sidecar-only.lg");
+    fs.writeFileSync(`${sidecar_only_target}-wal`, "orphan");
+    expect(() => database.check_rename_project_target(crashed_path, sidecar_only_target)).toThrow(
+      expect.objectContaining({ code: "project.already_exists" }),
+    );
+    fs.unlinkSync(`${sidecar_only_target}-wal`);
+
+    const renamed_path = project_path("rename-done.lg");
+    await database.move_project_file(crashed_path, renamed_path);
+    expect(fs.existsSync(crashed_path)).toBe(false);
+    expect(has_project_sidecar(crashed_path)).toBe(false);
+    expect(has_project_sidecar(renamed_path)).toBe(false);
+    expect(await read_meta(database, renamed_path, "wal_probe", null)).toBe("wal");
+
+    if (process.platform === "win32") {
+      const upper_path = project_path("RENAME-DONE.lg");
+      expect(database.check_rename_project_target(renamed_path, upper_path)).toBe("same_file");
+      await database.move_project_file(renamed_path, upper_path);
+      expect(fs.readdirSync(temp_dir)).toContain("RENAME-DONE.lg");
+      expect(await read_meta(database, upper_path, "wal_probe", null)).toBe("wal");
+    }
+
+    const native = new NativeFs();
+    const exdev_db = new ProjectDatabase("1.0.0", native);
+    cleanup_databases.push(exdev_db);
+    const exdev_source = project_path("exdev-src.lg");
+    const exdev_target = project_path("exdev-dst.lg");
+    await exdev_db.create_project(exdev_source, "exdev-project");
+    vi.spyOn(native, "rename").mockImplementationOnce(() => {
+      throw Object.assign(new Error("cross-device link not permitted"), { code: "EXDEV" });
+    });
+    await exdev_db.move_project_file(exdev_source, exdev_target);
+    expect(fs.existsSync(exdev_source)).toBe(false);
+    expect(await read_meta(exdev_db, exdev_target, "name", "")).toBe("exdev-project");
+  });
 });

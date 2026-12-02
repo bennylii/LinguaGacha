@@ -5,6 +5,8 @@ import { GODOT_PACK_ORDER_REFRESH_ACTION } from "@shared/godot";
 import { useGodotPackOrder } from "@frontend/features/godot-pack-order/use-godot-pack-order";
 import { GodotPackOrderDialog } from "@frontend/features/godot-pack-order/godot-pack-order-dialog";
 import { useGameBackupConfirm } from "@frontend/features/game-backup-confirm/use-game-backup-confirm";
+import { ProjectRenameDialog } from "@frontend/features/project-rename/project-rename-dialog";
+import { useProjectRename } from "@frontend/features/project-rename/use-project-rename";
 import {
   push_error_toast,
   push_toast,
@@ -21,6 +23,7 @@ import {
   FilePlus,
   FolderOpen,
   Globe,
+  Pencil,
   X,
   type LucideIcon,
 } from "lucide-react";
@@ -146,6 +149,8 @@ type RecentProjectRowProps = {
   name: string;
   path: string;
   on_select: () => void;
+  on_rename: () => void;
+  rename_aria_label: string;
   on_remove: () => void;
   remove_aria_label: string;
 };
@@ -268,9 +273,17 @@ function collect_loaded_default_preset_names(
 }
 
 /**
- * 最近工程行同时承载选择和移除操作，移除按钮阻止冒泡。
+ * 最近工程行同时承载选择、改名和移除操作，行尾按钮阻止冒泡。
  */
 function RecentProjectRow(props: RecentProjectRowProps): JSX.Element {
+  /**
+   * 改名最近工程时不触发行选择。
+   */
+  function handle_rename_click(event: MouseEvent<HTMLButtonElement>): void {
+    event.stopPropagation();
+    props.on_rename();
+  }
+
   /**
    * 移除最近工程时不触发行选择。
    */
@@ -300,15 +313,26 @@ function RecentProjectRow(props: RecentProjectRowProps): JSX.Element {
         </Tooltip>
       </button>
 
-      <AppButton
-        variant="ghost"
-        size="icon-sm"
-        className="project-home__recent-remove h-7 w-7 p-0"
-        onClick={handle_remove_click}
-        aria-label={props.remove_aria_label}
-      >
-        <X className="size-4" />
-      </AppButton>
+      <div className="project-home__recent-actions">
+        <AppButton
+          variant="ghost"
+          size="icon-sm"
+          className="h-7 w-7 p-0"
+          onClick={handle_rename_click}
+          aria-label={props.rename_aria_label}
+        >
+          <Pencil className="size-3.5" />
+        </AppButton>
+        <AppButton
+          variant="ghost"
+          size="icon-sm"
+          className="h-7 w-7 p-0"
+          onClick={handle_remove_click}
+          aria-label={props.remove_aria_label}
+        >
+          <X className="size-4" />
+        </AppButton>
+      </div>
     </div>
   );
 }
@@ -428,6 +452,7 @@ export function ProjectPage(_props: ProjectPageProps): JSX.Element {
   const [source_mode, set_source_mode] = useState<ProjectSourceMode>("files");
   const pack_order = useGodotPackOrder();
   const backup_confirm = useGameBackupConfirm();
+  const project_rename = useProjectRename();
   const [selected_source, set_selected_source] = useState<SelectedSource | null>(null);
   const [novel_url, set_novel_url] = useState("");
   const [novel_preview, set_novel_preview] = useState<RemoteNovelPreviewPayload | null>(null);
@@ -945,6 +970,13 @@ export function ProjectPage(_props: ProjectPageProps): JSX.Element {
               on_select={() => {
                 void select_project_path(project_item.path, true);
               }}
+              on_rename={() => {
+                project_rename.request_rename({
+                  path: project_item.path,
+                  name: project_item.name,
+                });
+              }}
+              rename_aria_label={t("app.project_switcher.rename")}
               on_remove={() => {
                 void handle_recent_project_remove(project_item.path);
               }}
@@ -1016,6 +1048,16 @@ export function ProjectPage(_props: ProjectPageProps): JSX.Element {
         }}
         onClose={close_missing_recent}
       />
+
+      {project_rename.target !== null && (
+        <ProjectRenameDialog
+          key={project_rename.target.path}
+          name={project_rename.target.name}
+          submitting={project_rename.submitting}
+          on_close={project_rename.close_rename}
+          on_submit={project_rename.submit_rename}
+        />
+      )}
 
       <div className="project-home page-shell page-shell--full">
         <div className="project-home__layout">

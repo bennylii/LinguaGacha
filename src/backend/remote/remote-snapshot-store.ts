@@ -118,6 +118,35 @@ export class RemoteSnapshotStore {
     this.native_fs.unlink(this.get_metadata_path(file_key), { force: true });
   }
 
+  /** 工程改名或搬迁后迁移既有远端快照，缺失或损坏快照视为无快照跳过。 */
+  public move(previous_path: string, next_path: string): boolean {
+    if (this.normalize_project_path(previous_path) === this.normalize_project_path(next_path)) {
+      return false;
+    }
+    const snapshot = this.read(previous_path);
+    if (snapshot === null) return false;
+    const next_file_key = this.build_key(next_path);
+    const metadata: SnapshotMetadata = {
+      version: SNAPSHOT_VERSION,
+      project_path: this.normalize_project_path(next_path),
+      remote: { ...snapshot.key },
+      content_hash: snapshot.content_hash,
+      size: Buffer.byteLength(snapshot.text, "utf8"),
+      updated_at: snapshot.updated_at,
+    };
+    this.native_fs.write_file_atomic(this.get_text_path(next_file_key), snapshot.text);
+    this.native_fs.write_file_atomic(
+      this.get_metadata_path(next_file_key),
+      JsonTool.stringifyStrict(metadata, { indent: 4 }),
+    );
+    try {
+      this.clear(previous_path);
+    } catch {
+      // 旧键清理失败不影响新路径读取，孤儿快照不会与新工程冲突。
+    }
+    return true;
+  }
+
   private build_key(project_path: string): string {
     return createHash("sha256")
       .update(this.normalize_project_path(project_path), "utf8")

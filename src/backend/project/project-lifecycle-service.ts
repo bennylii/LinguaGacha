@@ -48,8 +48,14 @@ import {
 } from "../../domain/project-settings";
 import { NativeFs, default_native_fs } from "../../native/native-fs";
 import * as AppErrors from "../../shared/error";
+import { PROJECT_FILE_EXTENSION } from "../../shared/project/project-file";
 import type { ProjectSourceFileSummary } from "../../shared/project-source-formats";
 import type { ProjectWriteResult } from "../../shared/project-event";
+import type { SettingsSnapshotResponse } from "../../shared/settings";
+import { validate_file_name } from "../../shared/utils/file-name";
+import type { AppInstanceSnapshot } from "../app/instance-registry-service";
+import type { ProjectFileLock } from "./project-file-lock";
+import type { RemoteSnapshotStore } from "../remote/remote-snapshot-store";
 import {
   apply_remote_translations,
   compute_project_prefilter_write,
@@ -95,6 +101,12 @@ type ProjectCloseParticipant = {
   resume: (project_path: string) => Promise<void>;
 };
 
+export interface ProjectLifecycleCoordinationPorts {
+  project_lock?: Pick<ProjectFileLock, "run">;
+  remote_snapshots?: Pick<RemoteSnapshotStore, "move">;
+  find_project_owner?: (project_path: string) => Promise<AppInstanceSnapshot | null>;
+}
+
 /**
  * 承载 项目轻生命周期公开接口，公开 loaded/path 与 .lg 写入边界都在这里收口
  */
@@ -123,6 +135,14 @@ export class ProjectLifecycleService {
 
   private readonly release_project_resources: (project_path: string) => Promise<void>;
 
+  private readonly project_lock: Pick<ProjectFileLock, "run"> | null; // 改名与搬迁复用跨进程 .lg 文件锁
+
+  private readonly remote_snapshots: Pick<RemoteSnapshotStore, "move"> | null; // 路径变化后迁移远端差异基线
+
+  private readonly find_project_owner:
+    | ((project_path: string) => Promise<AppInstanceSnapshot | null>)
+    | null; // 跨窗口占用校验，避免改名已被其他实例打开的工程
+
   /**
    * 初始化项目生命周期依赖，保持公开路由层只负责装配
    */
@@ -141,6 +161,7 @@ export class ProjectLifecycleService {
     private readonly game_prepare_execution?: GamePrepareExecution,
     remote_import?: RemoteNovelImportPort,
     release_project_resources?: (project_path: string) => Promise<void>,
+    coordination?: ProjectLifecycleCoordinationPorts,
   ) {
     this.database = database;
     this.runtime_gate = runtime_gate;
@@ -152,6 +173,9 @@ export class ProjectLifecycleService {
     this.native_fs = native_fs;
     this.remote_import = remote_import ?? null;
     this.release_project_resources = release_project_resources ?? (async () => undefined);
+    this.project_lock = coordination?.project_lock ?? null;
+    this.remote_snapshots = coordination?.remote_snapshots ?? null;
+    this.find_project_owner = coordination?.find_project_owner ?? null;
     this.default_preset_reader = new ProjectDefaultPresetReader(
       app_setting_service,
       paths,
@@ -714,6 +738,127 @@ export class ProjectLifecycleService {
         },
       };
     });
+  }
+
+  /**
+   * 重命名最近工程的 `.lg` 文件并同步最近列表与远端快照；设置写入失败时恢复原文件名。
+   */
+  public async rename_project(body: JsonRecord): Promise<SettingsSnapshotResponse> {
+    return await this.runtime_gate.run_project_write(async () => {
+      const recent_path = body["path"];
+      const new_name = body["new_name"];
+      if (typeof recent_path !== "string" || recent_path === "") {
+        throw new AppErrors.AppError("request.validation_failed", {
+          public_details: { field: "path" },
+        });
+      }
+      if (typeof new_name !== "string") {
+        throw new AppErrors.AppError("request.validation_failed", {
+          public_details: { field: "new_name" },
+        });
+      }
+      validate_file_name(new_name, { field: "new_name" });
+
+      if (
+        !this.app_setting_service.has_recent_project(recent_path) ||
+        !this.native_fs.exists(recent_path)
+      ) {
+        throw new AppErrors.AppError("project.not_found");
+      }
+      const project_path = this.native_fs.real_path(recent_path);
+      if (
+        path.extname(project_path).toLowerCase() !== PROJECT_FILE_EXTENSION ||
+        !this.native_fs.stat(project_path).isFile()
+      ) {
+        throw new AppErrors.AppError("request.validation_failed", {
+          public_details: { field: "path" },
+        });
+      }
+
+      const source_identity = this.build_path_identity_key(project_path);
+      const session = this.session_state.snapshot();
+      if (
+        session.loaded &&
+        this.build_path_identity_key(session.projectPath) === source_identity
+      ) {
+        // 已打开工程改名由后续关闭重挂流程处理，此处先明确拒绝。
+        throw new AppErrors.AppError("runtime.busy");
+      }
+
+      if (this.find_project_owner !== null) {
+        const source_owner = await this.find_project_owner(project_path);
+        if (source_owner !== null && !source_owner.current) {
+          throw new AppErrors.AppError("project.already_open", {
+            public_details: { pid: source_owner.pid },
+          });
+        }
+      }
+
+      const target_path = path.join(path.dirname(project_path), new_name + PROJECT_FILE_EXTENSION);
+      if (target_path === project_path) {
+        return this.app_setting_service.replace_recent_project_path(recent_path, recent_path);
+      }
+
+      if (
+        this.find_project_owner !== null &&
+        this.build_path_identity_key(target_path) !== source_identity
+      ) {
+        const target_owner = await this.find_project_owner(target_path);
+        if (target_owner !== null) {
+          throw new AppErrors.AppError("project.already_exists");
+        }
+      }
+
+      return await this.run_with_project_lock(project_path, async () => {
+        await this.database.move_project_file(project_path, target_path);
+        let snapshot_moved = false;
+        try {
+          snapshot_moved = this.remote_snapshots?.move(project_path, target_path) ?? false;
+        } catch (error) {
+          // 快照迁移失败不阻断改名，下次远端同步按缺失基线安全回退。
+          this.log_manager.warning("工程改名后迁移远端快照失败。", {
+            source: "project",
+            error,
+          });
+        }
+
+        let response: SettingsSnapshotResponse;
+        try {
+          // 数据库队列等待期间，最近记录可能被移除。设置服务按提交时的列表更新。
+          response = this.app_setting_service.replace_recent_project_path(recent_path, target_path);
+        } catch (error) {
+          try {
+            await this.database.move_project_file(target_path, project_path);
+            if (snapshot_moved) {
+              try {
+                this.remote_snapshots?.move(target_path, project_path);
+              } catch {
+                // 远端快照回滚失败不覆盖主回滚结果。
+              }
+            }
+          } catch (cleanup) {
+            throw new AppErrors.AppError("data.committed_sync_failed", {
+              message: `The project was renamed, but its recent entry could not be updated. Project file: ${target_path}`,
+              cause: new AggregateError([error, cleanup], "Project rename rollback failed."),
+              public_details: { committed: true, path: target_path },
+            });
+          }
+          if (AppErrors.is_app_error(error)) throw error;
+          throw new AppErrors.AppError("file.io_failed", { cause: error });
+        }
+        this.app_setting_service.publish_settings_changed(["recent_projects"]);
+        return response;
+      });
+    });
+  }
+
+  /** 有跨进程文件锁时在锁内执行磁盘搬迁，避免与远端同步等跨进程写入冲突。 */
+  private async run_with_project_lock<T>(
+    project_path: string,
+    action: () => Promise<T>,
+  ): Promise<T> {
+    if (this.project_lock === null) return await action();
+    return await this.project_lock.run(project_path, action);
   }
 
   /** B 已提交但发布未完成：用 A 的已提交事实恢复缓存、Agent 和登记，不重放 B。 */

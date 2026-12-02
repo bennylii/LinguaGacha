@@ -24,6 +24,7 @@ import type { ProjectWriteResult } from "../../shared/project-event";
 import { QualityRule, type QualityRuleKind, type QualityRuleEntry } from "../../domain/quality";
 import { read_json_record } from "../../domain/json";
 import * as AppErrors from "../../shared/error";
+import { validate_file_name } from "../../shared/utils/file-name";
 import { NativeFs, default_native_fs } from "../../native/native-fs";
 import {
   export_quality_rule_entries_to_files,
@@ -425,9 +426,7 @@ export class QualityRuleService {
    */
   private normalize_preset_name(name: string): string {
     const normalized_name = name.trim();
-    if (normalized_name === "") {
-      throw new AppErrors.AppError("request.validation_failed");
-    }
+    validate_file_name(normalized_name, { field: "name" });
     return normalized_name;
   }
 

@@ -354,6 +354,11 @@ export class BackendServices {
       this.game_prepare_worker.run,
       remote_sources,
       (project_path) => release_project_resources(project_path),
+      {
+        project_lock,
+        remote_snapshots,
+        find_project_owner: (project_path) => this.instances.find_project_owner(project_path),
+      },
     );
     this.work_unit_worker_pool = new TranslationWorkerPool({
       builtinRoot: paths.get_builtin_root(),

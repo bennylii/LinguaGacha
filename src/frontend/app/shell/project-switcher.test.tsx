@@ -65,6 +65,7 @@ describe("ProjectSwitcher", () => {
     recent_projects: Array<{ path: string; name: string }>;
     on_open_in_current_window: (project_path: string) => Promise<void>;
     on_create_project?: () => void;
+    on_rename_project?: (project: { path: string; name: string }) => void;
   }): Promise<void> {
     container = document.createElement("div");
     document.body.append(container);
@@ -77,6 +78,7 @@ describe("ProjectSwitcher", () => {
             recent_projects={args.recent_projects}
             on_open_in_current_window={args.on_open_in_current_window}
             on_create_project={args.on_create_project ?? vi.fn()}
+            on_rename_project={args.on_rename_project}
           />
         </LocaleProvider>,
       );
@@ -221,5 +223,40 @@ describe("ProjectSwitcher", () => {
     });
 
     expect(on_open_in_current_window).toHaveBeenCalledWith("E:/projects/remote.lg");
+  });
+
+  it("未打开的最近工程子菜单可发起改名，当前工程暂不提供该项", async () => {
+    const on_rename_project = vi.fn();
+    await mount_switcher({
+      current_project_path: "E:/projects/current.lg",
+      recent_projects: [
+        { path: "E:/projects/current.lg", name: "current" },
+        { path: "E:/projects/closed.lg", name: "closed" },
+      ],
+      on_open_in_current_window: vi.fn(async () => {}),
+      on_rename_project,
+    });
+
+    await open_menu();
+    const closed_trigger = Array.from(
+      document.querySelectorAll<HTMLElement>('[data-slot="dropdown-menu-sub-trigger"]'),
+    ).find((element) => element.textContent?.includes("closed") ?? false);
+    if (closed_trigger === undefined) throw new Error("未找到未打开最近工程子菜单。");
+
+    await act(async () => {
+      closed_trigger.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => {
+      find_menu_item("修改工程名称").click();
+    });
+
+    expect(on_rename_project).toHaveBeenCalledExactlyOnceWith({
+      path: "E:/projects/closed.lg",
+      name: "closed",
+    });
   });
 });

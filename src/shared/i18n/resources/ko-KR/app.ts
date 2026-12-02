@@ -64,6 +64,7 @@ export const ko_kr_app = {
     select_folder: "폴더 선택",
   },
   feedback: {
+    invalid_file_name: "파일 이름에 사용할 수 없는 문자가 포함되어 있습니다 …",
     activate_link: "링크를 처리하지 못했습니다 …",
     load_failed: "불러오기 실패 …",
     refresh_failed: "새로 고침 실패 …",
@@ -192,6 +193,7 @@ export const ko_kr_app = {
     empty_recent: "최근 프로젝트가 없습니다",
     open_current: "이 창에서 열기",
     open_new: "새 창에서 열기",
+    rename: "프로젝트 이름 변경",
     load_failed: "창 목록을 읽지 못했습니다 …",
     focus_failed: "창 전환에 실패했습니다 …",
     open_failed: "프로젝트 창을 열지 못했습니다 …",

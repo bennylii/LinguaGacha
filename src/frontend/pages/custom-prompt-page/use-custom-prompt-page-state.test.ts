@@ -552,4 +552,28 @@ describe("useCustomPromptPageState", () => {
     expect(latest_state?.confirm_state).toEqual({ kind: null });
     expect(latest_state?.preset_input_state.open).toBe(false);
   });
+
+  it("非法预设文件名在提交前提示警告且不请求后端", async () => {
+    install_prompt_api();
+    await render_hook();
+    await act(async () => {
+      await latest_state?.open_preset_menu();
+      latest_state?.request_save_preset();
+    });
+    await act(async () => {
+      latest_state?.update_preset_input_value("CON");
+    });
+    await act(async () => {
+      await latest_state?.submit_preset_input();
+    });
+
+    expect(toast_fixture.current.push_toast).toHaveBeenCalledWith(
+      "warning",
+      "app.feedback.invalid_file_name",
+    );
+    expect(api_fetch).not.toHaveBeenCalledWith(
+      "/api/quality/prompts/presets/save",
+      expect.anything(),
+    );
+  });
 });

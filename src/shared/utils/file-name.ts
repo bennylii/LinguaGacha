@@ -1,16 +1,32 @@
-import { AppError } from "../error";
+import { AppError, type AppErrorPublicDetails } from "../error";
 
 const RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
-/** 新名称使用可跨平台管理的文件名；已有条目按磁盘事实定位。 */
-export function validate_file_name(name: string): void {
-  if (
+/** 判断单个文件名能否在各平台安全创建。 */
+export function is_portable_file_name(name: string): boolean {
+  return !(
     !name ||
     /[\\/:<>"|?*]/.test(name) ||
     [...name].some((char) => char.charCodeAt(0) < 32) ||
     /[. ]$/.test(name) ||
     RESERVED_NAME.test(name)
-  ) {
-    throw new AppError("request.validation_failed");
+  );
+}
+
+/** 规范相对路径以正斜杠分段，每段都可在各平台创建。 */
+export function is_portable_relative_path(value: string): boolean {
+  return value.split("/").every(is_portable_file_name);
+}
+
+/** 新名称使用可跨平台管理的文件名；已有条目按磁盘事实定位。 */
+export function validate_file_name(
+  name: string,
+  public_details: AppErrorPublicDetails = {},
+): void {
+  if (!is_portable_file_name(name)) {
+    throw new AppError("request.validation_failed", {
+      message: "The file name contains invalid characters …",
+      public_details,
+    });
   }
 }

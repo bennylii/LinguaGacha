@@ -92,4 +92,23 @@ describe("RemoteSnapshotStore", () => {
     expect(store.read(path.join(root.path, "a.lg"))?.text).toBe("a");
     expect(store.read(path.join(root.path, "b.lg"))?.text).toBe("b");
   });
+
+  it("改名迁移快照后新路径可读且旧路径已清理", () => {
+    using root = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "lg-remote-snapshot-"));
+    const store = create_store(root.path);
+    const old_path = path.join(root.path, "old.lg");
+    const next_path = path.join(root.path, "next.lg");
+    expect(store.move(old_path, next_path)).toBe(false);
+
+    const written = store.write(old_path, KEY, "# C1\nmoved");
+    expect(store.move(old_path, old_path)).toBe(false);
+    expect(store.move(old_path, next_path)).toBe(true);
+    expect(store.read(old_path)).toBeNull();
+    expect(store.read(next_path)).toMatchObject({
+      key: KEY,
+      text: "# C1\nmoved",
+      content_hash: written.content_hash,
+      updated_at: written.updated_at,
+    });
+  });
 });

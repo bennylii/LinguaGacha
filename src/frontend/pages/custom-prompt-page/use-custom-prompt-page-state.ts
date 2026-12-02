@@ -1,5 +1,6 @@
 import { push_error_toast, push_toast } from "@frontend/app/feedback/desktop-toast";
 import { TRANSLATION_PROMPT } from "@domain/prompt";
+import { is_portable_file_name } from "@shared/utils/file-name";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { api_fetch } from "@frontend/app/desktop/desktop-api";
@@ -332,6 +333,10 @@ export function useCustomPromptPageState(): UseCustomPromptPageStateResult {
     const normalized_name = normalize_preset_name(preset_input_state.value);
     if (normalized_name === "") {
       push_toast("warning", t("preset_editor.feedback.name_required"));
+      return;
+    }
+    if (!is_portable_file_name(normalized_name)) {
+      push_toast("warning", t("app.feedback.invalid_file_name"));
       return;
     }
 

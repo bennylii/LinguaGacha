@@ -113,3 +113,18 @@ it("未就绪时不能保存临时空内容为预设", async () => {
   await act(async () => current.submit_preset_input());
   expect(mocks.api).not.toHaveBeenCalled();
 });
+
+it("非法文件名在提交前提示并阻止预设保存或重命名请求", async () => {
+  let current!: ReturnType<typeof useQualityRulePresets<"glossary">>;
+  function Probe() {
+    current = useQualityRulePresets("glossary", [], true);
+    return null;
+  }
+  root = createRoot(document.createElement("div"));
+  await act(async () => root!.render(createElement(Probe)));
+  await act(async () => current.request_save_preset());
+  await act(async () => current.update_preset_input_value("bad/name"));
+  await act(async () => current.submit_preset_input());
+  expect(mocks.toast).toHaveBeenCalledWith("warning", "app.feedback.invalid_file_name");
+  expect(mocks.api).not.toHaveBeenCalled();
+});

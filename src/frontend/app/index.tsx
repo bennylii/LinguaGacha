@@ -55,6 +55,8 @@ import { UpdateDialog } from "@frontend/app/shell/update-dialog";
 import { AppSidebar } from "@frontend/app/shell/app-sidebar";
 import { AppTitlebar } from "@frontend/app/shell/app-titlebar";
 import { ProjectSwitcher } from "@frontend/app/shell/project-switcher";
+import { ProjectRenameDialog } from "@frontend/features/project-rename/project-rename-dialog";
+import { useProjectRename } from "@frontend/features/project-rename/use-project-rename";
 import { format_project_settings_aligned_toast } from "@frontend/app/feedback/project-settings-alignment-feedback";
 import { open_project_in_current_window } from "@frontend/app/project/open-project";
 import { AppConfirmDialog } from "@frontend/widgets/app-alert-dialog";
@@ -148,6 +150,7 @@ function AppContent(): JSX.Element {
   const log_badge_project_path_ref = useRef<string | null>(null);
   // 新窗口启动是进程级副作用，重复点击只会产生空窗口，因此在宿主返回前阻止再次提交。
   const is_opening_project_home_window_ref = useRef(false);
+  const project_rename = useProjectRename();
   const [log_badge_visible, set_log_badge_visible] = useState<boolean>(false);
   const active_screen = SCREEN_REGISTRY[selected_route] ?? SCREEN_REGISTRY[DEFAULT_ROUTE_ID]!;
   const ScreenComponent = active_screen.component;
@@ -625,6 +628,7 @@ function AppContent(): JSX.Element {
                 recent_projects={settings_snapshot.recent_projects}
                 on_open_in_current_window={handle_switch_project}
                 on_create_project={handle_create_project}
+                on_rename_project={project_rename.request_rename}
               />
             }
           />
@@ -711,6 +715,16 @@ function AppContent(): JSX.Element {
           set_close_confirm_open(false);
         }}
       />
+
+      {project_rename.target !== null && (
+        <ProjectRenameDialog
+          key={project_rename.target.path}
+          name={project_rename.target.name}
+          submitting={project_rename.submitting}
+          on_close={project_rename.close_rename}
+          on_submit={project_rename.submit_rename}
+        />
+      )}
     </>
   );
 }

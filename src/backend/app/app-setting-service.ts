@@ -9,6 +9,7 @@ import {
   normalize_network_proxy_mode,
 } from "../../domain/setting";
 import { NativeFs, default_native_fs } from "../../native/native-fs";
+import { AppError } from "../../shared/error";
 
 interface AppSettingsStreamPublisher {
   publish: (topic: string, payload: JsonRecord) => void; // settings.changed 走公开 stream topic，避免设置更新绕回旧运行态同步链路
@@ -104,6 +105,25 @@ export class AppSettingService {
       this.save_setting(setting.to_json() as JsonRecord);
       this.publish_settings_changed(["recent_projects"], setting.to_json() as JsonRecord);
     }
+    return { settings: setting.to_snapshot() };
+  }
+
+  /** 判断路径是否在当前最近工程列表中。 */
+  public has_recent_project(project_path: string): boolean {
+    return this.read_setting_entity()
+      .read_recent_projects()
+      .some(({ path }) => path === project_path);
+  }
+
+  /** 按最新设置替换最近工程路径。调用方在工程文件与设置均已落盘后广播。 */
+  public replace_recent_project_path(
+    previous_path: string,
+    next_path: string,
+  ): SettingsSnapshotResponse {
+    const current = this.read_setting_entity();
+    const setting = current.with_recent_project_path_changed(previous_path, next_path);
+    if (setting === null) throw new AppError("project.not_found");
+    if (setting !== current) this.save_setting(setting.to_json() as JsonRecord);
     return { settings: setting.to_snapshot() };
   }
 

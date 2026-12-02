@@ -14,6 +14,7 @@ import { TRANSLATION_PROMPT } from "../../domain/prompt";
 import { normalize_setting_snapshot } from "../../domain/setting";
 import { NativeFs, default_native_fs } from "../../native/native-fs";
 import * as AppErrors from "../../shared/error";
+import { validate_file_name } from "../../shared/utils/file-name";
 import type { ProjectWriteResult } from "../../shared/project-event";
 import { fill_translation_output_format_placeholder } from "../../shared/text/translation-output-format";
 
@@ -271,12 +272,10 @@ export class QualityPromptService {
     });
   }
 
-  /** 预设名去空白后仍为空则拒绝。 */
+  /** 预设名去空白后须满足跨平台文件名规则。 */
   private normalize_preset_name(name: string): string {
     const normalized_name = name.trim();
-    if (normalized_name === "") {
-      throw new AppErrors.AppError("request.validation_failed");
-    }
+    validate_file_name(normalized_name, { field: "name" });
     return normalized_name;
   }
 
