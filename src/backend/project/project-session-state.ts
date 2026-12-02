@@ -3,6 +3,7 @@ import * as AppErrors from "../../shared/error";
 export type ProjectSessionSnapshot = {
   loaded: boolean;
   projectPath: string;
+  temporary: boolean;
 };
 
 export type ProjectSessionChange = ProjectSessionSnapshot & {
@@ -21,6 +22,8 @@ export class ProjectSessionState {
 
   private loaded = false;
 
+  private temporary = false; // 未转正的临时工程仅驻留在当前实例临时目录，不写入最近列表或跨窗口登记
+
   private session_revision = 0; // 每次 load/clear 都推进，订阅者据此切断旧工程运行态
 
   private suspended_read_path: string | null = null; // 文件收尾期间按路径暂停读取，对外仍保留工程所有权。
@@ -30,11 +33,12 @@ export class ProjectSessionState {
   /**
    * 成功加载或新建工程后更新会话，失败响应不得改写状态。
    */
-  public async mark_loaded(project_path: string): Promise<void> {
+  public async mark_loaded(project_path: string, options?: { temporary?: boolean }): Promise<void> {
     const normalized_path = project_path.trim();
     this.suspended_read_path = null;
     this.project_path = normalized_path;
     this.loaded = normalized_path !== "";
+    this.temporary = this.loaded && options?.temporary === true;
     this.session_revision += 1;
     await this.publish_change();
   }
@@ -46,6 +50,7 @@ export class ProjectSessionState {
     this.suspended_read_path = null;
     this.project_path = "";
     this.loaded = false;
+    this.temporary = false;
     this.session_revision += 1;
     await this.publish_change();
   }
@@ -67,6 +72,7 @@ export class ProjectSessionState {
     return {
       loaded: this.loaded,
       projectPath: this.loaded ? this.project_path : "",
+      temporary: this.loaded && this.temporary,
     };
   }
 
@@ -80,11 +86,19 @@ export class ProjectSessionState {
   /**
    * 同时返回工程身份与会话世代；跨卸载重开的缓存必须以世代区分同路径旧数据。
    */
-  public require_loaded_project_session(): { projectPath: string; sessionRevision: number } {
+  public require_loaded_project_session(): {
+    projectPath: string;
+    sessionRevision: number;
+    temporary: boolean;
+  } {
     if (!this.loaded || this.project_path === "") {
       throw new AppErrors.AppError("project.not_loaded");
     }
-    return { projectPath: this.project_path, sessionRevision: this.session_revision };
+    return {
+      projectPath: this.project_path,
+      sessionRevision: this.session_revision,
+      temporary: this.temporary,
+    };
   }
 
   /** 在生命周期写租约内暂停目标工程统计读取；收尾失败时恢复原路径读取，不阻塞新工程发布。 */

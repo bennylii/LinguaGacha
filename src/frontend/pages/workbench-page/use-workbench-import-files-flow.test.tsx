@@ -546,10 +546,51 @@ describe("useWorkbenchImportFilesFlow", () => {
     },
   );
 
+  it("未命名临时工程导入前先转正，取消转正时中止导入并恢复可点击状态", async () => {
+    api_fetch_mock.mockResolvedValueOnce({
+      files_revision: 1,
+      files: [{ source_path: "C:/source/ch1.txt", target_rel_path: "ch1.txt", conflict: false }],
+    });
+    const promote_temporary_project = vi.fn(async () => false);
+    const snapshots = await mount_hook({
+      project_temporary: true,
+      promote_temporary_project,
+    });
+
+    await act(async () => {
+      await latest_snapshot(snapshots).flow.request_add_files_from_paths(["C:/source/ch1.txt"]);
+    });
+    await act(async () => {
+      await latest_snapshot(snapshots).flow.secondary_dialog();
+    });
+    expect(promote_temporary_project).toHaveBeenCalledExactlyOnceWith(["C:/source/ch1.txt"]);
+    expect(api_fetch_mock).toHaveBeenCalledTimes(1);
+    expect(latest_snapshot(snapshots).dialog_state).toMatchObject({
+      kind: "inherit-import-files",
+      submitting: false,
+    });
+
+    promote_temporary_project.mockResolvedValueOnce(true);
+    api_fetch_mock.mockResolvedValueOnce({ accepted: true, changes: [] });
+    await act(async () => {
+      await latest_snapshot(snapshots).flow.secondary_dialog();
+    });
+    expect(promote_temporary_project).toHaveBeenCalledTimes(2);
+    expect(api_fetch_mock).toHaveBeenLastCalledWith(
+      "/api/workbench/files/import",
+      expect.objectContaining({
+        source_paths: ["C:/source/ch1.txt"],
+      }),
+    );
+    expect(latest_snapshot(snapshots).dialog_state.kind).toBeNull();
+  });
+
   /** 挂载导入流程并记录每次对话框和请求状态。 */
   async function mount_hook(
     options: {
       state?: WorkbenchCommandPlanningState;
+      project_temporary?: boolean;
+      promote_temporary_project?: (anchor_paths: readonly string[]) => Promise<boolean>;
       run_project_file_write?: (
         plan: WorkbenchCommandPlan,
         request: (body: Record<string, unknown>) => Promise<ProjectWriteResultPayload>,
@@ -566,6 +607,12 @@ describe("useWorkbenchImportFilesFlow", () => {
       root?.render(
         <HookProbe
           state={options.state ?? create_project_store_state()}
+          {...(options.project_temporary === undefined
+            ? {}
+            : { project_temporary: options.project_temporary })}
+          {...(options.promote_temporary_project === undefined
+            ? {}
+            : { promote_temporary_project: options.promote_temporary_project })}
           {...(options.run_project_file_write === undefined
             ? {}
             : { run_project_file_write: options.run_project_file_write })}
@@ -584,6 +631,8 @@ describe("useWorkbenchImportFilesFlow", () => {
 /** 连接真实 Hook 与本地对话框状态，按用例注入写入结果。 */
 function HookProbe(props: {
   state: WorkbenchCommandPlanningState;
+  project_temporary?: boolean;
+  promote_temporary_project?: (anchor_paths: readonly string[]) => Promise<boolean>;
   run_project_file_write?: (
     plan: WorkbenchCommandPlan,
     request: (body: Record<string, unknown>) => Promise<ProjectWriteResultPayload>,
@@ -595,6 +644,8 @@ function HookProbe(props: {
   const flow = useWorkbenchImportFilesFlow({
     readonly: false,
     project_identity: "E:/demo/project.lg",
+    project_temporary: props.project_temporary,
+    promote_temporary_project: props.promote_temporary_project,
     dialog_state,
     get_planning_state: () => props.state,
     run_modal_progress_toast,

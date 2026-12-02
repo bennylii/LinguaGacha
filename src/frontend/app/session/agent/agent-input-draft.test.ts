@@ -49,3 +49,37 @@ it("失败项原位重试，移除或清空后迟到结果不会回填", async (
   await Promise.resolve();
   expect(draft.read().attachments).toEqual([]);
 });
+
+it("记录已上传附件的本机路径锚点，并随复制、删除和清空同步维护", async () => {
+  const original_desktop_app = window.desktopApp;
+  Object.defineProperty(window, "desktopApp", {
+    configurable: true,
+    writable: true,
+    value: {
+      getPathForFile: (file: File) => `E:/source/${file.name}`,
+    },
+  });
+  try {
+    const attachment = uploaded_file("chapter1", null);
+    upload.mockResolvedValueOnce(attachment);
+    const draft = new AgentInputDraft();
+    draft.append([new File(["hello"], "chapter1.txt")]);
+    await vi.waitFor(() => expect(draft.read().attachments).toEqual([attachment]));
+    expect(draft.read_source_path(attachment.uploadId)).toBe("E:/source/chapter1.txt");
+
+    const copied = new AgentInputDraft();
+    draft.copy_to(copied);
+    expect(copied.read_source_path(attachment.uploadId)).toBe("E:/source/chapter1.txt");
+
+    draft.write({ text: "", attachments: [] });
+    expect(draft.read_source_path(attachment.uploadId)).toBeNull();
+    copied.clear();
+    expect(copied.read_source_path(attachment.uploadId)).toBeNull();
+  } finally {
+    Object.defineProperty(window, "desktopApp", {
+      configurable: true,
+      writable: true,
+      value: original_desktop_app,
+    });
+  }
+});

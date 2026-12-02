@@ -53,6 +53,7 @@ import type { ProjectSourceFileSummary } from "../../shared/project-source-forma
 import type { ProjectWriteResult } from "../../shared/project-event";
 import type { SettingsSnapshotResponse } from "../../shared/settings";
 import { validate_file_name } from "../../shared/utils/file-name";
+import { random_id } from "../../shared/utils/identifier";
 import type { AppInstanceSnapshot } from "../app/instance-registry-service";
 import type { ProjectFileLock } from "./project-file-lock";
 import type { RemoteSnapshotStore } from "../remote/remote-snapshot-store";
@@ -84,6 +85,7 @@ import {
 } from "./project-task-input";
 
 const INITIAL_PRESET_REVISION = 1;
+const TEMPORARY_PROJECT_SIDECAR_SUFFIXES = ["-wal", "-shm"] as const;
 
 /** 打开时应用级预过滤开关的对齐摘要，前端据此展示既有对齐提示。 */
 type ProjectSettingsAlignment = {
@@ -97,7 +99,7 @@ type ProjectLifecycleCache = Pick<
 >;
 
 type ProjectCloseParticipant = {
-  suspend: () => Promise<void>;
+  suspend: (options?: { remove_workspace?: boolean }) => Promise<void>;
   resume: (project_path: string) => Promise<void>;
 };
 
@@ -105,6 +107,7 @@ export interface ProjectLifecycleCoordinationPorts {
   project_lock?: Pick<ProjectFileLock, "run">;
   remote_snapshots?: Pick<RemoteSnapshotStore, "move">;
   find_project_owner?: (project_path: string) => Promise<AppInstanceSnapshot | null>;
+  instance_temp_dir?: string; // 当前进程独占的临时工程子目录，隔离多窗口生命周期
 }
 
 /**
@@ -143,6 +146,8 @@ export class ProjectLifecycleService {
     | ((project_path: string) => Promise<AppInstanceSnapshot | null>)
     | null; // 跨窗口占用校验，避免改名已被其他实例打开的工程
 
+  private readonly instance_temp_dir: string; // 当前进程独占的临时工程落盘目录
+
   /**
    * 初始化项目生命周期依赖，保持公开路由层只负责装配
    */
@@ -176,6 +181,7 @@ export class ProjectLifecycleService {
     this.project_lock = coordination?.project_lock ?? null;
     this.remote_snapshots = coordination?.remote_snapshots ?? null;
     this.find_project_owner = coordination?.find_project_owner ?? null;
+    this.instance_temp_dir = coordination?.instance_temp_dir ?? paths.get_temp_dir();
     this.default_preset_reader = new ProjectDefaultPresetReader(
       app_setting_service,
       paths,
@@ -198,6 +204,7 @@ export class ProjectLifecycleService {
       project: {
         path: state.projectPath,
         loaded: state.loaded,
+        temporary: state.temporary,
         languages: state.loaded ? this.cache.languages.readBlock() : null,
       },
     };
@@ -314,12 +321,14 @@ export class ProjectLifecycleService {
   private async activate_project(
     project_path: string,
     snapshot: ProjectDataSnapshot,
+    options: { temporary?: boolean } = {},
   ): Promise<JsonRecord> {
+    const temporary = options.temporary === true;
     try {
       const publish = async () => {
         this.cache.installProject(project_path, snapshot);
-        await this.session_state.mark_loaded(project_path);
-        return this.build_loaded_project_response(project_path, snapshot.languages);
+        await this.session_state.mark_loaded(project_path, { temporary });
+        return this.build_loaded_project_response(project_path, snapshot.languages, temporary);
       };
       const previous = this.session_state.snapshot();
       if (
@@ -327,8 +336,17 @@ export class ProjectLifecycleService {
         this.native_fs.to_identity_path(previous.projectPath) !==
           this.native_fs.to_identity_path(project_path)
       ) {
-        return await this.finish_project_close(previous.projectPath, publish, () =>
-          this.restore_after_publish_failure(previous.projectPath),
+        return await this.finish_project_close(
+          previous.projectPath,
+          async () => {
+            const response = await publish();
+            if (previous.temporary) {
+              await this.try_remove_temporary_project_file(previous.projectPath);
+            }
+            return response;
+          },
+          () => this.restore_after_publish_failure(previous.projectPath, previous.temporary),
+          { remove_workspace: previous.temporary },
         );
       }
       return await publish();
@@ -340,6 +358,172 @@ export class ProjectLifecycleService {
         diagnostic_context: { operation: "activate_project_after_commit" },
       });
     }
+  }
+
+  /**
+   * 在当前进程独占临时目录内创建空白临时工程，不写入最近列表或跨窗口登记。
+   */
+  public async create_temporary_project(body: JsonRecord = {}): Promise<JsonRecord> {
+    return await this.runtime_gate.run_project_write(async () => {
+      const project_path = path.join(
+        this.instance_temp_dir,
+        `${random_id()}${PROJECT_FILE_EXTENSION}`,
+      );
+      const project_settings = this.read_create_project_settings(body["languages"]);
+      const prefilter_output = compute_project_prefilter_write({
+        state: { files: {}, items: {} },
+        progress: normalize_batch_translation_progress(null),
+        ...this.build_prefilter_input(project_settings),
+      });
+      const default_preset_input = this.default_preset_reader.read();
+      let snapshot!: ProjectDataSnapshot;
+
+      await this.database.create_project(project_path, path.parse(project_path).name, (writer) => {
+        this.write_default_presets(writer, project_path, default_preset_input);
+        writer.set_items(project_path, []);
+        writer.upsert_meta_entries(
+          project_path,
+          this.build_project_settings_meta({
+            project_settings,
+            prefilter_output,
+          }) as unknown as JsonRecord,
+        );
+        writer.upsert_meta_entries(project_path, {
+          additional_files: {},
+          translation_prompt_legacy_migrated: true,
+          "migration.asset_file_type_complete": true,
+        });
+        const locale = resolve_app_locale(this.app_setting_service.read_app_language());
+        writer.set_knowledge(project_path, project_knowledge_template(locale));
+        writer.bump_section_revisions(project_path, ["knowledge"]);
+        snapshot = new ProjectDataReader(writer).read_snapshot(project_path);
+      });
+
+      try {
+        const response = await this.activate_project(project_path, snapshot, { temporary: true });
+        this.default_preset_reader.log_loaded_names(default_preset_input.loaded_names);
+        return response;
+      } catch (error) {
+        const active = this.session_state.snapshot();
+        if (
+          !active.loaded ||
+          this.native_fs.to_identity_path(active.projectPath) !==
+            this.native_fs.to_identity_path(project_path)
+        ) {
+          await this.try_remove_temporary_project_file(project_path);
+        }
+        throw error;
+      }
+    });
+  }
+
+  /**
+   * 将当前空白临时工程搬迁至正式目标路径并转正，保留同一 Agent 对话身份与工作区文件。
+   */
+  public async save_temporary_project(
+    body: JsonRecord,
+  ): Promise<SettingsSnapshotResponse & { project: JsonRecord }> {
+    return await this.runtime_gate.run_project_write(async () => {
+      const raw_path = body["path"];
+      if (typeof raw_path !== "string" || raw_path.trim() === "") {
+        throw new AppErrors.AppError("request.validation_failed", {
+          public_details: { field: "path" },
+        });
+      }
+      const raw_conflict_mode = body["conflict_mode"];
+      const conflict_mode = raw_conflict_mode === undefined ? "suffix" : raw_conflict_mode;
+      if (conflict_mode !== "suffix" && conflict_mode !== "fail") {
+        throw new AppErrors.AppError("request.validation_failed", {
+          public_details: { field: "conflict_mode" },
+        });
+      }
+
+      const session = this.session_state.snapshot();
+      if (!session.loaded || !session.temporary || session.projectPath === "") {
+        throw new AppErrors.AppError("request.validation_failed", {
+          diagnostic_context: { reason: "not_temporary_project" },
+        });
+      }
+      if (!this.native_fs.exists(session.projectPath)) {
+        throw new AppErrors.AppError("project.not_found");
+      }
+
+      const source_path = this.native_fs.real_path(session.projectPath);
+      const requested_target = this.normalize_temporary_save_target_path(raw_path.trim());
+      const target_path =
+        conflict_mode === "fail"
+          ? await this.validate_exact_save_target(source_path, requested_target)
+          : await this.resolve_available_save_target(requested_target);
+
+      return await this.run_with_project_lock(source_path, async () => {
+        let file_committed = false;
+        return await this.finish_project_close(
+          session.projectPath,
+          async (release_barriers) => {
+            await this.database.move_project_file(source_path, target_path);
+            const next_path = this.native_fs.real_path(target_path);
+
+            let recent_changed = false;
+            try {
+              recent_changed = this.app_setting_service.record_recent_project_path(next_path);
+            } catch (error) {
+              try {
+                await this.database.move_project_file(next_path, source_path);
+              } catch (cleanup) {
+                file_committed = true;
+                release_barriers();
+                await this.clear_session_after_committed_rename(session.projectPath);
+                throw new AppErrors.AppError("data.committed_sync_failed", {
+                  message: `The project was saved, but its recent entry could not be updated. Project file: ${next_path}`,
+                  cause: new AggregateError(
+                    [error, cleanup],
+                    "Temporary project save rollback failed.",
+                  ),
+                  public_details: { committed: true, path: next_path, action: "reload_project" },
+                });
+              }
+              if (AppErrors.is_app_error(error)) throw error;
+              throw new AppErrors.AppError("file.io_failed", { cause: error });
+            }
+
+            file_committed = true;
+            release_barriers();
+            try {
+              const snapshot = await this.database.transaction(next_path, (writer) => {
+                writer.upsert_meta_entries(next_path, {
+                  name: path.parse(next_path).name,
+                  updated_at: this.build_timestamp(),
+                });
+                return new ProjectDataReader(writer).read_snapshot(next_path);
+              });
+              this.cache.clearProject(session.projectPath);
+              this.cache.installProject(next_path, snapshot);
+              await this.session_state.mark_loaded(next_path, { temporary: false });
+              return {
+                ...this.app_setting_service.read_settings_snapshot(),
+                ...this.build_loaded_project_response(next_path, snapshot.languages, false),
+              } as SettingsSnapshotResponse & { project: JsonRecord };
+            } catch (cause) {
+              await this.clear_session_after_committed_rename(session.projectPath);
+              throw new AppErrors.AppError("data.committed_sync_failed", {
+                cause,
+                public_details: { committed: true, path: next_path, action: "reload_project" },
+              });
+            } finally {
+              if (recent_changed) {
+                this.app_setting_service.publish_settings_changed(["recent_projects"]);
+              }
+            }
+          },
+          async () => {
+            if (!file_committed) {
+              await this.restore_after_publish_failure(session.projectPath, true);
+            }
+          },
+          { remove_workspace: false },
+        );
+      });
+    });
   }
 
   /**
@@ -724,10 +908,18 @@ export class ProjectLifecycleService {
     return await this.runtime_gate.run_project_write(async () => {
       const state = this.session_state.snapshot();
       if (state.loaded && state.projectPath !== "") {
-        await this.finish_project_close(state.projectPath, async () => {
-          this.cache.clearProject(state.projectPath);
-          await this.session_state.clear();
-        });
+        await this.finish_project_close(
+          state.projectPath,
+          async () => {
+            this.cache.clearProject(state.projectPath);
+            await this.session_state.clear();
+            if (state.temporary) {
+              await this.try_remove_temporary_project_file(state.projectPath);
+            }
+          },
+          undefined,
+          { remove_workspace: state.temporary },
+        );
       } else {
         await this.session_state.clear();
       }
@@ -735,6 +927,7 @@ export class ProjectLifecycleService {
         project: {
           path: "",
           loaded: false,
+          temporary: false,
         },
       };
     });
@@ -775,6 +968,12 @@ export class ProjectLifecycleService {
               loaded_identity));
 
       if (is_current_project) {
+        if (session.temporary) {
+          throw new AppErrors.AppError("request.validation_failed", {
+            public_details: { field: "path" },
+            diagnostic_context: { reason: "temporary_project_must_save" },
+          });
+        }
         return await this.rename_current_project(session.projectPath, requested_path, new_name);
       }
 
@@ -1012,13 +1211,16 @@ export class ProjectLifecycleService {
   }
 
   /** B 已提交但发布未完成：用 A 的已提交事实恢复缓存、Agent 和登记，不重放 B。 */
-  private async restore_after_publish_failure(project_path: string): Promise<void> {
+  private async restore_after_publish_failure(
+    project_path: string,
+    temporary = false,
+  ): Promise<void> {
     try {
       const snapshot = await this.database.read(project_path, (reader) =>
         new ProjectDataReader(reader).read_snapshot(project_path),
       );
       this.cache.installProject(project_path, snapshot);
-      await this.session_state.mark_loaded(project_path);
+      await this.session_state.mark_loaded(project_path, { temporary });
     } catch (error) {
       // 无法恢复时宁可卸载，也不留下指向不同工程的缓存与会话。
       const failures = [error];
@@ -1041,8 +1243,77 @@ export class ProjectLifecycleService {
 
   /** Gateway、Agent 与缓存均已停止，不再有写入或正文读取可重开句柄。 */
   public async checkpoint_project_on_shutdown(): Promise<void> {
-    const { loaded, projectPath } = this.session_state.snapshot();
-    if (loaded) await this.database.close_project(projectPath);
+    const { loaded, projectPath, temporary } = this.session_state.snapshot();
+    if (!loaded) return;
+    await this.database.close_project(projectPath);
+    if (temporary) {
+      await this.try_remove_temporary_project_file(projectPath);
+    }
+  }
+
+  /** 未转正的临时工程文件由本进程静默清理；删除失败只记录告警，后续仍由实例目录回收兜底。 */
+  private async try_remove_temporary_project_file(project_path: string): Promise<void> {
+    try {
+      await this.database.remove_project_file(project_path);
+    } catch (error) {
+      this.log_manager.warning("清理未转正临时工程文件失败。", {
+        source: "project",
+        error,
+        context: { project_path },
+      });
+    }
+  }
+
+  /** 规范化临时工程转正目标路径，校验目标文件名合法并保证以 `.lg` 结尾。 */
+  private normalize_temporary_save_target_path(raw_path: string): string {
+    const resolved = path.resolve(raw_path);
+    const parsed = path.parse(resolved);
+    const has_lg_ext = parsed.ext.toLowerCase() === PROJECT_FILE_EXTENSION;
+    const stem = has_lg_ext ? parsed.name : parsed.base;
+    validate_file_name(stem, { field: "path" });
+    return has_lg_ext ? resolved : path.join(parsed.dir, `${stem}${PROJECT_FILE_EXTENSION}`);
+  }
+
+  /** 严格模式检查目标路径是否已被文件、副文件或其他运行中窗口占用。 */
+  private async validate_exact_save_target(
+    source_path: string,
+    target_path: string,
+  ): Promise<string> {
+    this.database.check_rename_project_target(source_path, target_path);
+    if (this.find_project_owner !== null) {
+      const owner = await this.find_project_owner(target_path);
+      if (owner !== null) {
+        throw new AppErrors.AppError("project.already_exists");
+      }
+    }
+    return target_path;
+  }
+
+  /** 自动转正模式遇撞名时从 `_2` 起顺序寻找首个空闲且未被其他窗口占用的目标路径。 */
+  private async resolve_available_save_target(target_path: string): Promise<string> {
+    const parsed = path.parse(target_path);
+    const extension = parsed.ext === "" ? PROJECT_FILE_EXTENSION : parsed.ext;
+    let candidate = target_path;
+    let sequence = 1;
+    while (await this.is_save_target_occupied(candidate)) {
+      sequence += 1;
+      candidate = path.join(parsed.dir, `${parsed.name}_${sequence.toString()}${extension}`);
+    }
+    return candidate;
+  }
+
+  private async is_save_target_occupied(candidate: string): Promise<boolean> {
+    if (this.native_fs.exists(candidate)) return true;
+    if (
+      TEMPORARY_PROJECT_SIDECAR_SUFFIXES.some((suffix) => this.native_fs.exists(candidate + suffix))
+    ) {
+      return true;
+    }
+    if (this.find_project_owner !== null) {
+      const owner = await this.find_project_owner(candidate);
+      if (owner !== null) return true;
+    }
+    return false;
   }
 
   /** 到 checkpoint 成功之前，不撤下 A 的缓存事实、公开状态或登记。 */
@@ -1050,6 +1321,7 @@ export class ProjectLifecycleService {
     project_path: string,
     publish: (release_barriers: () => void) => Promise<T>,
     on_publish_failure?: () => Promise<void>,
+    options: { remove_workspace?: boolean } = {},
   ): Promise<T> {
     const resume_session_reads = this.session_state.suspend_session_reads(project_path);
     let resume_reads = (): void => undefined;
@@ -1068,7 +1340,7 @@ export class ProjectLifecycleService {
       resume_reads = await this.cache.pauseProjectReads(project_path);
       if (participant !== null) {
         participant_suspended = true;
-        await participant.suspend();
+        await participant.suspend(options);
       }
       await this.release_project_resources(project_path);
       // 须在 Agent 收尾写盘和摘要资源释放后再开启存储层屏障，阻止并发读取重开旧库。
@@ -1218,11 +1490,13 @@ export class ProjectLifecycleService {
   private build_loaded_project_response(
     project_path: string,
     languages: ProjectLanguageSettings,
+    temporary = false,
   ): JsonRecord {
     return {
       project: {
         path: project_path,
         loaded: true,
+        temporary,
         languages,
       },
     };

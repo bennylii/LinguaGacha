@@ -75,6 +75,7 @@ type ProjectManifestPayload = {
 const DEFAULT_PROJECT_SNAPSHOT: ProjectSnapshot = {
   path: "",
   loaded: false,
+  temporary: false,
   languages: null,
 };
 
@@ -85,6 +86,7 @@ function normalize_project_snapshot(payload: ProjectSnapshotPayload): ProjectSna
   return {
     path: String(snapshot.path ?? ""),
     loaded,
+    temporary: loaded && Boolean(snapshot.temporary),
     languages:
       loaded && is_json_record(snapshot.languages)
         ? read_project_language_settings(snapshot.languages)

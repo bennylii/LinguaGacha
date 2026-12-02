@@ -32,13 +32,14 @@ describe("ProjectRenameDialog", () => {
 
   async function render_dialog(
     name: string,
-    options: { confirm_disabled?: boolean } = {},
+    options: { confirm_disabled?: boolean; temporary?: boolean } = {},
   ): Promise<void> {
     await act(async () => {
       root.render(
         <LocaleProvider locale="zh-CN">
           <ProjectRenameDialog
             name={name}
+            temporary={options.temporary}
             submitting={false}
             confirm_disabled={options.confirm_disabled}
             on_close={on_close}
@@ -81,13 +82,16 @@ describe("ProjectRenameDialog", () => {
     expect(toast).not.toHaveBeenCalled();
   });
 
-  it.each(["", "a/b", "bad?", "CON", "tail."])("拒绝非法跨平台文件名 %j 并提示警告", async (bad) => {
-    await render_dialog("demo");
-    await submit_name(bad);
-    expect(toast).toHaveBeenCalledWith("warning", t("app.feedback.invalid_file_name"));
-    expect(on_submit).not.toHaveBeenCalled();
-    expect(on_close).not.toHaveBeenCalled();
-  });
+  it.each(["", "a/b", "bad?", "CON", "tail."])(
+    "拒绝非法跨平台文件名 %j 并提示警告",
+    async (bad) => {
+      await render_dialog("demo");
+      await submit_name(bad);
+      expect(toast).toHaveBeenCalledWith("warning", t("app.feedback.invalid_file_name"));
+      expect(on_submit).not.toHaveBeenCalled();
+      expect(on_close).not.toHaveBeenCalled();
+    },
+  );
 
   it("confirm_disabled 为真时禁用确认按钮且不提交", async () => {
     await render_dialog("demo", { confirm_disabled: true });
@@ -98,5 +102,18 @@ describe("ProjectRenameDialog", () => {
     await submit_name("renamed");
     expect(on_submit).not.toHaveBeenCalled();
     expect(on_close).not.toHaveBeenCalled();
+  });
+
+  it("未命名临时工程改名默认空输入，空白确认提示非法而不静默关闭", async () => {
+    await render_dialog("uuid.lg", { temporary: true });
+    expect(document.querySelector("input")?.value).toBe("");
+    await submit_name("   ");
+    expect(toast).toHaveBeenCalledWith("warning", t("app.feedback.invalid_file_name"));
+    expect(on_submit).not.toHaveBeenCalled();
+    expect(on_close).not.toHaveBeenCalled();
+
+    toast.mockReset();
+    await submit_name("正式工程");
+    expect(on_submit).toHaveBeenCalledExactlyOnceWith("正式工程");
   });
 });

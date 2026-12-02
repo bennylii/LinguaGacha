@@ -131,6 +131,17 @@ export class AppSettingService {
     return true;
   }
 
+  /** 将路径写入最近工程列表但不立即广播，供生命周期事务在会话重挂后统一发布。 */
+  public record_recent_project_path(project_path: string): boolean {
+    if (project_path === "") return false;
+    const setting = this.read_setting_entity().with_recent_project_added(
+      project_path,
+      this.build_local_iso_timestamp(),
+    );
+    this.save_setting(setting.to_json() as JsonRecord);
+    return true;
+  }
+
   /** 读取持久设置的 UI 快照，原样提交或已更新时无需额外写盘。 */
   public read_settings_snapshot(): SettingsSnapshotResponse {
     return { settings: this.read_setting_entity().to_snapshot() };

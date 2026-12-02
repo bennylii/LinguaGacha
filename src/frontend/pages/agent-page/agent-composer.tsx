@@ -25,6 +25,7 @@ type AgentUnavailableReason = "restoring" | "runtime_busy" | "settling" | "disco
 type AgentComposerProps = {
   ref?: Ref<AgentComposerHandle>;
   file_drop_target_ref?: RefObject<HTMLElement | null>;
+  placeholder?: string | undefined;
   locked?: boolean;
   skills: readonly AgentSkillSnapshot[];
   instructions?: readonly AgentMentionInstruction[];
@@ -74,6 +75,7 @@ export function AgentComposer(props: AgentComposerProps): JSX.Element {
     <AgentMessageEditor
       ref={props.ref}
       file_drop_target_ref={props.file_drop_target_ref}
+      placeholder={props.placeholder}
       read_only={editor_read_only}
       skills={props.skills}
       instructions={props.instructions}

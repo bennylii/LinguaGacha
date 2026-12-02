@@ -19,6 +19,7 @@ const USER_DATA_DIR_NAME = "userdata";
 const BERSERKER_DIR_NAME = "berserker";
 const SKILLS_DIR_NAME = "skills";
 const AGENT_WORKSPACE_DIR_NAME = "workspace";
+const TEMP_DIR_NAME = "temp";
 const LOG_DIR_NAME = "log";
 const QUERY_CACHE_DIR_NAME = "query-cache";
 const TEMPLATE_DIR_NAME = "template";
@@ -147,6 +148,11 @@ export class AppPathService {
   /** 返回 Agent 工作区父目录。会话材料按持久化身份独立保存。 */
   public get_agent_workspace_root_dir(): string {
     return this.get_user_data_path(AGENT_WORKSPACE_DIR_NAME);
+  }
+
+  /** 返回临时工程目录根；各进程实例在各自子目录内隔离未转正临时工程。 */
+  public get_temp_dir(): string {
+    return this.get_user_data_path(TEMP_DIR_NAME);
   }
 
   /**

@@ -32,6 +32,7 @@ export const en_us_project_page = {
       translation_prompt: "Translation Prompt",
     },
     action: "Create Project",
+    quick_start: "Create Blank Project",
     language_dialog_title: "Project Languages",
   },
   open: {

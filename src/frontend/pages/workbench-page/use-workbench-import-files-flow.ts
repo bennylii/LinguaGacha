@@ -31,6 +31,8 @@ type WorkbenchImportFlowToastKind = "info" | "success" | "warning";
 type WorkbenchImportFilesFlowOptions = {
   readonly: boolean;
   project_identity: string;
+  project_temporary?: boolean | undefined;
+  promote_temporary_project?: ((anchor_paths: readonly string[]) => Promise<boolean>) | undefined;
   dialog_state: WorkbenchDialogState;
   get_planning_state: () => WorkbenchCommandPlanningState;
   run_modal_progress_toast: <T>(args: {
@@ -237,6 +239,13 @@ export function useWorkbenchImportFilesFlow(
       pending_request: PendingImportFilesRequest,
       inheritance_mode: "none" | "inherit",
     ): Promise<void> => {
+      if (options.project_temporary === true && options.promote_temporary_project !== undefined) {
+        const promoted = await options.promote_temporary_project(pending_request.source_paths);
+        if (!promoted) {
+          options.set_dialog_submitting(false);
+          return;
+        }
+      }
       // 文件修订固定名称归属，条目修订仍取提交时的最新快照。
       const state = options.get_planning_state();
       const conflict_action = pending_request.conflict_action;

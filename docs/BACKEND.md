@@ -58,6 +58,11 @@ Agent 提交的两种失败有不同结果：
 
 每个工程只有一篇知识，没有已保存的正文时，默认模板随界面语言切换。
 
+### 工程改名与未命名临时工程
+
+- **最近工程与空闲当前工程改名**：统一经文件名规则与跨进程占用检查（`InstanceRegistryService` 与 `ProjectFileLock`）后由 `ProjectDatabase.rename_project_file` 完成 WAL/SHM 收尾与改名（支持同文件大小写改名）。当前已打开工程改名须取得 `RuntimeOperationGate` 独占写权，先挂起 Agent、关闭连接并释放派生查询会话与文件锁，改名成功后同步 `RemoteSnapshotStore`、最近工程记录与实例注册表并按新路径重开；任一步失败按补偿逻辑回滚文件并恢复原会话。
+- **未命名临时工程的隔离、转正与回收**：临时工程创建于本实例专属目录（多进程隔离约束见 [ARCHITECTURE](ARCHITECTURE.md#进程隔离)），转正前不写入最近工程列表。转正时（`save_temporary_project`）先刷盘关闭连接并搬迁 `.lg`（跨盘自动降级为复制再清理原文件），支持自动转正递增后缀（`conflict_mode: "suffix"`）与显式改名严格拒重（`conflict_mode: "fail"`），同步最近工程与会话后以正式路径重开，失败回滚至原临时路径；切换打开其他工程或退出时静默回收未转正文件及关联 Agent 工作区。
+
 ## ⏳ 运行占用与任务完成
 
 `RuntimeOperationGate` 协调翻译、Agent、模型接口测试和工程写入的占用，并遵循 [占用持续到收尾](ARCHITECTURE.md#占用持续到收尾)，避免旧请求仍在写入时启动下一操作。

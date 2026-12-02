@@ -34,6 +34,7 @@ export type ProjectSwitcherRecentProject = {
 
 type ProjectSwitcherProps = {
   current_project_path: string;
+  current_project_temporary?: boolean | undefined;
   current_project_busy?: boolean | undefined;
   recent_projects: readonly ProjectSwitcherRecentProject[];
   on_open_in_current_window: (project_path: string) => Promise<void>;
@@ -55,10 +56,15 @@ export function ProjectSwitcher(props: ProjectSwitcherProps): JSX.Element {
   const { t } = useI18n();
   const [instances, set_instances] = useState<AppInstance[]>([]);
   const [is_loading_instances, set_is_loading_instances] = useState(false);
+  const current_project_temporary = props.current_project_temporary === true;
   const current_project_name =
     props.current_project_path === ""
       ? t("app.project_switcher.no_project")
-      : project_display_name(props.current_project_path);
+      : current_project_temporary
+        ? t("app.project_switcher.untitled")
+        : project_display_name(props.current_project_path);
+  // 未转正临时工程的内部目录路径不对外展示。
+  const visible_current_project_path = current_project_temporary ? "" : props.current_project_path;
   const other_instances = instances.filter(
     (instance) => !instance.current && instance.project_path !== props.current_project_path,
   );
@@ -114,7 +120,7 @@ export function ProjectSwitcher(props: ProjectSwitcherProps): JSX.Element {
             type="button"
             className="topbar__project-trigger"
             aria-label={t("app.project_switcher.label")}
-            title={props.current_project_path}
+            title={visible_current_project_path}
           >
             <FolderKanban size={16} aria-hidden="true" />
             <span className="topbar__project-name">{current_project_name}</span>
@@ -138,8 +144,8 @@ export function ProjectSwitcher(props: ProjectSwitcherProps): JSX.Element {
           <AppDropdownMenuItem disabled>
             <span className="topbar__project-item">
               <span className="topbar__project-item-name">{current_project_name}</span>
-              {props.current_project_path === "" ? null : (
-                <span className="topbar__project-item-path">{props.current_project_path}</span>
+              {visible_current_project_path === "" ? null : (
+                <span className="topbar__project-item-path">{visible_current_project_path}</span>
               )}
             </span>
           </AppDropdownMenuItem>
@@ -149,7 +155,7 @@ export function ProjectSwitcher(props: ProjectSwitcherProps): JSX.Element {
               onClick={() => {
                 props.on_rename_project?.({
                   path: props.current_project_path,
-                  name: current_project_name,
+                  name: current_project_temporary ? "" : current_project_name,
                 });
               }}
             >

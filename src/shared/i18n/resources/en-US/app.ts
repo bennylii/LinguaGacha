@@ -189,6 +189,7 @@ export const en_us_app = {
     label: "Switch project window",
     current: "Current project",
     no_project: "Project Home",
+    untitled: "Untitled",
     instances: "Running windows",
     no_instances: "No other windows",
     loading: "Reading windows …",

@@ -108,6 +108,13 @@ export function register_api_routes(context: ApiRouteContext): void {
     return lifecycle.load_project(body);
   });
   context.postJson("/api/session/project/create", (body) => lifecycle.create_project_commit(body));
+  context.postJson("/api/session/project/create-temporary", (body) =>
+    lifecycle.create_temporary_project(body),
+  );
+  context.postJson(
+    "/api/session/project/save-temporary",
+    async (body) => (await lifecycle.save_temporary_project(body)) as unknown as JsonRecord,
+  );
 
   const remote = services.remote;
   const require_remote_url = (body: JsonRecord): string => {

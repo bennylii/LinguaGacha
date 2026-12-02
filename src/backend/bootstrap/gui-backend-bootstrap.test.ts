@@ -737,6 +737,125 @@ describe("GuiBackendBootstrap 集成", () => {
       await bootstrap.stop();
     }
   });
+
+  it("启动回收已退出进程残留临时目录，退出清理未转正临时工程与工作区，转正后保留会话与文件", async ({
+    onTestFinished,
+  }) => {
+    const app_root = fs.mkdtempSync(path.join(os.tmpdir(), "linguagacha-gui-temp-project-"));
+    onTestFinished(() => fs.rmSync(app_root, { recursive: true, force: true }));
+    const options = create_options(app_root);
+    const paths = new AppPathService(options);
+
+    // 预置一个已退出进程的孤儿目录和一个当前活进程的模拟目录，验证多进程隔离回收。
+    const dead_orphan_dir = path.join(paths.get_temp_dir(), "instance-999999-dead");
+    const live_other_dir = path.join(
+      paths.get_temp_dir(),
+      `instance-${process.pid.toString()}-other`,
+    );
+    fs.mkdirSync(dead_orphan_dir, { recursive: true });
+    fs.writeFileSync(path.join(dead_orphan_dir, "stale.lg"), "stale");
+    fs.mkdirSync(live_other_dir, { recursive: true });
+    fs.writeFileSync(path.join(live_other_dir, "alive.lg"), "alive");
+
+    // 场景 1：未转正临时工程在关闭时同时清理 `.lg`、Agent 工作区和本实例临时子目录。
+    const bootstrap1 = new GuiBackendBootstrap(options);
+    let temp1_path = "";
+    let temp1_dir = "";
+    let temp1_workspace = "";
+    try {
+      const { apiBaseUrl } = await bootstrap1.start();
+      expect(fs.existsSync(dead_orphan_dir)).toBe(false);
+      expect(fs.existsSync(live_other_dir)).toBe(true);
+
+      const created = await (
+        await fetch(`${apiBaseUrl}/api/session/project/create-temporary`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        })
+      ).json();
+      expect(created).toMatchObject({
+        ok: true,
+        data: { project: { loaded: true, temporary: true } },
+      });
+      temp1_path = created.data.project.path as string;
+      temp1_dir = path.dirname(temp1_path);
+      expect(fs.existsSync(temp1_path)).toBe(true);
+
+      const uploaded = await (
+        await fetch(`${apiBaseUrl}/api/agent/uploads?name=draft.txt`, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: Buffer.from("draft"),
+        })
+      ).json();
+      expect(uploaded.ok).toBe(true);
+
+      const agent_snapshot = await (await fetch(`${apiBaseUrl}/api/agent/snapshot`)).json();
+      const chat_id = agent_snapshot.data.chatId as string;
+      expect(chat_id).not.toBe("inactive");
+      temp1_workspace = path.join(paths.get_agent_workspace_root_dir(), chat_id);
+      expect(fs.existsSync(temp1_workspace)).toBe(true);
+    } finally {
+      await bootstrap1.stop();
+    }
+    expect(fs.existsSync(temp1_path)).toBe(false);
+    expect(fs.existsSync(temp1_dir)).toBe(false);
+    expect(fs.existsSync(temp1_workspace)).toBe(false);
+    expect(fs.existsSync(live_other_dir)).toBe(true);
+
+    // 场景 2：转正后的工程保留同一 Agent chatId 与上传工作区，退出后正式 `.lg` 与工作区均保留。
+    const bootstrap2 = new GuiBackendBootstrap(options);
+    let saved_path = "";
+    let temp2_dir = "";
+    let saved_workspace = "";
+    try {
+      const { apiBaseUrl } = await bootstrap2.start();
+      const created = await (
+        await fetch(`${apiBaseUrl}/api/session/project/create-temporary`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        })
+      ).json();
+      temp2_dir = path.dirname(created.data.project.path as string);
+
+      const uploaded = await (
+        await fetch(`${apiBaseUrl}/api/agent/uploads?name=keep.txt`, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: Buffer.from("keep"),
+        })
+      ).json();
+      expect(uploaded.ok).toBe(true);
+      const before_snapshot = await (await fetch(`${apiBaseUrl}/api/agent/snapshot`)).json();
+      const before_chat_id = before_snapshot.data.chatId as string;
+      saved_workspace = path.join(paths.get_agent_workspace_root_dir(), before_chat_id);
+
+      const target = path.join(app_root, "promoted.lg");
+      const saved = await (
+        await fetch(`${apiBaseUrl}/api/session/project/save-temporary`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: target }),
+        })
+      ).json();
+      expect(saved).toMatchObject({
+        ok: true,
+        data: { project: { loaded: true, temporary: false } },
+      });
+      saved_path = saved.data.project.path as string;
+
+      const after_snapshot = await (await fetch(`${apiBaseUrl}/api/agent/snapshot`)).json();
+      expect(after_snapshot.data.chatId).toBe(before_chat_id);
+      expect(fs.existsSync(path.join(saved_workspace, "uploads"))).toBe(true);
+    } finally {
+      await bootstrap2.stop();
+    }
+    expect(fs.existsSync(saved_path)).toBe(true);
+    expect(fs.existsSync(saved_workspace)).toBe(true);
+    expect(fs.existsSync(temp2_dir)).toBe(false);
+  });
 });
 
 /** 用测试自有资源启动真实服务，避免动态内置技能影响生命周期验证。 */

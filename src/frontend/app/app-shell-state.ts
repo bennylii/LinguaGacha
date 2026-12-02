@@ -22,6 +22,11 @@ const PROJECT_LOAD_ENTRY_ROUTE_IDS: ReadonlySet<RouteId> = new Set([
   "proofreading",
   "workbench",
 ]);
+// 无项目时点击这些入口会按需创建空白临时工程并进入目标页面。
+const TEMPORARY_PROJECT_AUTO_CREATE_ROUTE_IDS: ReadonlySet<RouteId> = new Set([
+  "agent",
+  "workbench",
+]);
 // 这些页面的导航入口在项目未加载时禁用。
 const PROJECT_LOADED_ONLY_ROUTE_IDS: ReadonlySet<RouteId> = new Set([
   "knowledge",
@@ -96,6 +101,22 @@ export function resolve_create_project_action(args: {
   runtime_owner: RuntimeActivityOwner | null;
 }): "navigate" | "new_window" {
   return !args.project_loaded && args.runtime_owner === null ? "navigate" : "new_window";
+}
+
+/** 空窗口且运行时空闲时点击 Agent 或工作台，按需创建空白临时工程并直接进入。 */
+export function should_create_temporary_project_for_route(args: {
+  route_id: RouteId;
+  project_loaded: boolean;
+  project_session_status: ProjectSessionStatus;
+  runtime_owner: RuntimeActivityOwner | null;
+}): boolean {
+  const next_route = resolve_selectable_route(args.route_id);
+  return (
+    !args.project_loaded &&
+    args.project_session_status === "idle" &&
+    args.runtime_owner === null &&
+    TEMPORARY_PROJECT_AUTO_CREATE_ROUTE_IDS.has(next_route)
+  );
 }
 
 /** 按项目加载与准备状态计算可用入口。 */

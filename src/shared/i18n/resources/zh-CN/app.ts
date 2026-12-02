@@ -185,6 +185,7 @@ export const zh_cn_app = {
     label: "切换工程窗口",
     current: "当前工程",
     no_project: "工程主页",
+    untitled: "未命名",
     instances: "运行中的窗口",
     no_instances: "没有其他窗口",
     loading: "正在读取窗口 …",

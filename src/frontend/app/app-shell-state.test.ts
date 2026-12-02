@@ -11,6 +11,7 @@ import {
   resolve_project_route_after_snapshot,
   resolve_route_selection,
   resolve_update_action_label,
+  should_create_temporary_project_for_route,
   type UpdateDialogState,
 } from "@frontend/app/app-shell-state";
 
@@ -93,6 +94,49 @@ describe("新建工程入口", () => {
     expect(resolve_create_project_action({ project_loaded: true, runtime_owner: null })).toBe(
       "new_window",
     );
+  });
+
+  it("空窗口且运行空闲时点击 Agent 或工作台按需创建空白临时工程，其余入口维持原导航", () => {
+    expect(
+      should_create_temporary_project_for_route({
+        route_id: "agent",
+        project_loaded: false,
+        project_session_status: "idle",
+        runtime_owner: null,
+      }),
+    ).toBe(true);
+    expect(
+      should_create_temporary_project_for_route({
+        route_id: "workbench",
+        project_loaded: false,
+        project_session_status: "idle",
+        runtime_owner: null,
+      }),
+    ).toBe(true);
+    expect(
+      should_create_temporary_project_for_route({
+        route_id: "proofreading",
+        project_loaded: false,
+        project_session_status: "idle",
+        runtime_owner: null,
+      }),
+    ).toBe(false);
+    expect(
+      should_create_temporary_project_for_route({
+        route_id: "agent",
+        project_loaded: true,
+        project_session_status: "ready",
+        runtime_owner: null,
+      }),
+    ).toBe(false);
+    expect(
+      should_create_temporary_project_for_route({
+        route_id: "agent",
+        project_loaded: false,
+        project_session_status: "idle",
+        runtime_owner: "model_test",
+      }),
+    ).toBe(false);
   });
 });
 

@@ -82,20 +82,14 @@
     2. **远端小说同步联动**：已同步清理 `src/backend/remote/novelia-source.ts` 与 `src/frontend/pages/remote-page/page.tsx` 中的 `DUPLICATED` 引用。
     3. **派生查询库联动**：已同步检查并更新 `proofreading-query-adapter`、`item-column-store` 与校对页状态映射。
 
-- [ ] **空闲工程/最近工程直接改名（`#1136` / `#1142`）+ 未命名工程按需转正与回收（`#1148` / `#1153`）**
-  - **探索结论（强适配项，因已排除 `#1127`/`#1128` 多工程工作区）**：
-    - 上游实现依赖单窗口多工程的 `ProjectRegistry` / `ProjectStoreRegistry` / `project-sidebar.tsx`；本分叉是**单窗口单工程 + 多窗口多进程实例架构**（`ProjectSwitcher` + `ProjectFileLock` + `InstanceRegistryService`），**不能直接照搬上游实现**，需按单窗口多进程模型重写：
-  - **分步拆解**：
-    1. **最近工程直接改名（参考 `#1136` / `609b0c82`）**：
-       - 复用上游 `src/shared/utils/file-name.ts` 统一文件名校验与 `ProjectDatabase.rename_project_file`（含 WAL/SHM 收尾、`same_file` 大小写改名处理与空目标占位）。
-       - 后端改名入口需增加跨窗口占用检查（通过 `InstanceRegistryService` / `ProjectFileLock` 拒绝修改被其他窗口打开的 `.lg`）。
-       - 前端入口接入 `src/frontend/app/shell/project-switcher.tsx` 或主页最近工程列表。
-    2. **当前已打开的空闲工程改名（参考 `#1142` / `058292fb`）**：
-       - 单窗口下通过 `RuntimeOperationGate` 确认空闲 -> `check_rename_project_target` 预检 -> 刷盘并关闭当前连接、清理 `ProofreadingCache` 派生会话目录与释放 `ProjectFileLock` -> 执行文件改名并更新最近工程记录 -> 以新路径重新加锁打开，并更新 `InstanceRegistryService` 中的当前窗口路径（确保远端同步 `RemoteSnapshotStore` / Agent 工作区映射平滑切换）。
-    3. **未命名工程按需转正与回收（参考 `#1148` / `#1153`：`ca27035d`、`18451c39`）**：
-       - **多进程安全硬约束**：上游假设单后端实例所以“启动时整体清空 `userdata/temp`”，但本分叉允许多个窗口同时运行各自后端，**严禁在启动时清空共享 `userdata/temp` 根目录**！必须为每个后端实例分配独立临时子目录（如 `userdata/temp/instance-<pid>-<nonce>/`），退出时删除本实例未转正工程及目录，启动时仅扫描并回收已确认退出的孤儿实例目录。
-       - 触发转正时机与上游保持一致：首条 Agent 消息、工作台首次导入或手动改名时，弹出正式路径选择，原子移动/跨盘复制 `.lg` 后以正式路径重开并保留草稿与已上传附件。
-       - 回收时机：打开其他正式工程且当前未命名工程空闲、各分区修订未变化、前端草稿为空时，静默回收临时工程与工作区。
+- [x] **空闲工程/最近工程直接改名（`#1136` / `#1142`）+ 未命名工程按需转正与回收（`#1148` / `#1153`）**
+  - **已实施方案（适配单窗口单工程 + 多进程多窗口架构）**：
+    1. **最近工程直接改名（`#1136`）**：抽取共享 `src/shared/utils/file-name.ts` 校验规则与 `ProjectDatabase.rename_project_file`（含 WAL/SHM 收尾、同文件大小写改名与目标碰撞检查）；通过 `InstanceRegistryService` / `ProjectFileLock` 拒绝修改被其他窗口占用的 `.lg`，并接入 `ProjectPage` 最近工程列表与顶栏 `ProjectSwitcher`。
+    2. **当前已打开的空闲工程改名（`#1142`）**：在 `RuntimeOperationGate` 写锁保护下预检目标路径，等待前端离页保存后刷盘关闭连接、回收 `ProofreadingCache` 派生会话并释放 `ProjectFileLock`，执行改名并同步 `RemoteSnapshotStore`、最近工程记录与 `InstanceRegistryService` 路径（失败时自动回滚并重开原路径），重开后保留当前路由。
+    3. **未命名工程按需转正与回收（`#1148` / `#1153`）**：
+       - **多进程隔离**：按后端实例分配独立临时目录 `userdata/temp/instance-<pid>-<nonce>/`，启动仅回收已确认退出进程的孤儿目录、严禁清空共享 `userdata/temp`，退出时清理本实例未转正工程、Agent 工作区与临时目录。
+       - **按需创建与转正**：支持工程主页「创建空白工程」以及空窗口空闲态点击 Agent / 工作台自动创建临时工程；顶栏显示「未命名」且隐藏内部路径；首次 Agent 发送（保留已上传附件的本机路径作为 `SOURCE` 锚点并维持同一 `chatId`）、工作台首次导入（`conflict_mode: "suffix"`）或手动改名（`conflict_mode: "fail"`）时原子搬迁/跨盘复制转正并保持当前路由。
+       - **静默回收**：切换打开其他工程或退出时自动回收未转正临时工程文件及关联 Agent 工作区。
 
 ---
 

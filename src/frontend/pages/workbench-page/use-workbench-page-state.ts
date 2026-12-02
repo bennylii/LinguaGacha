@@ -27,6 +27,7 @@ import type {
 } from "@frontend/app/state/desktop-project-write";
 import { useI18n } from "@frontend/app/locale/locale-context";
 import { api_fetch } from "@frontend/app/desktop/desktop-api";
+import { useTemporaryProjectActions } from "@frontend/app/project/temporary-project";
 import {
   close_dialog_state,
   useWorkbenchImportFilesFlow,
@@ -253,6 +254,7 @@ export function useWorkbenchPageState(): UseWorkbenchPageStateResult {
     refresh_batch_translation,
     refresh_project_snapshot,
   } = useDesktopState();
+  const { promote_temporary_project } = useTemporaryProjectActions();
   const project_change_signal = useProjectChangeSignal();
   const runtime_snapshot = useRuntimeSnapshot();
   const [snapshot, set_snapshot] = useState<WorkbenchSnapshot>(EMPTY_SNAPSHOT);
@@ -545,9 +547,22 @@ export function useWorkbenchPageState(): UseWorkbenchPageStateResult {
     [commit_project_write, refresh_snapshot, refresh_batch_translation],
   );
 
+  const promote_temporary_project_for_import = useCallback(
+    async (anchor_paths: readonly string[]): Promise<boolean> => {
+      const promoted = await promote_temporary_project({
+        anchor_paths,
+        keep_route: "workbench",
+      });
+      return promoted !== null;
+    },
+    [promote_temporary_project],
+  );
+
   const import_files_flow = useWorkbenchImportFilesFlow({
     readonly,
     project_identity: project_snapshot.loaded ? project_snapshot.path : "",
+    project_temporary: project_snapshot.loaded && project_snapshot.temporary,
+    promote_temporary_project: promote_temporary_project_for_import,
     dialog_state,
     get_planning_state: get_workbench_planning_state,
     run_modal_progress_toast,

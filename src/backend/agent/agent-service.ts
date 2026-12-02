@@ -1017,11 +1017,11 @@ export class AgentService {
     return this.ack();
   }
   /** 旧工程回写前落盘 SDK 写入并关闭入口；公开工程尚未切换，不提前广播 inactive 以免清空输入草稿。 */
-  public suspend_project_chat(): Promise<void> {
+  public suspend_project_chat(options: { remove_workspace?: boolean } = {}): Promise<void> {
     return this.transition(
       async () => {
         this.chat?.log.reset("project");
-        await this.close_chat("project_change");
+        await this.close_chat("project_change", options);
       },
       { publish: false },
     );
@@ -1033,7 +1033,7 @@ export class AgentService {
   }
 
   /** 先解除外部订阅，再等待当前清理与执行退出。 */
-  public async dispose(): Promise<void> {
+  public async dispose(options: { remove_workspace?: boolean } = {}): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
     this.cancel_auto_resume(false);
@@ -1041,7 +1041,7 @@ export class AgentService {
     this.unsubscribe_project_session();
     this.unsubscribe_skills();
     if (this.chat_reset !== null) await this.chat_reset;
-    await this.transition(() => this.close_chat("shutdown"));
+    await this.transition(() => this.close_chat("shutdown", options));
   }
 
   /** 一次运行持有全局租约，队列接续只替换轮次执行身份。 */
@@ -2126,14 +2126,21 @@ export class AgentService {
     }
   }
 
-  /** 关闭保存事实并释放资源。目录删除只由显式重置和数量清理负责。 */
-  private async close_chat(reason: AgentStopReason): Promise<void> {
+  /** 关闭保存事实并释放资源。目录删除只由显式重置、丢弃未转正临时工程和数量清理负责。 */
+  private async close_chat(
+    reason: AgentStopReason,
+    options: { remove_workspace?: boolean } = {},
+  ): Promise<void> {
     this.cancel_auto_resume(false);
     this.cancel_auto_continue(false);
     const chat = this.chat;
     const run = this.run;
     const execution = run?.execution;
     const store = this.store;
+    const removed_chat_id =
+      options.remove_workspace === true && store !== null && this.chat_id !== "inactive"
+        ? this.chat_id
+        : null;
     if (execution !== undefined) this.cancel_execution(chat, execution, reason);
     this.chat = null;
     this.images.clear();
@@ -2156,6 +2163,17 @@ export class AgentService {
       this.store = null;
       this.chat_id = "inactive";
       await store?.close();
+      if (removed_chat_id !== null) {
+        try {
+          await this.workspace.delete_chat(removed_chat_id);
+        } catch (error) {
+          this.log_manager.append({
+            level: "warning",
+            source: "agent",
+            content: `清理未转正临时工程的 Agent 工作区失败 (${removed_chat_id}): ${String(error)}`,
+          });
+        }
+      }
     }
   }
 

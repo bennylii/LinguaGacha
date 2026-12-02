@@ -53,10 +53,39 @@ const runtime_state = vi.hoisted(() => ({
 }));
 const push_toast = vi.hoisted(() => vi.fn());
 const settings_state = vi.hoisted(() => ({
-  snapshot: { agent_approval_mode: "manual" as AgentApprovalMode },
+  snapshot: {
+    agent_approval_mode: "manual" as AgentApprovalMode,
+    project_save_mode: "FIXED" as "SOURCE" | "FIXED" | "MANUAL",
+    project_fixed_path: "E:/saved",
+  },
+  project: {
+    path: "E:/projects/demo.lg",
+    loaded: true,
+    temporary: false,
+    languages: null,
+  },
+  apply_project_snapshot: vi.fn(
+    (payload: { project?: { path?: string; loaded?: boolean; temporary?: boolean } }) => {
+      settings_state.project = {
+        path: payload.project?.path ?? settings_state.project.path,
+        loaded: payload.project?.loaded ?? true,
+        temporary: payload.project?.temporary ?? false,
+        languages: null,
+      };
+      return settings_state.project;
+    },
+  ),
+  refresh_settings: vi.fn(async () => settings_state.snapshot),
+  refresh_batch_translation: vi.fn(async () => undefined),
+  set_pending_target_route: vi.fn(),
   /** 保存响应成为后续渲染读取的设置快照。 */
   apply_snapshot: (payload: SettingsSnapshotPayload): void => {
-    settings_state.snapshot = { agent_approval_mode: payload.settings!.agent_approval_mode! };
+    settings_state.snapshot = {
+      ...settings_state.snapshot,
+      ...(payload.settings?.agent_approval_mode === undefined
+        ? {}
+        : { agent_approval_mode: payload.settings.agent_approval_mode }),
+    };
   },
   save: vi.fn<(path: string, body: Record<string, unknown>) => Promise<SettingsSnapshotPayload>>(),
 }));
@@ -205,8 +234,13 @@ vi.mock("@frontend/app/state/use-desktop-state", () => ({
   useRuntimeSnapshot: () => runtime_state.current,
   useDesktopState: () => ({
     initial_state_status: "ready",
+    project_snapshot: settings_state.project,
     settings_snapshot: settings_state.snapshot,
     apply_settings_snapshot: settings_state.apply_snapshot,
+    apply_project_snapshot: settings_state.apply_project_snapshot,
+    refresh_settings: settings_state.refresh_settings,
+    refresh_batch_translation: settings_state.refresh_batch_translation,
+    set_pending_target_route: settings_state.set_pending_target_route,
   }),
 }));
 vi.mock("@frontend/app/feedback/desktop-toast", () => ({
@@ -267,7 +301,19 @@ describe("AgentConversation", () => {
     resize_observers.clear();
     runtime_state.current = { revision: 0, owner: null };
     push_toast.mockReset();
-    settings_state.snapshot = { agent_approval_mode: "manual" };
+    settings_state.snapshot = {
+      agent_approval_mode: "manual",
+      project_save_mode: "FIXED",
+      project_fixed_path: "E:/saved",
+    };
+    settings_state.project = {
+      path: "E:/projects/demo.lg",
+      loaded: true,
+      temporary: false,
+      languages: null,
+    };
+    settings_state.apply_project_snapshot.mockClear();
+    settings_state.set_pending_target_route.mockClear();
     settings_state.save.mockReset();
     navigation.agent_input_request = null;
     navigation.clear_agent_input_request.mockReset();
@@ -1527,6 +1573,110 @@ describe("AgentConversation", () => {
     expect(reset).toHaveBeenCalledOnce();
     expect(push_toast).toHaveBeenCalledWith("agent_page.error.reset", expect.any(Error));
     expect(document.body.querySelector('[data-slot="alert-dialog-content"]')).not.toBeNull();
+  });
+
+  it("未命名空临时工程展示拖拽提示，首次发送先按素材锚点转正再发送，取消另存为不发送", async () => {
+    const original_desktop_app = window.desktopApp;
+    const pick_save_path = vi.fn(async () => ({ canceled: true, paths: [] as string[] }));
+    Object.defineProperty(window, "desktopApp", {
+      configurable: true,
+      writable: true,
+      value: {
+        getPathForFile: (file: File) => `E:/novel/${file.name}`,
+        pickProjectSavePath: pick_save_path,
+      },
+    });
+    try {
+      settings_state.project = {
+        path: "E:/userdata/temp/instance-1/uuid.lg",
+        loaded: true,
+        temporary: true,
+        languages: null,
+      };
+      settings_state.snapshot = {
+        agent_approval_mode: "manual",
+        project_save_mode: "MANUAL",
+        project_fixed_path: "",
+      };
+      const send = vi.fn(async () => undefined);
+      const draft = new AgentInputDraft();
+      const view = await render_page({
+        entries: [],
+        send,
+        input: {
+          revision: 0,
+          draft,
+          read_history: () => [],
+          replace_history: vi.fn(),
+        },
+      });
+
+      expect(view.querySelector(".cm-placeholder")?.textContent).toBe(
+        "agent_page.input.empty_project_placeholder",
+      );
+
+      await act(async () => {
+        draft.write({ text: "请帮我翻译", attachments: [] });
+      });
+
+      // MANUAL 模式取消另存为时中止发送。
+      const send_button = view.querySelector<HTMLButtonElement>(".agent-composer__submit");
+      if (send_button === null) throw new Error("缺少发送按钮");
+      await act(async () => {
+        send_button.click();
+        await Promise.resolve();
+      });
+      expect(pick_save_path).toHaveBeenCalledOnce();
+      expect(settings_state.save).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+
+      // SOURCE 模式带本机附件锚点时自动落盘到素材父目录并保留 agent 路由。
+      settings_state.snapshot = {
+        agent_approval_mode: "manual",
+        project_save_mode: "SOURCE",
+        project_fixed_path: "",
+      };
+      await render_page({
+        entries: [],
+        send,
+        input: {
+          revision: 0,
+          draft,
+          read_history: () => [],
+          replace_history: vi.fn(),
+        },
+      });
+      await act(async () => {
+        draft.append([new File(["body"], "chapter01.txt")]);
+        await Promise.resolve();
+      });
+      await vi.waitFor(() => expect(draft.read().attachments[0]?.kind).toBe("file"));
+      settings_state.save.mockResolvedValueOnce({
+        settings: {},
+        project: { path: "E:/novel/chapter01.lg", loaded: true, temporary: false },
+      } as SettingsSnapshotPayload);
+
+      const updated_send_button = view.querySelector<HTMLButtonElement>(".agent-composer__submit");
+      if (updated_send_button === null) throw new Error("缺少发送按钮");
+      await act(async () => {
+        updated_send_button.click();
+        await Promise.resolve();
+      });
+      await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+
+      expect(settings_state.save).toHaveBeenCalledWith("/api/session/project/save-temporary", {
+        path: "E:/novel/chapter01.lg",
+        conflict_mode: "suffix",
+      });
+      expect(settings_state.set_pending_target_route).toHaveBeenCalledWith("agent");
+      expect(settings_state.apply_project_snapshot).toHaveBeenCalledOnce();
+    } finally {
+      Object.defineProperty(window, "desktopApp", {
+        configurable: true,
+        writable: true,
+        value: original_desktop_app,
+      });
+    }
   });
 });
 

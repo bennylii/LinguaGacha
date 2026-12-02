@@ -14,7 +14,7 @@ import type {
 type SessionStub = {
   snapshot: () => ProjectSessionSnapshot;
   subscribe_change: (listener: (change: Readonly<ProjectSessionChange>) => void) => () => void;
-  set_project_path: (project_path: string) => void;
+  set_project_path: (project_path: string, options?: { temporary?: boolean }) => void;
   listener_count: () => number;
 };
 
@@ -22,6 +22,7 @@ function create_session(initial_path = ""): SessionStub {
   let snapshot: ProjectSessionSnapshot = {
     loaded: initial_path !== "",
     projectPath: initial_path,
+    temporary: false,
   };
   let revision = 0;
   const listeners = new Set<(change: Readonly<ProjectSessionChange>) => void>();
@@ -33,8 +34,13 @@ function create_session(initial_path = ""): SessionStub {
         listeners.delete(listener);
       };
     },
-    set_project_path: (project_path) => {
-      snapshot = { loaded: project_path !== "", projectPath: project_path };
+    set_project_path: (project_path, options) => {
+      const loaded = project_path !== "";
+      snapshot = {
+        loaded,
+        projectPath: project_path,
+        temporary: loaded && options?.temporary === true,
+      };
       revision += 1;
       for (const listener of listeners) listener({ ...snapshot, sessionRevision: revision });
     },
@@ -318,6 +324,22 @@ describe("InstanceRegistryService", () => {
     expect(records.map((record) => record.pid)).toEqual([4242]);
     expect(fs.existsSync(path.join(directory, "7777.json"))).toBe(false);
     expect(fs.existsSync(path.join(directory, "8888.json"))).toBe(false);
+    await service.stop();
+  });
+
+  it("未转正临时工程不对外暴露内部路径，转正后立即发布正式路径", async () => {
+    const session = create_session();
+    const service = create_service({ root, session, now: () => fixed_now });
+    await service.start("http://127.0.0.1:4567");
+
+    const temp_path = path.join(root, "temp", "instance-4242-abc", "untitled.lg");
+    session.set_project_path(temp_path, { temporary: true });
+    expect((await service.list())[0]?.project_path).toBe("");
+
+    const saved_path = path.join(root, "saved.lg");
+    session.set_project_path(saved_path, { temporary: false });
+    expect((await service.list())[0]?.project_path).toBe(saved_path);
+
     await service.stop();
   });
 });

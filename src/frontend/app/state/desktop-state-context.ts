@@ -17,6 +17,7 @@ export type SettingsSnapshot = SettingSnapshot;
 export type ProjectSnapshot = {
   path: string;
   loaded: boolean;
+  temporary: boolean; // 未转正临时工程不对外展示内部路径，触发首次发送、导入或改名时转正
   languages: ProjectLanguageSettings | null; // 已加载项目的语言事实，未加载时为 null
 };
 

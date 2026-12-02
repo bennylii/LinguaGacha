@@ -18,6 +18,7 @@ import { TranslationProgressBadge } from "@frontend/features/translation-progres
 import { Badge } from "@frontend/shadcn/badge";
 import {
   BadgeAlert,
+  Bot,
   File,
   FileInput,
   FilePlus,
@@ -60,7 +61,8 @@ import { ProjectLanguageDialog } from "@frontend/pages/project-page/components/p
 import {
   read_project_language_preference,
   save_project_language_preference,
-} from "@frontend/pages/project-page/project-language-preference";
+} from "@frontend/app/project/project-language-preference";
+import { useTemporaryProjectActions } from "@frontend/app/project/temporary-project";
 import { AppConfirmDialog } from "@frontend/widgets/app-alert-dialog";
 import { open_context_menu_at_click_position } from "@frontend/widgets/app-menu";
 import type { PathDropIssue } from "@frontend/widgets/file-drop-zone/use-path-drop";
@@ -453,12 +455,14 @@ export function ProjectPage(_props: ProjectPageProps): JSX.Element {
   const pack_order = useGodotPackOrder();
   const backup_confirm = useGameBackupConfirm();
   const project_rename = useProjectRename();
+  const { create_temporary_project } = useTemporaryProjectActions();
   const [selected_source, set_selected_source] = useState<SelectedSource | null>(null);
   const [novel_url, set_novel_url] = useState("");
   const [novel_preview, set_novel_preview] = useState<RemoteNovelPreviewPayload | null>(null);
   const [is_novel_checking, set_is_novel_checking] = useState(false);
   const [is_source_checking, set_is_source_checking] = useState(false);
   const [is_creating_project, set_is_creating_project] = useState(false);
+  const [is_creating_blank_project, set_is_creating_blank_project] = useState(false);
   const [is_language_dialog_open, set_is_language_dialog_open] = useState(false);
   // 新建语言草稿由项目页持有，取消或创建失败后保留本次选择。
   const [create_languages, set_create_languages] = useState<ProjectLanguageDraft>(
@@ -466,7 +470,8 @@ export function ProjectPage(_props: ProjectPageProps): JSX.Element {
   );
   const recent_projects = settings_snapshot.recent_projects.slice(0, 5);
   const has_recent_projects = recent_projects.length > 0;
-  const source_selection_disabled = is_source_checking || is_novel_checking || is_creating_project; // 摘要、检测与创建共用来源快照，期间冻结所有编辑入口。
+  const source_selection_disabled =
+    is_source_checking || is_novel_checking || is_creating_project || is_creating_blank_project; // 摘要、检测与创建共用来源快照，期间冻结所有编辑入口。
 
   const {
     selected_project,
@@ -805,6 +810,27 @@ export function ProjectPage(_props: ProjectPageProps): JSX.Element {
   }
 
   /**
+   * 无需先选素材，直接创建空白临时工程进入 Agent，后续首次发送、导入或改名时再转正落盘。
+   */
+  async function handle_quick_start_blank_project(): Promise<void> {
+    if (is_creating_project || is_creating_blank_project || is_opening_project) {
+      return;
+    }
+    set_is_creating_blank_project(true);
+    try {
+      await create_temporary_project({ target_route: "agent" });
+    } catch (error) {
+      if (error instanceof DesktopApiError && error.code === "runtime.busy") {
+        push_toast("warning", t("project_page.create.runtime_busy"));
+        return;
+      }
+      push_error_toast(t("app.feedback.create_failed"), error);
+    } finally {
+      set_is_creating_blank_project(false);
+    }
+  }
+
+  /**
    * 拖入问题保留当前选择，只提示改用点击选择。
    */
   function handle_drop_issue(issue: PathDropIssue): void {
@@ -949,7 +975,7 @@ export function ProjectPage(_props: ProjectPageProps): JSX.Element {
       }
       clear_label={t("app.action.reset")}
       on_clear={clear_selected_project}
-      disabled={is_opening_project || is_creating_project}
+      disabled={is_opening_project || is_creating_project || is_creating_blank_project}
       onClick={() => {
         void handle_select_project_file();
       }}
@@ -1085,6 +1111,24 @@ export function ProjectPage(_props: ProjectPageProps): JSX.Element {
             </CardContent>
 
             <CardFooter className="project-home__footer">
+              <AppButton
+                type="button"
+                variant="outline"
+                size="lg"
+                disabled={is_creating_project || is_creating_blank_project || is_opening_project}
+                onClick={() => {
+                  void handle_quick_start_blank_project();
+                }}
+              >
+                {is_creating_blank_project ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <Bot data-icon="inline-start" />
+                )}
+                {is_creating_blank_project
+                  ? t("app.action.loading")
+                  : t("project_page.create.quick_start")}
+              </AppButton>
               <ProjectActionButton
                 icon={FilePlus}
                 label={t("project_page.create.action")}
@@ -1131,7 +1175,12 @@ export function ProjectPage(_props: ProjectPageProps): JSX.Element {
                 label={t("project_page.open.action")}
                 loading_label={t("app.action.loading")}
                 is_loading={is_opening_project}
-                disabled={selected_project === null || is_creating_project || is_opening_project}
+                disabled={
+                  selected_project === null ||
+                  is_creating_project ||
+                  is_creating_blank_project ||
+                  is_opening_project
+                }
                 on_click={() => {
                   void handle_open_project();
                 }}

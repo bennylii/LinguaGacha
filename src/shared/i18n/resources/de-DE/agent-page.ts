@@ -44,6 +44,7 @@ export const de_de_agent_page = {
   },
   input: {
     placeholder: "Aufgabe beschreiben oder mit @ einen Skill oder Befehl wählen …",
+    empty_project_placeholder: "Dateien oder Ordner zum Übersetzen hierher ziehen …",
     edit_assistant_placeholder: "Modellantwort bearbeiten …",
     newline: "Neue Zeile",
     drop_files: "Loslassen, um Dateien hinzuzufügen",

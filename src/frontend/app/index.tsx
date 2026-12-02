@@ -59,6 +59,7 @@ import { ProjectRenameDialog } from "@frontend/features/project-rename/project-r
 import { useProjectRename } from "@frontend/features/project-rename/use-project-rename";
 import { format_project_settings_aligned_toast } from "@frontend/app/feedback/project-settings-alignment-feedback";
 import { open_project_in_current_window } from "@frontend/app/project/open-project";
+import { useTemporaryProjectActions } from "@frontend/app/project/temporary-project";
 import { AppConfirmDialog } from "@frontend/widgets/app-alert-dialog";
 import { LogWindowPage } from "@frontend/pages/log-window-page/page";
 import {
@@ -67,6 +68,8 @@ import {
   resolve_disabled_route_ids,
   resolve_project_route_after_snapshot,
   resolve_route_selection,
+  resolve_selectable_route,
+  should_create_temporary_project_for_route,
   type UpdateDialogState,
 } from "@frontend/app/app-shell-state";
 import type { DesktopUpdateDownloadProgress, DesktopUpdateDownloadResult } from "@gui/bridge-types";
@@ -150,6 +153,8 @@ function AppContent(): JSX.Element {
   const log_badge_project_path_ref = useRef<string | null>(null);
   // 新窗口启动是进程级副作用，重复点击只会产生空窗口，因此在宿主返回前阻止再次提交。
   const is_opening_project_home_window_ref = useRef(false);
+  const is_creating_temporary_project_ref = useRef(false);
+  const { create_temporary_project } = useTemporaryProjectActions();
   const is_runtime_busy_now = runtime_snapshot.owner !== null;
   const project_rename = useProjectRename({
     before_rename_current: prepare_page_leave,
@@ -285,6 +290,27 @@ function AppContent(): JSX.Element {
     }
     void (async () => {
       if (!(await prepare_page_leave())) return;
+      if (
+        should_create_temporary_project_for_route({
+          route_id,
+          project_loaded: project_snapshot.loaded,
+          project_session_status,
+          runtime_owner: runtime_snapshot.owner,
+        })
+      ) {
+        if (is_creating_temporary_project_ref.current) return;
+        is_creating_temporary_project_ref.current = true;
+        try {
+          set_agent_input_request(request ?? null);
+          await create_temporary_project({ target_route: resolve_selectable_route(route_id) });
+        } catch (error: unknown) {
+          set_agent_input_request(null);
+          push_error_toast(t("app.feedback.create_failed"), error);
+        } finally {
+          is_creating_temporary_project_ref.current = false;
+        }
+        return;
+      }
       const next_route = resolve_route_selection({
         route_id,
         project_loaded: project_snapshot.loaded,
@@ -634,6 +660,7 @@ function AppContent(): JSX.Element {
             actions={
               <ProjectSwitcher
                 current_project_path={project_snapshot.loaded ? project_snapshot.path : ""}
+                current_project_temporary={project_snapshot.loaded && project_snapshot.temporary}
                 current_project_busy={is_runtime_busy_now}
                 recent_projects={settings_snapshot.recent_projects}
                 on_open_in_current_window={handle_switch_project}
@@ -730,6 +757,7 @@ function AppContent(): JSX.Element {
         <ProjectRenameDialog
           key={project_rename.target.path}
           name={project_rename.target.name}
+          temporary={project_rename.target_temporary}
           submitting={project_rename.submitting}
           confirm_disabled={project_rename.confirm_disabled}
           on_close={project_rename.close_rename}

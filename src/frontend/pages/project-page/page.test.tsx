@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { LocaleProvider } from "@frontend/app/locale/locale-provider";
 import { ProjectPage } from "@frontend/pages/project-page/page";
-import { PROJECT_LANGUAGE_PREFERENCE_STORAGE_KEY } from "./project-language-preference";
+import { PROJECT_LANGUAGE_PREFERENCE_STORAGE_KEY } from "@frontend/app/project/project-language-preference";
 import { create_desktop_bridge_api_mock } from "../../../test/desktop-bridge-mock";
 
 const { api_fetch_mock, desktop_runtime_fixture, run_modal_progress_toast_mock, push_toast_mock } =
@@ -166,10 +166,26 @@ function create_settings_snapshot(overrides: Record<string, unknown> = {}) {
 /** 构造页面公开依赖的 DesktopState 测试替身。 */
 function create_desktop_runtime_fixture(settings_overrides: Record<string, unknown> = {}) {
   return {
+    project_snapshot: {
+      path: "",
+      loaded: false,
+      temporary: false,
+      languages: null,
+    },
     settings_snapshot: create_settings_snapshot(settings_overrides),
+    apply_settings_snapshot: vi.fn(),
+    apply_project_snapshot: vi.fn(
+      (payload: { project?: { path?: string; loaded?: boolean; temporary?: boolean } }) => ({
+        path: payload.project?.path ?? "",
+        loaded: Boolean(payload.project?.loaded),
+        temporary: Boolean(payload.project?.temporary),
+        languages: null,
+      }),
+    ),
     refresh_project_snapshot: vi.fn(),
     set_project_session_status: vi.fn(),
-    refresh_settings: vi.fn(async () => {}),
+    set_pending_target_route: vi.fn(),
+    refresh_settings: vi.fn(async () => create_settings_snapshot(settings_overrides)),
     refresh_batch_translation: vi.fn(async () => {}),
   };
 }
@@ -1014,5 +1030,37 @@ describe("ProjectPage", () => {
       pending.resolve({});
     });
     expect(get_button_by_text(container!, "点击或拖拽源文件").disabled).toBe(false);
+  });
+
+  it("点击创建空白工程直接调用 create-temporary 并切往 Agent 路由", async () => {
+    window.localStorage.setItem(
+      PROJECT_LANGUAGE_PREFERENCE_STORAGE_KEY,
+      JSON.stringify({ source_language: "EN", target_language: "ZH" }),
+    );
+    const runtime = create_desktop_runtime_fixture();
+    desktop_runtime_fixture.current = runtime;
+    api_fetch_mock.mockResolvedValueOnce({
+      project: {
+        path: "E:/userdata/temp/instance-1/uuid.lg",
+        loaded: true,
+        temporary: true,
+      },
+    });
+
+    await mount_page();
+    await act(async () => {
+      get_button_by_text(container!, "创建空白工程").click();
+      await Promise.resolve();
+    });
+
+    expect(api_fetch_mock).toHaveBeenCalledExactlyOnceWith(
+      "/api/session/project/create-temporary",
+      {
+        languages: { source_language: "EN", target_language: "ZH" },
+      },
+    );
+    expect(runtime.set_pending_target_route).toHaveBeenCalledWith("agent");
+    expect(runtime.apply_project_snapshot).toHaveBeenCalledOnce();
+    expect(runtime.refresh_batch_translation).toHaveBeenCalledOnce();
   });
 });

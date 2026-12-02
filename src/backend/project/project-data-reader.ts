@@ -122,7 +122,11 @@ export class ProjectDataReader {
   /**
    * manifest 只暴露项目数据读取索引，不预热任何大 section
    */
-  public build_manifest(project_state: { loaded: boolean; projectPath: string }): JsonRecord {
+  public build_manifest(project_state: {
+    loaded: boolean;
+    projectPath: string;
+    temporary?: boolean;
+  }): JsonRecord {
     const project_path = project_state.loaded ? project_state.projectPath : "";
     const meta = project_path === "" ? {} : this.get_all_meta(project_path);
     const section_revisions = this.build_section_revisions(meta);
@@ -131,6 +135,7 @@ export class ProjectDataReader {
       project: {
         path: project_state.projectPath,
         loaded: project_state.loaded,
+        temporary: project_state.loaded && project_state.temporary === true,
         languages:
           project_path === ""
             ? null

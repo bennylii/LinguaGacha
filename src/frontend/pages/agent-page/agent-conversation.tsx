@@ -28,6 +28,8 @@ import {
 import { useDesktopState, useRuntimeSnapshot } from "@frontend/app/state/use-desktop-state";
 import type { SettingsSnapshotPayload } from "@frontend/app/state/desktop-state-context";
 import { api_fetch } from "@frontend/app/desktop/desktop-api";
+import { normalize_source_paths } from "@frontend/app/desktop/source-paths";
+import { useTemporaryProjectActions } from "@frontend/app/project/temporary-project";
 import { useAppNavigation } from "@frontend/app/navigation/navigation-context";
 import { AppConfirmDialog } from "@frontend/widgets/app-alert-dialog";
 import { AppButton } from "@frontend/widgets/app-button";
@@ -110,8 +112,12 @@ export function AgentConversation({ active = true }: { active?: boolean }): JSX.
   const agent_actions = useAgentChatActions();
   const model_selection = useModelSelection();
   const runtime_snapshot = useRuntimeSnapshot();
-  const { settings_snapshot, apply_settings_snapshot, initial_state_status } = useDesktopState();
+  const { project_snapshot, settings_snapshot, apply_settings_snapshot, initial_state_status } =
+    useDesktopState();
+  const { promote_temporary_project } = useTemporaryProjectActions();
   const [approval_updating, set_approval_updating] = useState(false); // 保存期间禁用模式选择。
+  const [promoting_project, set_promoting_project] = useState(false);
+  const promoting_project_ref = useRef(false); // 首次发送触发临时工程转正期间阻塞并发提交。
   const page_ref = useRef<HTMLDivElement | null>(null);
   const conversation_ref = useRef<HTMLElement | null>(null);
   const conversation_content_ref = useRef<HTMLDivElement | null>(null);
@@ -315,6 +321,33 @@ export function AgentConversation({ active = true }: { active?: boolean }): JSX.
   /** 页面内所有普通发送共用同一条实际提交出口，确认框只延迟调用它。 */
   const send_message = useCallback(
     async (message: AgentMessageInput): Promise<boolean> => {
+      if (promoting_project_ref.current) return false;
+      if (!can_continue_queue && project_snapshot.loaded && project_snapshot.temporary) {
+        promoting_project_ref.current = true;
+        set_promoting_project(true);
+        try {
+          const anchor_paths = normalize_source_paths(
+            message.attachments.flatMap((attachment) => {
+              if (attachment.kind !== "file") return [];
+              const source_path = input.draft.read_source_path(attachment.uploadId);
+              return source_path === null ? [] : [source_path];
+            }),
+          );
+          const promoted = await promote_temporary_project({
+            anchor_paths,
+            keep_route: "agent",
+          });
+          if (promoted === null) {
+            return false;
+          }
+        } catch (error: unknown) {
+          show_command_error(error, "agent_page.error.send");
+          return false;
+        } finally {
+          promoting_project_ref.current = false;
+          set_promoting_project(false);
+        }
+      }
       const request = can_continue_queue
         ? agent_actions.continue(
             message.text === "" && message.attachments.length === 0 ? undefined : message,
@@ -331,7 +364,15 @@ export function AgentConversation({ active = true }: { active?: boolean }): JSX.
         return false;
       }
     },
-    [agent_actions, can_continue_queue, show_command_error],
+    [
+      agent_actions,
+      can_continue_queue,
+      input.draft,
+      project_snapshot.loaded,
+      project_snapshot.temporary,
+      promote_temporary_project,
+      show_command_error,
+    ],
   );
 
   /** 普通发送继续使用底部 Composer。历史修订已由消息原位编辑器独立承接。 */
@@ -806,7 +847,17 @@ export function AgentConversation({ active = true }: { active?: boolean }): JSX.
               <AgentComposer
                 ref={composer_ref}
                 file_drop_target_ref={page_ref}
-                locked={!active || active_inline_edit !== null || input_transition.locked}
+                placeholder={
+                  project_snapshot.temporary && !conversation_started
+                    ? t("agent_page.input.empty_project_placeholder")
+                    : undefined
+                }
+                locked={
+                  !active ||
+                  active_inline_edit !== null ||
+                  input_transition.locked ||
+                  promoting_project
+                }
                 skills={skills}
                 instructions={instructions}
                 state={controls.state}

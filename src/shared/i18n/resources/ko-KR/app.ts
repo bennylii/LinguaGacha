@@ -186,6 +186,7 @@ export const ko_kr_app = {
     label: "프로젝트 창 전환",
     current: "현재 프로젝트",
     no_project: "프로젝트 홈",
+    untitled: "제목 없음",
     instances: "실행 중인 창",
     no_instances: "다른 창이 없습니다",
     loading: "창을 읽는 중 …",

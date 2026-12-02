@@ -17,8 +17,13 @@ const { api_fetch_mock, push_error_toast_mock, desktop_state_mock } = vi.hoisted
     project_snapshot: {
       path: "E:/projects/current.lg",
       loaded: true,
+      temporary: false,
       languages: null,
     } as ProjectSnapshot,
+    settings_snapshot: {
+      project_save_mode: "FIXED" as "SOURCE" | "FIXED" | "MANUAL",
+      project_fixed_path: "E:/saved",
+    },
     apply_settings_snapshot: vi.fn(),
     apply_project_snapshot: vi.fn(),
     refresh_project_snapshot: vi.fn(),
@@ -61,6 +66,7 @@ describe("useProjectRename", () => {
     desktop_state_mock.project_snapshot = {
       path: "E:/projects/current.lg",
       loaded: true,
+      temporary: false,
       languages: null,
     };
     desktop_state_mock.apply_settings_snapshot.mockReset();
@@ -211,9 +217,46 @@ describe("useProjectRename", () => {
     desktop_state_mock.project_snapshot = {
       path: "E:/projects/other.lg",
       loaded: true,
+      temporary: false,
       languages: null,
     };
     await render_hook({});
+    expect(latest?.target).toBeNull();
+  });
+
+  it("重命名当前未命名临时工程时改走 save-temporary 且冲突策略为 fail", async () => {
+    const keep_route = vi.fn();
+    desktop_state_mock.project_snapshot = {
+      path: "E:/userdata/temp/instance-1/uuid.lg",
+      loaded: true,
+      temporary: true,
+      languages: null,
+    };
+    desktop_state_mock.settings_snapshot = {
+      project_save_mode: "FIXED",
+      project_fixed_path: "E:/saved",
+    };
+    api_fetch_mock.mockResolvedValueOnce({
+      settings: { recent_projects: [{ path: "E:/saved/my_story.lg", name: "my_story" }] },
+      project: { path: "E:/saved/my_story.lg", loaded: true, temporary: false },
+    });
+
+    await render_hook({ keep_route });
+    await act(async () => {
+      latest?.request_rename({ path: "E:/userdata/temp/instance-1/uuid.lg", name: "" });
+    });
+    expect(latest?.target_temporary).toBe(true);
+
+    await act(async () => {
+      await latest?.submit_rename("my_story");
+    });
+
+    expect(api_fetch_mock).toHaveBeenCalledExactlyOnceWith("/api/session/project/save-temporary", {
+      path: "E:/saved/my_story.lg",
+      conflict_mode: "fail",
+    });
+    expect(keep_route).toHaveBeenCalledOnce();
+    expect(desktop_state_mock.apply_project_snapshot).toHaveBeenCalledOnce();
     expect(latest?.target).toBeNull();
   });
 });

@@ -23,6 +23,11 @@ import { is_timeout_error, with_timeout } from "../../shared/utils/timeout";
 import { write_bootstrap_error } from "./bootstrap-log";
 import { BackendResources } from "./backend-resources";
 import { BackendServices } from "./backend-services";
+import {
+  create_instance_temp_dir_path,
+  reap_orphan_temp_dirs,
+  remove_instance_temp_dir,
+} from "../project/temp-project-directory";
 
 type GuiBackendBootstrapState = "idle" | "starting" | "ready" | "stopping" | "stopped" | "failed";
 
@@ -61,6 +66,7 @@ export class GuiBackendBootstrap {
   private images: AgentImageService | null = null; // 关闭 Gateway 前取消模型图片准备，排空正在受理的发送请求
   private web_search: WebSearchService | null = null;
   private gateway: ApiGatewayServer | null = null;
+  private instance_temp_dir: string | null = null; // 当前 GUI 实例独占的临时工程子目录，退出后回收
   private start_promise: Promise<GuiBackendBootstrapStartResult> | null = null; // stop 等待在途启动后再释放资源
   private stop_promise: Promise<void> | null = null; // 并发 stop 共用一次清理，清理期间拒绝 start
 
@@ -107,6 +113,8 @@ export class GuiBackendBootstrap {
     try {
       const resources = await BackendResources.start(this.options);
       this.resources = resources;
+      const instance_temp_dir = create_instance_temp_dir_path(resources.paths.get_temp_dir());
+      this.instance_temp_dir = instance_temp_dir;
       const event_stream = new ApiStreamHub();
       this.event_stream = event_stream;
       const services = new BackendServices({
@@ -121,6 +129,7 @@ export class GuiBackendBootstrap {
         openProjectWindow: this.options.openProjectWindow,
         openNewProjectWindow: this.options.openNewProjectWindow,
         remoteAuthHost: this.options.remoteAuthHost,
+        instanceTempDir: instance_temp_dir,
         pdfHost: this.options.pdfHost,
         workspaceRuntimeDirectory: this.options.workspaceRuntimeDirectory,
         workerExecution: this.options.workerExecution,
@@ -224,7 +233,7 @@ export class GuiBackendBootstrap {
       });
       this.agent = agent;
       services.project.lifecycle.bind_project_close_participant({
-        suspend: () => agent.suspend_project_chat(),
+        suspend: (options) => agent.suspend_project_chat(options),
         resume: (project_path) => agent.resume_project_chat(project_path),
       });
       await agent.load_resources();
@@ -244,14 +253,25 @@ export class GuiBackendBootstrap {
       const gateway_result = await gateway.start();
       this.state = "ready";
       // 端口确定后才能写入实例注册项；注册失败只失去窗口切换能力，不应阻止启动。
+      const live_pids = new Set<number>([process.pid]);
       try {
         await services.start_instances(gateway_result.baseUrl);
+        for (const instance of await services.instances.list()) {
+          live_pids.add(instance.pid);
+        }
       } catch (error) {
         resources.logManager.warning(t_main_log("app.diagnostic.lifecycle.app_start_failed"), {
           error,
           context: { reason: "instance_registry_start_failed" },
         });
       }
+      // 仅清理已确认退出进程的残留临时目录，不触碰其他运行中窗口的临时工程。
+      await reap_orphan_temp_dirs({
+        temp_root: resources.paths.get_temp_dir(),
+        current_instance_dir: instance_temp_dir,
+        live_pids,
+        log_manager: resources.logManager,
+      });
       services.start_model_catalog_check();
       return {
         apiBaseUrl: gateway_result.baseUrl,
@@ -338,6 +358,7 @@ export class GuiBackendBootstrap {
     ]);
 
     this.resources?.settings.set_stream_publisher(null);
+    const discard_temp_workspace = this.services?.state.session.snapshot().temporary === true;
     const agent = this.agent;
     this.agent = null;
     const agent_stopped = await this.run_stage(
@@ -345,7 +366,7 @@ export class GuiBackendBootstrap {
       trace,
       deadline,
       "agent.dispose",
-      async () => await agent?.dispose(),
+      async () => await agent?.dispose({ remove_workspace: discard_temp_workspace }),
     );
 
     const web_search = this.web_search;
@@ -383,6 +404,17 @@ export class GuiBackendBootstrap {
       "resources.dispose",
       async () => await resources?.dispose(),
     );
+    const instance_temp_dir = this.instance_temp_dir;
+    this.instance_temp_dir = null;
+    if (instance_temp_dir !== null) {
+      await this.run_stage(
+        failures,
+        trace,
+        deadline,
+        "temp_dir.cleanup",
+        async () => await remove_instance_temp_dir(instance_temp_dir),
+      );
+    }
     this.state = "stopped";
     trace("dispose_end");
   }

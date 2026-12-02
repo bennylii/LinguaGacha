@@ -33,6 +33,7 @@ export const de_de_project_page = {
       translation_prompt: "Übersetzungs-Prompt",
     },
     action: "Projekt erstellen",
+    quick_start: "Leeres Projekt erstellen",
     language_dialog_title: "Projektsprachen",
   },
   open: {

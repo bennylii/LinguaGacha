@@ -213,11 +213,13 @@ export class InstanceRegistryService {
   private write_self(): void {
     if (this.api_base_url === "") return;
     const heartbeat_at = new Date(this.now()).toISOString();
+    const session = this.session_state.snapshot();
     const record: AppInstanceRecord = {
       pid: this.pid,
       api_base_url: this.api_base_url,
       app_version: this.app_version,
-      project_path: this.session_state.snapshot().projectPath,
+      // 未转正临时工程只归属当前进程独占，不向其他窗口暴露内部临时路径。
+      project_path: session.loaded && !session.temporary ? session.projectPath : "",
       started_at: this.started_at,
       heartbeat_at,
     };

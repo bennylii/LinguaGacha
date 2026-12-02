@@ -62,6 +62,7 @@ describe("ProjectSwitcher", () => {
 
   async function mount_switcher(args: {
     current_project_path: string;
+    current_project_temporary?: boolean;
     current_project_busy?: boolean;
     recent_projects: Array<{ path: string; name: string }>;
     on_open_in_current_window: (project_path: string) => Promise<void>;
@@ -76,6 +77,7 @@ describe("ProjectSwitcher", () => {
         <LocaleProvider locale="zh-CN">
           <ProjectSwitcher
             current_project_path={args.current_project_path}
+            current_project_temporary={args.current_project_temporary}
             current_project_busy={args.current_project_busy}
             recent_projects={args.recent_projects}
             on_open_in_current_window={args.on_open_in_current_window}
@@ -300,5 +302,33 @@ describe("ProjectSwitcher", () => {
     await open_menu();
     const busy_current_rename = find_menu_item("修改工程名称");
     expect(busy_current_rename.getAttribute("aria-disabled")).toBe("true");
+  });
+
+  it("未转正临时工程展示未命名并隐藏内部临时路径，改名时传空主干", async () => {
+    const on_rename_project = vi.fn();
+    const temp_path = "E:/userdata/temp/instance-123/uuid.lg";
+    await mount_switcher({
+      current_project_path: temp_path,
+      current_project_temporary: true,
+      recent_projects: [],
+      on_open_in_current_window: vi.fn(async () => {}),
+      on_rename_project,
+    });
+
+    const trigger = container?.querySelector<HTMLButtonElement>(".topbar__project-trigger");
+    expect(trigger?.textContent).toContain("未命名");
+    expect(trigger?.getAttribute("title")).toBe("");
+    expect(trigger?.textContent).not.toContain("uuid");
+
+    await open_menu();
+    expect(document.body.textContent).not.toContain(temp_path);
+
+    await act(async () => {
+      find_menu_item("修改工程名称").click();
+    });
+    expect(on_rename_project).toHaveBeenCalledExactlyOnceWith({
+      path: temp_path,
+      name: "",
+    });
   });
 });

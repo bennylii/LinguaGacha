@@ -91,6 +91,7 @@ export interface BackendServicesOptions {
   openProjectWindow?: ((project_path: string) => Promise<void>) | undefined; // 新进程窗口入口
   openNewProjectWindow?: (() => Promise<void>) | undefined; // 新进程空窗口入口，用于隔离当前窗口的运行租约
   remoteAuthHost?: RemoteAuthHost | undefined; // 内嵌登录窗口与续期；CLI 缺席时登录拒绝、刷新停用
+  instanceTempDir?: string; // 当前进程独占的临时工程子目录；未指定时退回 userdata/temp
   workerExecution: BackendWorkerExecution; // 入口层注入的 Backend worker 执行配置
   noveliaFetch?: typeof globalThis.fetch; // 允许跟随 302 的专用 transport；测试可省略
 }
@@ -358,6 +359,9 @@ export class BackendServices {
         project_lock,
         remote_snapshots,
         find_project_owner: (project_path) => this.instances.find_project_owner(project_path),
+        ...(options.instanceTempDir === undefined
+          ? {}
+          : { instance_temp_dir: options.instanceTempDir }),
       },
     );
     this.work_unit_worker_pool = new TranslationWorkerPool({
@@ -397,7 +401,7 @@ export class BackendServices {
         if (!state.loaded) {
           return {
             projectPath: "",
-            project: { path: state.projectPath, loaded: state.loaded },
+            project: { path: state.projectPath, loaded: state.loaded, temporary: false },
             projectRevision: 0,
             sectionRevisions: build_section_revisions_from_meta({}),
             counts: { files: 0, items: 0 },
@@ -413,6 +417,7 @@ export class BackendServices {
           new ProjectDataReader(reader).build_manifest({
             loaded: true,
             projectPath: session.projectPath,
+            temporary: session.temporary,
           }),
         );
         session_state.assert_can_read_current_session(

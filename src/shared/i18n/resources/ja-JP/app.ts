@@ -194,6 +194,7 @@ export const ja_jp_app = {
     label: "プロジェクトウィンドウを切り替え",
     current: "現在のプロジェクト",
     no_project: "プロジェクトホーム",
+    untitled: "無題",
     instances: "実行中のウィンドウ",
     no_instances: "他のウィンドウはありません",
     loading: "ウィンドウを読み込み中 …",

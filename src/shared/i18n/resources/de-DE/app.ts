@@ -199,6 +199,7 @@ export const de_de_app = {
     label: "Projektfenster wechseln",
     current: "Aktuelles Projekt",
     no_project: "Projektstart",
+    untitled: "Unbenannt",
     instances: "Laufende Fenster",
     no_instances: "Keine weiteren Fenster",
     loading: "Fenster werden gelesen …",

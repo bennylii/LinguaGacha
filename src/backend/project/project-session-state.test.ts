@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ProjectSessionState } from "./project-session-state";
 
 describe("ProjectSessionState", () => {
-  it("只在非空路径标记 loaded，并暴露去空白后的工程路径", async () => {
+  it("只在非空路径标记 loaded，并暴露去空白后的工程路径与临时态", async () => {
     const session_state = new ProjectSessionState();
 
     await session_state.mark_loaded("  E:/Project/demo.lg  ");
@@ -10,6 +10,25 @@ describe("ProjectSessionState", () => {
     expect(session_state.snapshot()).toEqual({
       loaded: true,
       projectPath: "E:/Project/demo.lg",
+      temporary: false,
+    });
+
+    await session_state.mark_loaded("E:/Project/temp.lg", { temporary: true });
+    expect(session_state.snapshot()).toEqual({
+      loaded: true,
+      projectPath: "E:/Project/temp.lg",
+      temporary: true,
+    });
+    expect(session_state.require_loaded_project_session()).toMatchObject({
+      projectPath: "E:/Project/temp.lg",
+      temporary: true,
+    });
+
+    await session_state.mark_loaded("E:/Project/saved.lg");
+    expect(session_state.snapshot()).toEqual({
+      loaded: true,
+      projectPath: "E:/Project/saved.lg",
+      temporary: false,
     });
   });
 
@@ -23,21 +42,24 @@ describe("ProjectSessionState", () => {
     expect(session_state.snapshot()).toEqual({
       loaded: true,
       projectPath: "E:/Project/demo.lg",
+      temporary: false,
     });
 
-    await session_state.mark_loaded("   ");
+    await session_state.mark_loaded("   ", { temporary: true });
 
     expect(session_state.snapshot()).toEqual({
       loaded: false,
       projectPath: "",
+      temporary: false,
     });
 
-    await session_state.mark_loaded("E:/Project/demo.lg");
+    await session_state.mark_loaded("E:/Project/demo.lg", { temporary: true });
     await session_state.clear();
 
     expect(session_state.snapshot()).toEqual({
       loaded: false,
       projectPath: "",
+      temporary: false,
     });
   });
 
@@ -46,6 +68,7 @@ describe("ProjectSessionState", () => {
     const changes: Array<{
       loaded: boolean;
       projectPath: string;
+      temporary: boolean;
       sessionRevision: number;
     }> = [];
     let release_first_change: () => void = () => undefined;
@@ -74,16 +97,19 @@ describe("ProjectSessionState", () => {
       {
         loaded: true,
         projectPath: "E:/Project/a.lg",
+        temporary: false,
         sessionRevision: 1,
       },
       {
         loaded: true,
         projectPath: "E:/Project/b.lg",
+        temporary: false,
         sessionRevision: 2,
       },
       {
         loaded: false,
         projectPath: "",
+        temporary: false,
         sessionRevision: 3,
       },
     ]);
@@ -94,21 +120,37 @@ describe("ProjectSessionState", () => {
     await session_state.mark_loaded("  E:/Project/a.lg  ");
     const session = session_state.require_loaded_project_session();
 
-    expect(session_state.can_read_current_session(`  ${session.projectPath}  `, session.sessionRevision)).toBe(true);
+    expect(
+      session_state.can_read_current_session(`  ${session.projectPath}  `, session.sessionRevision),
+    ).toBe(true);
     expect(() =>
-      session_state.assert_can_read_current_session(session.projectPath, session.sessionRevision, "probe"),
+      session_state.assert_can_read_current_session(
+        session.projectPath,
+        session.sessionRevision,
+        "probe",
+      ),
     ).not.toThrow();
 
     const resume = session_state.suspend_session_reads(session.projectPath);
-    expect(session_state.can_read_current_session(session.projectPath, session.sessionRevision)).toBe(false);
+    expect(
+      session_state.can_read_current_session(session.projectPath, session.sessionRevision),
+    ).toBe(false);
     expect(() =>
-      session_state.assert_can_read_current_session(session.projectPath, session.sessionRevision, "probe"),
+      session_state.assert_can_read_current_session(
+        session.projectPath,
+        session.sessionRevision,
+        "probe",
+      ),
     ).toThrow(expect.objectContaining({ code: "runtime.cancelled" }));
 
     resume();
-    expect(session_state.can_read_current_session(session.projectPath, session.sessionRevision)).toBe(true);
+    expect(
+      session_state.can_read_current_session(session.projectPath, session.sessionRevision),
+    ).toBe(true);
 
     await session_state.clear();
-    expect(session_state.can_read_current_session(session.projectPath, session.sessionRevision)).toBe(false);
+    expect(
+      session_state.can_read_current_session(session.projectPath, session.sessionRevision),
+    ).toBe(false);
   });
 });

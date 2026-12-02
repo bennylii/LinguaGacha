@@ -444,7 +444,11 @@ describe("ProjectLifecycleService", () => {
       expect(fs.existsSync(project_path)).toBe(true);
       expect(session_state.snapshot().loaded).toBe(false);
       await service.load_project({ path: project_path });
-      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: project_path });
+      expect(session_state.snapshot()).toEqual({
+        loaded: true,
+        projectPath: project_path,
+        temporary: false,
+      });
     } finally {
       await database.close();
     }
@@ -507,6 +511,7 @@ describe("ProjectLifecycleService", () => {
       project: {
         path: "E:/Project/demo.lg",
         loaded: true,
+        temporary: false,
         languages: DEFAULT_PROJECT_LANGUAGE_SETTINGS,
       },
     });
@@ -549,6 +554,7 @@ describe("ProjectLifecycleService", () => {
     expect(session_state.snapshot()).toEqual({
       loaded: true,
       projectPath: current_project_path,
+      temporary: false,
     });
     expect(database.transaction).not.toHaveBeenCalled();
     expect(database.create_project).not.toHaveBeenCalled();
@@ -570,12 +576,18 @@ describe("ProjectLifecycleService", () => {
     });
 
     await expect(service.load_project({ path: project_path })).resolves.toEqual({
-      project: { path: project_path, loaded: true, languages: DEFAULT_PROJECT_LANGUAGE_SETTINGS },
+      project: {
+        path: project_path,
+        loaded: true,
+        temporary: false,
+        languages: DEFAULT_PROJECT_LANGUAGE_SETTINGS,
+      },
     });
 
     expect(session_state.snapshot()).toEqual({
       loaded: true,
       projectPath: project_path,
+      temporary: false,
     });
     expect(project_events).toMatchObject([
       {
@@ -600,6 +612,7 @@ describe("ProjectLifecycleService", () => {
     expect(session_state.snapshot()).toEqual({
       loaded: false,
       projectPath: "",
+      temporary: false,
     });
   });
 
@@ -622,6 +635,7 @@ describe("ProjectLifecycleService", () => {
       project: {
         path: project_path,
         loaded: true,
+        temporary: false,
         languages: { source_language: "EN", target_language: "DE" },
       },
       settings_alignment: {
@@ -662,6 +676,7 @@ describe("ProjectLifecycleService", () => {
       project: {
         path: project_path,
         loaded: true,
+        temporary: false,
         languages: { source_language: "EN", target_language: "KO" },
       },
     });
@@ -1242,11 +1257,19 @@ describe("ProjectLifecycleService", () => {
         code: "project.newer_app_version",
         public_details: { target_app_version: "2.0.0", current_app_version: "1.0.0" },
       });
-      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: current_path });
+      expect(session_state.snapshot()).toEqual({
+        loaded: true,
+        projectPath: current_path,
+        temporary: false,
+      });
       expect(project_event_handler).not.toHaveBeenCalled();
       expect(fs.readFileSync(project_path)).toEqual(before);
       await service.load_project({ path: project_path, confirmed_target_app_version: "2.0.0" });
-      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: project_path });
+      expect(session_state.snapshot()).toEqual({
+        loaded: true,
+        projectPath: project_path,
+        temporary: false,
+      });
       expect((await database.get_all_meta(project_path)).target_app_version).toBe("2.0.0");
     } finally {
       await database.close();
@@ -1269,7 +1292,11 @@ describe("ProjectLifecycleService", () => {
       expect(await service.get_project_preview({ path: project_path })).toMatchObject({
         preview: { file_paths: [], translation_stats: { total_items: 0 } },
       });
-      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: "current.lg" });
+      expect(session_state.snapshot()).toEqual({
+        loaded: true,
+        projectPath: "current.lg",
+        temporary: false,
+      });
       expect(project_event_handler).not.toHaveBeenCalled();
     } finally {
       await database.close();
@@ -1295,6 +1322,7 @@ describe("ProjectLifecycleService", () => {
       project: {
         path: "",
         loaded: false,
+        temporary: false,
       },
     });
 
@@ -1345,7 +1373,11 @@ describe("ProjectLifecycleService", () => {
           .spyOn(database, "close_project")
           .mockImplementation(async (target) => {
             expect(target).toBe(a);
-            expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a });
+            expect(session_state.snapshot()).toEqual({
+              loaded: true,
+              projectPath: a,
+              temporary: false,
+            });
             await expect(cache.items.readItem(item_id)).rejects.toMatchObject({
               code: "runtime.cancelled",
             });
@@ -1387,13 +1419,21 @@ describe("ProjectLifecycleService", () => {
             }
           }
           expect(publish).not.toHaveBeenCalled();
-          expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a });
+          expect(session_state.snapshot()).toEqual({
+            loaded: true,
+            projectPath: a,
+            temporary: false,
+          });
           expect(cache.snapshot().projectPath).toBe(a);
           await expect(cache.items.readItem(item_id)).resolves.toMatchObject({ dst: "最新译文" });
         }
         if (operation === "unload") {
           await service.unload_project();
-          expect(session_state.snapshot()).toEqual({ loaded: false, projectPath: "" });
+          expect(session_state.snapshot()).toEqual({
+            loaded: false,
+            projectPath: "",
+            temporary: false,
+          });
         } else {
           let fail_b_publish = true;
           let restored_item_dst: string | null | undefined;
@@ -1412,12 +1452,20 @@ describe("ProjectLifecycleService", () => {
               public_details: { committed: true, action: "reload_project" },
             });
             expect(restored_item_dst).toBe("最新译文");
-            expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a });
+            expect(session_state.snapshot()).toEqual({
+              loaded: true,
+              projectPath: a,
+              temporary: false,
+            });
           } finally {
             unsubscribe_restore_probe();
           }
           await service.load_project({ path: b }); // 恢复已提交事实，不重新创建 B。
-          expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: b });
+          expect(session_state.snapshot()).toEqual({
+            loaded: true,
+            projectPath: b,
+            temporary: false,
+          });
         }
         expect(close_project).toHaveBeenCalledTimes(operation === "unload" ? 2 : 3);
         await expect(expired_cursor.next()).rejects.toMatchObject({ code: "runtime.cancelled" });
@@ -1649,15 +1697,19 @@ describe("ProjectLifecycleService", () => {
         code: "data.committed_sync_failed",
         public_details: { committed: true, action: "reload_project" },
       });
-      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a });
+      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a, temporary: false });
       // 恢复读取能完成，说明发布失败时已解除存储层屏障。
       expect((await database.get_all_meta(a)).name).toBe("a.txt");
 
       await lifecycle.load_project({ path: b });
-      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: b });
+      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: b, temporary: false });
 
       await lifecycle.unload_project();
-      expect(session_state.snapshot()).toEqual({ loaded: false, projectPath: "" });
+      expect(session_state.snapshot()).toEqual({
+        loaded: false,
+        projectPath: "",
+        temporary: false,
+      });
     } finally {
       unsubscribe();
       await registry.stop();
@@ -1676,12 +1728,16 @@ describe("ProjectLifecycleService", () => {
     try {
       const loaded = await lifecycle.load_project({ path: `  ${a}  ` });
       expect(loaded.project).toMatchObject({ path: a, loaded: true });
-      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a });
+      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a, temporary: false });
       expect(cache.snapshot()).toMatchObject({ projectPath: a, freshness: "fresh" });
 
       await lifecycle.unload_project();
       expect(cache.snapshot()).toMatchObject({ projectPath: "", freshness: "empty" });
-      expect(session_state.snapshot()).toEqual({ loaded: false, projectPath: "" });
+      expect(session_state.snapshot()).toEqual({
+        loaded: false,
+        projectPath: "",
+        temporary: false,
+      });
       for (const suffix of ["-wal", "-shm"]) expect(fs.existsSync(a + suffix)).toBe(false);
     } finally {
       await cache.dispose();
@@ -1924,9 +1980,9 @@ describe("ProjectLifecycleService", () => {
       published.length = 0;
 
       // 预检撞名在关闭会话前失败，不触发 Agent suspend。
-      await expect(
-        lifecycle.rename_project({ path: a, new_name: "b" }),
-      ).rejects.toMatchObject({ code: "project.already_exists" });
+      await expect(lifecycle.rename_project({ path: a, new_name: "b" })).rejects.toMatchObject({
+        code: "project.already_exists",
+      });
       expect(close_participant.suspend).not.toHaveBeenCalled();
 
       const renamed = await lifecycle.rename_project({ path: a, new_name: "a-renamed" });
@@ -1938,7 +1994,11 @@ describe("ProjectLifecycleService", () => {
       expect(fs.existsSync(renamed_path)).toBe(true);
       expect(snapshots.read(a)).toBeNull();
       expect(snapshots.read(renamed_path)?.text).toBe("snapshot-a");
-      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: renamed_path });
+      expect(session_state.snapshot()).toEqual({
+        loaded: true,
+        projectPath: renamed_path,
+        temporary: false,
+      });
       expect(cache.snapshot()).toMatchObject({ projectPath: renamed_path, freshness: "fresh" });
       expect(await observer.find_project_owner(a)).toBeNull();
       expect(await observer.find_project_owner(renamed_path)).toMatchObject({ pid: 12345 });
@@ -1955,10 +2015,16 @@ describe("ProjectLifecycleService", () => {
       const cased = await lifecycle.rename_project({ path: renamed_path, new_name: "A-Renamed" });
       const cased_path = fs.realpathSync(path.join(root, "A-Renamed.lg"));
       expect(cased.project).toMatchObject({ path: cased_path, loaded: true });
-      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: cased_path });
-      expect(
-        read_main_file_copy(cased_path, path.join(root, "cased-copy.lg")),
-      ).toMatchObject({ text: "已保存提示词", prompts: 1, integrity: "ok" });
+      expect(session_state.snapshot()).toEqual({
+        loaded: true,
+        projectPath: cased_path,
+        temporary: false,
+      });
+      expect(read_main_file_copy(cased_path, path.join(root, "cased-copy.lg"))).toMatchObject({
+        text: "已保存提示词",
+        prompts: 1,
+        integrity: "ok",
+      });
 
       // 已打开工程从最近列表中移除后，仍可按活跃会话身份改名。
       settings.remove_recent_project({ path: cased_path });
@@ -1966,7 +2032,11 @@ describe("ProjectLifecycleService", () => {
       const detached_path = fs.realpathSync(path.join(root, "a-detached.lg"));
       expect(detached.project).toMatchObject({ path: detached_path, loaded: true });
       expect(detached.settings.recent_projects).toEqual([]);
-      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: detached_path });
+      expect(session_state.snapshot()).toEqual({
+        loaded: true,
+        projectPath: detached_path,
+        temporary: false,
+      });
       expect(fs.existsSync(b)).toBe(true);
     } finally {
       await cache.dispose();
@@ -2017,7 +2087,7 @@ describe("ProjectLifecycleService", () => {
       ).rejects.toMatchObject({ code: "file.io_failed" });
       expect(fs.existsSync(a)).toBe(true);
       expect(fs.existsSync(path.join(root, "a-rolled-back.lg"))).toBe(false);
-      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a });
+      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a, temporary: false });
       expect(cache.snapshot()).toMatchObject({ projectPath: a, freshness: "fresh" });
 
       // 文件已改名但重读/重挂失败时，卸载旧会话避免指向已消失路径。
@@ -2035,8 +2105,271 @@ describe("ProjectLifecycleService", () => {
       });
       expect(fs.existsSync(a)).toBe(false);
       expect(fs.existsSync(committed_path)).toBe(true);
-      expect(session_state.snapshot()).toEqual({ loaded: false, projectPath: "" });
+      expect(session_state.snapshot()).toEqual({
+        loaded: false,
+        projectPath: "",
+        temporary: false,
+      });
       expect(cache.snapshot()).toMatchObject({ projectPath: "", freshness: "empty" });
+    } finally {
+      await cache.dispose();
+      await registry.stop();
+      await database.close();
+    }
+  });
+
+  it("create_temporary_project 创建隔离空白临时工程，不入最近列表并禁止直接改名", async () => {
+    const { root, database, session_state, registry, observer } = await create_release_fixture();
+    const instance_temp_dir = path.join(root, "temp", "instance-12345-abc");
+    const paths = new AppPathService({
+      appRoot: root,
+      builtinRoot: path.join(root, "builtin"),
+    });
+    const settings = new AppSettingService(paths);
+    const cache = new CacheManager({
+      database,
+      logManager: null,
+      workerClient: new ComputeWorkerClient({ execution: { kind: "in_process" } }),
+    });
+    const lifecycle = new ProjectLifecycleService(
+      new GameDirectoryOperations(),
+      database,
+      new RuntimeOperationGate(),
+      session_state,
+      settings,
+      paths,
+      create_log_manager(),
+      cache,
+      new ProjectWriteStore(database, () => undefined, null),
+      create_pdf_execution(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { instance_temp_dir },
+    );
+
+    try {
+      const created = await lifecycle.create_temporary_project();
+      const temp_path = (created["project"] as { path: string }).path;
+      expect(path.dirname(temp_path)).toBe(instance_temp_dir);
+      expect(temp_path.endsWith(".lg")).toBe(true);
+      expect(fs.existsSync(temp_path)).toBe(true);
+      expect(created["project"]).toMatchObject({
+        path: temp_path,
+        loaded: true,
+        temporary: true,
+      });
+      expect(session_state.snapshot()).toEqual({
+        loaded: true,
+        projectPath: temp_path,
+        temporary: true,
+      });
+      expect(settings.read_settings_snapshot().settings.recent_projects).toEqual([]);
+      expect((await observer.list()).find((item) => item.pid === 12345)?.project_path).toBe("");
+      await expect(
+        lifecycle.rename_project({ path: temp_path, new_name: "renamed" }),
+      ).rejects.toMatchObject({
+        code: "request.validation_failed",
+        public_details: { field: "path" },
+      });
+    } finally {
+      await cache.dispose();
+      await registry.stop();
+      await database.close();
+    }
+  });
+
+  it("save_temporary_project 支持自动序号避让、严格撞名拒绝、保留工作区并回滚失败", async () => {
+    const { root, database, session_state, registry, observer } = await create_release_fixture();
+    const instance_temp_dir = path.join(root, "temp", "instance-12345-save");
+    const save_dir = path.join(root, "saved");
+    fs.mkdirSync(save_dir, { recursive: true });
+    const occupied_primary = path.join(save_dir, "demo.lg");
+    fs.writeFileSync(occupied_primary, "existing");
+    const occupied_owner = path.join(save_dir, "demo_2.lg");
+
+    const paths = new AppPathService({
+      appRoot: root,
+      builtinRoot: path.join(root, "builtin"),
+    });
+    const settings = new AppSettingService(paths);
+    const published: Array<{ topic: string; payload: Record<string, unknown> }> = [];
+    settings.set_stream_publisher({
+      publish: (topic, payload) => {
+        published.push({ topic, payload });
+      },
+    });
+    const cache = new CacheManager({
+      database,
+      logManager: null,
+      workerClient: new ComputeWorkerClient({ execution: { kind: "in_process" } }),
+    });
+    const suspend = vi.fn(async () => undefined);
+    const resume = vi.fn(async () => undefined);
+    const lifecycle = new ProjectLifecycleService(
+      new GameDirectoryOperations(),
+      database,
+      new RuntimeOperationGate(),
+      session_state,
+      settings,
+      paths,
+      create_log_manager(),
+      cache,
+      new ProjectWriteStore(database, () => undefined, null),
+      create_pdf_execution(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        instance_temp_dir,
+        project_lock: new ProjectFileLock({ retries: 0 }),
+        find_project_owner: async (candidate) =>
+          path.resolve(candidate).toLowerCase() === path.resolve(occupied_owner).toLowerCase()
+            ? {
+                pid: 99999,
+                api_base_url: "http://127.0.0.1:9999",
+                app_version: "1.0.0",
+                project_path: occupied_owner,
+                started_at: "2026-01-01T00:00:00.000Z",
+                heartbeat_at: "2026-01-01T00:00:00.000Z",
+                current: false,
+              }
+            : null,
+      },
+    );
+    lifecycle.bind_project_close_participant({ suspend, resume });
+
+    try {
+      const created = await lifecycle.create_temporary_project({
+        languages: { source_language: "EN", target_language: "ZH-HANT" },
+      });
+      const temp_path = (created["project"] as { path: string }).path;
+      expect(created["project"]).toMatchObject({
+        languages: { source_language: "EN", target_language: "ZH-HANT" },
+      });
+
+      // 严格模式遇撞名拒绝，保持临时会话不变。
+      await expect(
+        lifecycle.save_temporary_project({ path: occupied_primary, conflict_mode: "fail" }),
+      ).rejects.toMatchObject({ code: "project.already_exists" });
+      await expect(
+        lifecycle.save_temporary_project({ path: occupied_owner, conflict_mode: "fail" }),
+      ).rejects.toMatchObject({ code: "project.already_exists" });
+      expect(session_state.snapshot()).toEqual({
+        loaded: true,
+        projectPath: temp_path,
+        temporary: true,
+      });
+
+      // 最近列表写入失败时回滚搬迁并恢复临时会话。
+      vi.spyOn(settings, "record_recent_project_path").mockImplementationOnce(() => {
+        throw new Error("settings write failed");
+      });
+      const rollback_target = path.join(save_dir, "rolled_back.lg");
+      await expect(
+        lifecycle.save_temporary_project({ path: rollback_target, conflict_mode: "fail" }),
+      ).rejects.toMatchObject({ code: "file.io_failed" });
+      expect(fs.existsSync(temp_path)).toBe(true);
+      expect(fs.existsSync(rollback_target)).toBe(false);
+      expect(session_state.snapshot()).toEqual({
+        loaded: true,
+        projectPath: temp_path,
+        temporary: true,
+      });
+
+      // 自动避让跳过已有文件和跨窗口占用路径，选中 _3 并保留工作区。
+      suspend.mockClear();
+      const saved = await lifecycle.save_temporary_project({ path: occupied_primary });
+      const expected_path = fs.realpathSync(path.join(save_dir, "demo_3.lg"));
+      expect(suspend).toHaveBeenCalledWith({ remove_workspace: false });
+      expect(fs.existsSync(temp_path)).toBe(false);
+      expect(fs.existsSync(expected_path)).toBe(true);
+      expect(saved.project).toMatchObject({
+        path: expected_path,
+        loaded: true,
+        temporary: false,
+      });
+      expect(session_state.snapshot()).toEqual({
+        loaded: true,
+        projectPath: expected_path,
+        temporary: false,
+      });
+      expect((await database.get_all_meta(expected_path))["name"]).toBe("demo_3");
+      expect(saved.settings.recent_projects).toEqual([
+        expect.objectContaining({ path: expected_path, name: "demo_3" }),
+      ]);
+      expect(published).toContainEqual({
+        topic: "settings.changed",
+        payload: expect.objectContaining({ keys: ["recent_projects"] }),
+      });
+      expect(await observer.find_project_owner(expected_path)).toMatchObject({ pid: 12345 });
+    } finally {
+      await cache.dispose();
+      await registry.stop();
+      await database.close();
+    }
+  });
+
+  it("未转正临时工程在卸载、切到其他工程与关闭时静默回收并清理工作区", async () => {
+    const { root, a, database, session_state, registry } = await create_release_fixture();
+    const instance_temp_dir = path.join(root, "temp", "instance-12345-discard");
+    const paths = new AppPathService({
+      appRoot: root,
+      builtinRoot: path.join(root, "builtin"),
+    });
+    const settings = new AppSettingService(paths);
+    const cache = new CacheManager({
+      database,
+      logManager: null,
+      workerClient: new ComputeWorkerClient({ execution: { kind: "in_process" } }),
+    });
+    const suspend = vi.fn(async () => undefined);
+    const resume = vi.fn(async () => undefined);
+    const lifecycle = new ProjectLifecycleService(
+      new GameDirectoryOperations(),
+      database,
+      new RuntimeOperationGate(),
+      session_state,
+      settings,
+      paths,
+      create_log_manager(),
+      cache,
+      new ProjectWriteStore(database, () => undefined, null),
+      create_pdf_execution(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { instance_temp_dir },
+    );
+    lifecycle.bind_project_close_participant({ suspend, resume });
+
+    try {
+      // 1. 卸载时删除未转正临时工程并通知清理 Agent 工作区。
+      const temp1 = ((await lifecycle.create_temporary_project())["project"] as { path: string })
+        .path;
+      expect(fs.existsSync(temp1)).toBe(true);
+      await lifecycle.unload_project();
+      expect(suspend).toHaveBeenLastCalledWith({ remove_workspace: true });
+      expect(fs.existsSync(temp1)).toBe(false);
+
+      // 2. 切到正式工程时静默删除未转正临时工程并通知清理 Agent 工作区。
+      const temp2 = ((await lifecycle.create_temporary_project())["project"] as { path: string })
+        .path;
+      expect(fs.existsSync(temp2)).toBe(true);
+      await lifecycle.load_project({ path: a });
+      expect(suspend).toHaveBeenLastCalledWith({ remove_workspace: true });
+      expect(fs.existsSync(temp2)).toBe(false);
+      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a, temporary: false });
+
+      // 3. 关闭收尾时删除未转正临时工程。
+      const temp3 = ((await lifecycle.create_temporary_project())["project"] as { path: string })
+        .path;
+      expect(fs.existsSync(temp3)).toBe(true);
+      await lifecycle.checkpoint_project_on_shutdown();
+      expect(fs.existsSync(temp3)).toBe(false);
     } finally {
       await cache.dispose();
       await registry.stop();

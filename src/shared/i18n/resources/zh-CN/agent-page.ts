@@ -44,6 +44,7 @@ export const zh_cn_agent_page = {
   },
   input: {
     placeholder: "描述任务，或输入 @ 选择技能或指令 …",
+    empty_project_placeholder: "请把要翻译的文件或文件夹拖到这里 …",
     edit_assistant_placeholder: "修改模型回复 …",
     newline: "换行",
     drop_files: "松开以添加文件",

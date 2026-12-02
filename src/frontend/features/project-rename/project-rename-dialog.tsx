@@ -14,6 +14,7 @@ import { is_portable_file_name } from "@shared/utils/file-name";
 
 export type ProjectRenameDialogProps = {
   name: string;
+  temporary?: boolean | undefined;
   submitting: boolean;
   confirm_disabled?: boolean | undefined;
   on_close: () => void;
@@ -28,19 +29,19 @@ export function ProjectRenameDialog(props: ProjectRenameDialogProps): JSX.Elemen
   const original_name = props.name.toLowerCase().endsWith(PROJECT_FILE_EXTENSION)
     ? props.name.slice(0, -PROJECT_FILE_EXTENSION.length)
     : props.name;
-  const [name, set_name] = useState(original_name);
+  const [name, set_name] = useState(props.temporary === true ? "" : original_name);
 
-  /** 原样确认直接关闭，允许保留旧工程已有的名称。 */
+  /** 原样确认直接关闭，允许保留旧工程已有的名称；未命名临时工程必须输入有效主干。 */
   function submit(): void | Promise<void> {
     if (props.confirm_disabled === true) {
       return;
     }
     const trimmed = name.trim();
-    if (name === original_name || trimmed === original_name) {
+    if (props.temporary !== true && (name === original_name || trimmed === original_name)) {
       props.on_close();
       return;
     }
-    if (!is_portable_file_name(trimmed)) {
+    if (trimmed === "" || !is_portable_file_name(trimmed)) {
       push_toast("warning", t("app.feedback.invalid_file_name"));
       return;
     }

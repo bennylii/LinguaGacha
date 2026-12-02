@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api_fetch } from "@frontend/app/desktop/desktop-api";
 import { push_error_toast } from "@frontend/app/feedback/desktop-toast";
 import { useI18n } from "@frontend/app/locale/locale-context";
+import { resolve_temporary_project_save_path } from "@frontend/app/project/temporary-project";
 import type {
   ProjectSnapshotPayload,
   SettingsSnapshotPayload,
@@ -25,6 +26,7 @@ export type UseProjectRenameOptions = {
 
 export type UseProjectRenameResult = {
   target: ProjectRenameTarget | null;
+  target_temporary: boolean;
   submitting: boolean;
   confirm_disabled: boolean;
   request_rename: (target: ProjectRenameTarget) => void;
@@ -39,6 +41,7 @@ export function useProjectRename(options: UseProjectRenameOptions = {}): UseProj
   const { t } = useI18n();
   const {
     project_snapshot,
+    settings_snapshot,
     apply_settings_snapshot,
     apply_project_snapshot,
     refresh_project_snapshot,
@@ -55,6 +58,7 @@ export function useProjectRename(options: UseProjectRenameOptions = {}): UseProj
 
   const is_target_current =
     target !== null && project_snapshot.loaded && target.path === project_snapshot.path;
+  const target_temporary = is_target_current && project_snapshot.temporary;
   const confirm_disabled = is_target_current && options.is_current_busy === true;
 
   // 针对当前工程打开的改名弹窗，在会话切换或卸载后自动关闭，避免继续提交旧路径。
@@ -87,6 +91,7 @@ export function useProjectRename(options: UseProjectRenameOptions = {}): UseProj
       if (target === null || running_ref.current) return;
       const renaming_current = project_snapshot.loaded && target.path === project_snapshot.path;
       if (renaming_current && options.is_current_busy === true) return;
+      const promoting_temporary = renaming_current && project_snapshot.temporary;
 
       running_ref.current = true;
       set_submitting(true);
@@ -95,10 +100,24 @@ export function useProjectRename(options: UseProjectRenameOptions = {}): UseProj
           const can_continue = await before_rename_current_ref.current();
           if (!can_continue) return;
         }
-        const response = await api_fetch<RenameProjectResponse>("/api/session/project/rename", {
-          path: target.path,
-          new_name,
-        });
+        let response: RenameProjectResponse;
+        if (promoting_temporary) {
+          const target_path = await resolve_temporary_project_save_path({
+            settings_snapshot,
+            refresh_settings,
+            custom_name: new_name,
+          });
+          if (target_path === null) return;
+          response = await api_fetch<RenameProjectResponse>("/api/session/project/save-temporary", {
+            path: target_path,
+            conflict_mode: "fail",
+          });
+        } else {
+          response = await api_fetch<RenameProjectResponse>("/api/session/project/rename", {
+            path: target.path,
+            new_name,
+          });
+        }
         apply_settings_snapshot(response);
         if (response.project !== undefined) {
           const next_path = typeof response.project.path === "string" ? response.project.path : "";
@@ -136,8 +155,10 @@ export function useProjectRename(options: UseProjectRenameOptions = {}): UseProj
       options.is_current_busy,
       project_snapshot.loaded,
       project_snapshot.path,
+      project_snapshot.temporary,
       refresh_project_snapshot,
       refresh_settings,
+      settings_snapshot,
       t,
       target,
     ],
@@ -145,6 +166,7 @@ export function useProjectRename(options: UseProjectRenameOptions = {}): UseProj
 
   return {
     target,
+    target_temporary,
     submitting,
     confirm_disabled,
     request_rename,
