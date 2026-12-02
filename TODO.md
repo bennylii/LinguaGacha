@@ -97,9 +97,8 @@
 
 - [x] **`#1147`（`6d7a8ac5`）统一批量任务速度口径 — 无需移植**
   - **核实依据**：本地 `src/frontend/features/batch-translation/batch-translation-display.ts:149,173` 在详情面板和摘要条均已统一使用累计平均速度 `metrics.average_generation_speed`。上游出现抖动与口径分裂系 `#1127`（已排除）重构引入，本分叉不受影响。
-- [ ] **`#1101`（`80de2985`）收敛批量请求准入边界 — 核心不适用，仅可选吸收提示词澄清**
-  - **核实依据**：本分叉 `src/backend/agent/tools/` 不存在 `batch_llm_request` 工具（上游 `#1085` 引入），且 `#1101` 并非后端并发限流 bug，而是收敛 `batch_llm_request` 提示词准入。
-  - **可选微调**：按需从 `80de2985` 吸收 `builtin/system.md` 与 `builtin/skills/translation/references/item-translate.md` 中“脚本负责确定性处理、当前对话负责语义判断与逐单元闭环提交”的几行规则澄清。
+- [x] **`#1101`（`80de2985`）收敛批量请求准入边界 — 不适用，已跳过**
+  - **核实依据**：本分叉 `src/backend/agent/tools/` 未引入 `batch_llm_request` 工具（上游 `#1085`），不会触发误用独立请求外包语义判断的问题，已直接结案跳过。
 
 ---
 
