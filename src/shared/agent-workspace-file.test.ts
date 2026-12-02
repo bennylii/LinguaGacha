@@ -7,6 +7,8 @@ describe("工作区文档链接", () => {
       resolve_agent_workspace_href("../结果%20%23%2523.MD#结论", "work/reports/check.md"),
     ).toBe("work/%E7%BB%93%E6%9E%9C%20%23%2523.MD#结论");
     expect(resolve_agent_workspace_href("#结论", "work/check.md")).toBe("work/check.md#结论");
+    expect(resolve_agent_workspace_href("../", "work/check.md")).toBe("./");
+    expect(resolve_agent_workspace_href(".")).toBe(".");
   });
   it.each([
     ["work/%E6%8A%A5%E5%91%8A.MARKDOWN#结论", "markdown"],

@@ -17,7 +17,10 @@ import { AGENT_IMAGE_INPUT_MAX_BYTES, type AgentImageService } from "../agent-im
 import type { AgentImage } from "../../../shared/agent-image";
 import path from "node:path";
 import { decode_text_content } from "../../../shared/utils/text-tool";
-import { resolve_agent_text_format } from "../../../shared/agent-workspace-file";
+import {
+  resolve_agent_text_format,
+  resolve_agent_workspace_image_mime,
+} from "../../../shared/agent-workspace-file";
 
 import { agent_workspace_page_fingerprint } from "../../project/agent-workspace-page-write";
 import type { PDFHost } from "../../../shared/pdf";
@@ -89,15 +92,6 @@ export const AGENT_DOCUMENT_MAX_BYTES = 2 * 1024 * 1024;
 const AGENT_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
 /** warning 分页导出上限，避免一次把全部校对结果放进内存。 */
 const AGENT_WORKSPACE_WARNING_PAGE_SIZE = 1000;
-
-const WORKSPACE_IMAGE_TYPES: Readonly<Record<string, string>> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-  ".svg": "image/svg+xml",
-};
 
 /** 公开失败阶段，供模型恢复与诊断定位使用。 */
 enum WorkspaceRunPhase {
@@ -264,15 +258,13 @@ export class AgentWorkspaceService {
   /** 已解析目标复用上传记录与 MIME 规则，菜单、读取和保存采用同一文件身份。 */
   private describe_target(target: WorkspacePath): AgentFile & { mime: string | null } {
     const relative = path.relative(this.root_path, target.path).split(path.sep).join("/");
-    const href = relative.split("/").map(encodeURIComponent).join("/");
+    const href = relative.split("/").map(encodeURIComponent).join("/") || ".";
     const upload = this.uploads.list().find((file) => file.path === relative);
-    const mime =
-      upload?.imageMimeType ??
-      WORKSPACE_IMAGE_TYPES[path.extname(target.path).toLowerCase()] ??
-      null;
+    const filename = path.basename(target.path);
+    const mime = upload?.imageMimeType ?? resolve_agent_workspace_image_mime(filename);
     return {
       path: href,
-      name: upload?.name ?? path.basename(target.path),
+      name: upload?.name ?? filename,
       kind: target.kind,
       mime,
       preview:

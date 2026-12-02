@@ -1,8 +1,14 @@
 export const de_de_agent_page = {
   document: {
     conversation: "Unterhaltung",
-    view: "Ansehen",
+    open: "Öffnen",
     save_as: "Speichern unter",
+  },
+  link: {
+    open: "Link öffnen",
+    copy: "Link kopieren",
+    copy_selection: "Ausgewählten Text kopieren",
+    jump_to_anchor: "Zum Anker springen",
   },
   batch_translation_model: {
     follow: "Wie AGENT",

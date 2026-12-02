@@ -3,8 +3,14 @@ import type { LocaleMessageSchema } from "../../types";
 export const ko_kr_agent_page = {
   document: {
     conversation: "대화",
-    view: "보기",
+    open: "열기",
     save_as: "다른 이름으로 저장",
+  },
+  link: {
+    open: "링크 열기",
+    copy: "링크 복사",
+    copy_selection: "선택한 텍스트 복사",
+    jump_to_anchor: "앵커로 이동",
   },
   batch_translation_model: {
     follow: "같은 모델 사용",

@@ -1,8 +1,14 @@
 export const zh_cn_agent_page = {
   document: {
     conversation: "对话",
-    view: "查看",
+    open: "打开",
     save_as: "另存为",
+  },
+  link: {
+    open: "打开链接",
+    copy: "复制链接",
+    copy_selection: "复制选中文字",
+    jump_to_anchor: "跳转到锚点",
   },
   batch_translation_model: {
     follow: "保持一致",

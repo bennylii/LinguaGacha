@@ -3,8 +3,14 @@ import type { LocaleMessageSchema } from "../../types";
 export const ja_jp_agent_page = {
   document: {
     conversation: "会話",
-    view: "表示",
+    open: "開く",
     save_as: "名前を付けて保存",
+  },
+  link: {
+    open: "リンクを開く",
+    copy: "リンクをコピー",
+    copy_selection: "選択したテキストをコピー",
+    jump_to_anchor: "アンカーに移動",
   },
   batch_translation_model: {
     follow: "同じモデル",

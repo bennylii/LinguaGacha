@@ -1,8 +1,14 @@
 export const en_us_agent_page = {
   document: {
     conversation: "Conversation",
-    view: "View",
+    open: "Open",
     save_as: "Save as",
+  },
+  link: {
+    open: "Open link",
+    copy: "Copy link",
+    copy_selection: "Copy selected text",
+    jump_to_anchor: "Jump to anchor",
   },
   batch_translation_model: {
     follow: "Follow Agent",
