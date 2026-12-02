@@ -671,6 +671,9 @@ export class AgentService {
         case "queue_send":
           await this.send_queued_message(request);
           break;
+        case "queue_resume":
+          await this.resume_input_queue(request);
+          break;
         case "fork":
           await this.fork_round(request);
           break;
@@ -738,6 +741,47 @@ export class AgentService {
       throw agent_queue_validation_error("agent_input_queue_invalid_order");
     await chat.change_queue((queue) => queue.reorder(ids as string[]));
     return this.ack();
+  }
+  /** 显式暂停待发送队列，仅阻止后续 FIFO 自动续取，不打断当前轮次。 */
+  public async pause_input_queue(request: JsonRecord): Promise<AgentCommandAck> {
+    const chat = await this.command_chat(request["chatId"] ?? this.chat_id);
+    this.assert_queue_available();
+    await chat.change_queue((queue) => queue.pause());
+    return this.ack();
+  }
+  /** 显式继续待发送队列：运行中仅解除暂停，空闲态直接从队首启动执行并解除暂停。 */
+  public async resume_input_queue(request: JsonRecord): Promise<AgentCommandAck> {
+    const chat = await this.command_chat(request["chatId"] ?? this.chat_id);
+    this.assert_queue_available();
+    const commandId = read_input_command_id(request);
+    const execution = this.execution;
+    if (
+      execution !== null &&
+      execution.roundId !== null &&
+      execution.phase !== "preparing" &&
+      execution.phase !== "settling" &&
+      !execution.controller.signal.aborted
+    ) {
+      await chat.change_queue((queue) => queue.resume(), commandId);
+      return this.ack();
+    }
+    if (execution !== null) throw new AppErrors.AppError("runtime.busy");
+    if (!chat.queue.has_items) {
+      await chat.change_queue((queue) => queue.resume(), commandId);
+      return this.ack();
+    }
+    this.session_state.require_loaded_project_path();
+    const run = this.begin_run(commandId);
+    return this.accept(run, async () => {
+      const next = await chat.change_queue((queue) => queue.begin_next(true));
+      if (next === null) throw agent_queue_validation_error("agent_continue_unavailable");
+      return this.prepare_run(chat, run, next, {
+        queuedId: next.id,
+        change: (state) => {
+          new AgentInputQueue(state.queue).resume();
+        },
+      });
+    });
   }
   /** 运行中占用选中的草稿并请求停止，由当前调度循环接续。 */
   public async send_queued_message(request: JsonRecord): Promise<AgentCommandAck> {

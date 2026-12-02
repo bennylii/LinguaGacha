@@ -36,7 +36,9 @@ describe("AgentInputQueue", () => {
     container = null;
   });
 
-  it("转发编辑、删除与立即发送", async () => {
+  it("转发暂停、继续、编辑、删除与立即发送", async () => {
+    const on_pause = vi.fn();
+    const on_resume = vi.fn();
     const on_edit = vi.fn();
     const on_delete = vi.fn();
     const on_reorder = vi.fn(async () => {});
@@ -61,8 +63,10 @@ describe("AgentInputQueue", () => {
     await act(async () =>
       root?.render(
         <AgentInputQueue
-          queue={{ paused: true, canSendNow: true, items: [first, second] }}
+          queue={{ paused: false, canSendNow: true, items: [first, second] }}
           disabled={false}
+          on_pause={on_pause}
+          on_resume={on_resume}
           on_edit={on_edit}
           on_delete={on_delete}
           on_reorder={on_reorder}
@@ -70,6 +74,38 @@ describe("AgentInputQueue", () => {
         />,
       ),
     );
+
+    const pause_button = container.querySelector<HTMLButtonElement>(".agent-input-queue__toggle");
+    expect(pause_button?.textContent).toBe("agent_page.queue.pause");
+    expect(container.querySelector(".agent-input-queue__title")?.textContent).toBe(
+      "agent_page.queue.title",
+    );
+    await act(async () => pause_button?.click());
+    expect(on_pause).toHaveBeenCalledOnce();
+
+    await act(async () =>
+      root?.render(
+        <AgentInputQueue
+          queue={{ paused: true, canSendNow: true, items: [first, second] }}
+          disabled={false}
+          on_pause={on_pause}
+          on_resume={on_resume}
+          on_edit={on_edit}
+          on_delete={on_delete}
+          on_reorder={on_reorder}
+          on_send_now={on_send_now}
+        />,
+      ),
+    );
+
+    const resume_button = container.querySelector<HTMLButtonElement>(".agent-input-queue__toggle");
+    expect(container.querySelector(".agent-input-queue")?.getAttribute("data-paused")).toBe("true");
+    expect(container.querySelector(".agent-input-queue__title")?.textContent).toBe(
+      "agent_page.queue.paused_title",
+    );
+    expect(resume_button?.textContent).toBe("agent_page.queue.resume");
+    await act(async () => resume_button?.click());
+    expect(on_resume).toHaveBeenCalledOnce();
 
     const buttons = [...container.querySelectorAll<HTMLButtonElement>("button")];
     await act(async () =>
@@ -93,7 +129,7 @@ describe("AgentInputQueue", () => {
     expect(on_delete).toHaveBeenCalledWith("queue-1");
   });
 
-  it("sending 项把主操作切为 busy 并禁用全部操作", async () => {
+  it("sending 项把主操作切为 busy 并禁用全部操作与队列暂停键", async () => {
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -108,6 +144,8 @@ describe("AgentInputQueue", () => {
             ],
           }}
           disabled={false}
+          on_pause={vi.fn()}
+          on_resume={vi.fn()}
           on_edit={vi.fn()}
           on_delete={vi.fn()}
           on_reorder={vi.fn()}
@@ -118,6 +156,9 @@ describe("AgentInputQueue", () => {
 
     const send_action = container.querySelector<HTMLButtonElement>('button[aria-busy="true"]');
     expect(send_action?.disabled).toBe(true);
+    expect(container.querySelector<HTMLButtonElement>(".agent-input-queue__toggle")?.disabled).toBe(
+      true,
+    );
     expect(
       [...container.querySelectorAll<HTMLButtonElement>(".agent-input-queue__item button")].every(
         (button) => button.disabled,

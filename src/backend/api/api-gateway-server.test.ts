@@ -547,6 +547,7 @@ describe("ApiGatewayServer", () => {
       update_queued_message: vi.fn(),
       delete_queued_message: vi.fn(),
       reorder_queued_messages: vi.fn(),
+      pause_input_queue: vi.fn(),
       compact_context: vi.fn(),
       stop: vi.fn(),
       reset: vi.fn(),

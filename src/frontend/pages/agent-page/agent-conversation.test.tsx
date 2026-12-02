@@ -1358,6 +1358,45 @@ describe("AgentConversation", () => {
     expect(continue_session).toHaveBeenLastCalledWith({ text: "追加消息", attachments: [] });
   });
 
+  it("待发送队列通过显式暂停与继续键控制，不清空当前草稿", async () => {
+    const pause_queue = vi.fn(async () => undefined);
+    const resume_queue = vi.fn(async () => undefined);
+    const item = {
+      id: "queue-1",
+      text: "排队任务",
+      attachments: [],
+      status: "queued" as const,
+      createdAt: 1,
+    };
+    const view = await render_page({
+      state: "running",
+      pauseInputQueue: pause_queue,
+      resumeInputQueue: resume_queue,
+      inputQueue: { paused: false, canSendNow: true, items: [item] },
+    });
+    const editor = get_editor(view);
+    await act(async () => {
+      editor.dispatch({ changes: { from: 0, insert: "正在输入草稿" } });
+    });
+
+    const pause_button = view.querySelector<HTMLButtonElement>(".agent-input-queue__toggle");
+    expect(pause_button?.textContent).toBe("agent_page.queue.pause");
+    await act(async () => pause_button?.click());
+    expect(pause_queue).toHaveBeenCalledOnce();
+
+    await render_page({
+      state: "idle",
+      pauseInputQueue: pause_queue,
+      resumeInputQueue: resume_queue,
+      inputQueue: { paused: true, canSendNow: true, items: [item] },
+    });
+    const resume_button = view.querySelector<HTMLButtonElement>(".agent-input-queue__toggle");
+    expect(resume_button?.textContent).toBe("agent_page.queue.resume");
+    await act(async () => resume_button?.click());
+    expect(resume_queue).toHaveBeenCalledOnce();
+    expect(editor.state.doc.toString()).toBe("正在输入草稿");
+  });
+
   it("失败轮次通过继续入口续跑并保留当前草稿", async () => {
     const send = vi.fn(async () => undefined);
     const continue_session = vi.fn(async () => undefined);
@@ -1737,6 +1776,8 @@ function build_state(overrides: Partial<AgentPageState> = {}): AgentPageState {
     updateQueuedMessage: vi.fn(async () => undefined),
     deleteQueuedMessage: vi.fn(async () => undefined),
     reorderQueuedMessages: vi.fn(async () => undefined),
+    pauseInputQueue: vi.fn(async () => undefined),
+    resumeInputQueue: vi.fn(async () => undefined),
     sendQueuedMessage: vi.fn(async () => undefined),
     continue: vi.fn(async () => undefined),
     compactContext: vi.fn(async () => undefined),

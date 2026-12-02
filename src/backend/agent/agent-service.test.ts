@@ -5536,6 +5536,70 @@ describe("AgentService", () => {
     );
   });
 
+  it("运行中显式暂停阻止自动续取，空闲态显式继续从队首恢复并消费队列", async () => {
+    const { service } = await create_service();
+    fake_agent_state.mode = "pending";
+    await service.send_message({ text: "第一轮", attachments: [] });
+    await service.send_message({ text: "第二轮", attachments: [] });
+    await service.send_message({ text: "第三轮", attachments: [] });
+    await vi.waitFor(() => expect(fake_agent_state.release_pending).not.toBeNull());
+
+    await service.pause_input_queue({});
+    expect(service.get_snapshot().state).toBe("running");
+    expect(service.get_snapshot().inputQueue).toMatchObject({
+      paused: true,
+      items: [{ text: "第二轮" }, { text: "第三轮" }],
+    });
+
+    fake_agent_state.mode = "success";
+    fake_agent_state.release_pending?.();
+    await wait_for_idle(service);
+
+    // 显式暂停不打断当前轮次，只阻止结束后自动拉起队首。
+    expect(fake_agent_state.prompts).toEqual(["第一轮"]);
+    expect(service.get_snapshot().inputQueue).toMatchObject({
+      paused: true,
+      items: [{ text: "第二轮" }, { text: "第三轮" }],
+    });
+
+    await service.input_command("queue_resume", {
+      chatId: service.get_snapshot().chatId,
+      commandId: "resume-idle-1",
+    });
+    await wait_for_idle(service);
+
+    expect(fake_agent_state.prompts).toEqual(["第一轮", "第二轮", "第三轮"]);
+    expect(service.get_snapshot().inputQueue).toMatchObject({ paused: false, items: [] });
+  });
+
+  it("运行中显式继续只解除暂停，当前轮次结束后自动按顺序发送队列", async () => {
+    const { service } = await create_service();
+    fake_agent_state.mode = "pending";
+    await service.send_message({ text: "第一轮", attachments: [] });
+    await service.send_message({ text: "第二轮", attachments: [] });
+    await vi.waitFor(() => expect(fake_agent_state.release_pending).not.toBeNull());
+
+    await service.pause_input_queue({});
+    expect(service.get_snapshot().inputQueue.paused).toBe(true);
+
+    const chat_id = service.get_snapshot().chatId;
+    await expect(
+      service.input_command("queue_resume", { chatId: chat_id, commandId: "resume-running-1" }),
+    ).resolves.toMatchObject({ status: "accepted" });
+    expect(service.get_snapshot().state).toBe("running");
+    expect(service.get_snapshot().inputQueue).toMatchObject({
+      paused: false,
+      items: [{ text: "第二轮" }],
+    });
+
+    fake_agent_state.mode = "success";
+    fake_agent_state.release_pending?.();
+    await wait_for_idle(service);
+
+    expect(fake_agent_state.prompts).toEqual(["第一轮", "第二轮"]);
+    expect(service.get_snapshot().inputQueue).toMatchObject({ paused: false, items: [] });
+  });
+
   it("轮次失败后自动用队首继续，接续也失败时保留剩余队列", async () => {
     const { service } = await create_service();
     fake_agent_state.mode = "tools_error";

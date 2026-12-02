@@ -5,7 +5,7 @@ import {
   SORTABLE_PROVIDER_OPTIONS,
 } from "@frontend/widgets/interactions/sortable";
 import { useReorder } from "@frontend/widgets/interactions/use-reorder";
-import { GripVertical, LoaderCircle, Pencil, Send, Trash2 } from "lucide-react";
+import { GripVertical, LoaderCircle, Pause, Pencil, Play, Send, Trash2 } from "lucide-react";
 import type { JSX, ReactNode } from "react";
 
 import { useI18n } from "@frontend/app/locale/locale-context";
@@ -16,8 +16,12 @@ import { Tooltip, TooltipContent, TooltipTrigger, TooltipTarget } from "@fronten
 type AgentInputQueueProps = {
   queue: AgentInputQueueSnapshot;
   disabled: boolean;
+  toggle_disabled?: boolean;
+  toggle_busy?: boolean;
   active_edit_item_id?: string | null;
   render_item_editor?: (item: AgentQueuedInput) => ReactNode | null;
+  on_pause: () => void;
+  on_resume: () => void;
   on_edit: (item: AgentQueuedInput) => void;
   on_delete: (id: string) => void;
   on_reorder: (ids: readonly string[]) => Promise<void>;
@@ -26,6 +30,7 @@ type AgentInputQueueProps = {
 
 /** 当前会话输入队列；顺序、状态和能力全部来自后端快照。 */
 export function AgentInputQueue(props: AgentInputQueueProps): JSX.Element | null {
+  const { t } = useI18n();
   const editing = props.active_edit_item_id != null;
   const reorder = useReorder({
     ids: props.queue.items.map((item) => item.id),
@@ -37,9 +42,49 @@ export function AgentInputQueue(props: AgentInputQueueProps): JSX.Element | null
   });
   if (props.queue.items.length === 0) return null;
   const items_by_id = new Map(props.queue.items.map((item) => [item.id, item]));
+  const has_queued_items = props.queue.items.some((item) => item.status === "queued");
+  const toggle_busy = props.toggle_busy === true;
+  const toggle_disabled =
+    props.disabled ||
+    props.toggle_disabled === true ||
+    editing ||
+    reorder.pending ||
+    !has_queued_items;
+  const paused = props.queue.paused;
 
   return (
-    <div className="agent-input-queue">
+    <div className="agent-input-queue" data-paused={paused ? "true" : undefined}>
+      <div className="agent-input-queue__header">
+        <span className="agent-input-queue__summary">
+          <span
+            className={`agent-status-mark${paused ? " agent-status-mark--warning" : " agent-status-mark--pending"}`}
+            aria-hidden="true"
+          />
+          <span className="agent-input-queue__title">
+            {t(paused ? "agent_page.queue.paused_title" : "agent_page.queue.title", {
+              count: props.queue.items.length.toString(),
+            })}
+          </span>
+        </span>
+        <AppButton
+          type="button"
+          size="xs"
+          variant={paused ? "secondary" : "ghost"}
+          className={`agent-input-queue__toggle${toggle_busy ? " disabled:opacity-100" : ""}`}
+          disabled={toggle_disabled}
+          aria-busy={toggle_busy || undefined}
+          onClick={paused ? props.on_resume : props.on_pause}
+        >
+          {toggle_busy ? (
+            <LoaderCircle className="animate-spin" aria-hidden="true" />
+          ) : paused ? (
+            <Play aria-hidden="true" />
+          ) : (
+            <Pause aria-hidden="true" />
+          )}
+          <span>{t(paused ? "agent_page.queue.resume" : "agent_page.queue.pause")}</span>
+        </AppButton>
+      </div>
       <DragDropProvider {...SORTABLE_PROVIDER_OPTIONS} {...reorder.events}>
         <ol className="agent-input-queue__items">
           {reorder.ordered_ids.map((id, index) => {

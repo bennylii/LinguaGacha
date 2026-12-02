@@ -228,7 +228,7 @@ export function AgentConversation({ active = true }: { active?: boolean }): JSX.
     controls.command === null &&
     runtime_snapshot.owner === null;
   const compact_available = instruction_ready && controls.context.compactable;
-  // 暂停队列复用 Composer 的 continue 提交，不建立独立恢复控件。
+  // 除队列显式暂停/继续键外，空闲态暂停队列仍保留 Composer 的 continue 快捷提交。
   const can_continue_queue = !is_running && inputQueue.paused && inputQueue.items.length > 0;
   const unavailable_reason =
     controls.transport === "disconnected"
@@ -797,10 +797,26 @@ export function AgentConversation({ active = true }: { active?: boolean }): JSX.
                     active_inline_edit !== null ||
                     unavailable_reason !== null
                   }
+                  toggle_disabled={controls.state === "stopping" || compacting}
+                  toggle_busy={
+                    controls.command === "queue_pause" || controls.command === "queue_resume"
+                  }
                   active_edit_item_id={
                     active_inline_edit?.kind === "queue" ? active_inline_edit.itemId : null
                   }
                   render_item_editor={render_queue_editor}
+                  on_pause={() =>
+                    void run_queue_command(
+                      () => agent_actions.pauseInputQueue(),
+                      "agent_page.error.queue_pause",
+                    )
+                  }
+                  on_resume={() =>
+                    void run_queue_command(
+                      () => agent_actions.resumeInputQueue(),
+                      "agent_page.error.queue_resume",
+                    )
+                  }
                   on_edit={start_queue_edit}
                   on_delete={(id) =>
                     run_queue_command(

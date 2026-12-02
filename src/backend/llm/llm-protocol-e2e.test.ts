@@ -456,6 +456,7 @@ describe("LLM 协议与调用链本地 HTTP 端到端", () => {
         update_queued_message: vi.fn(),
         delete_queued_message: vi.fn(),
         reorder_queued_messages: vi.fn(),
+        pause_input_queue: vi.fn(),
         set_input_queue_paused: vi.fn(),
         get_timeline_window: vi.fn(),
         read_entry_full: vi.fn(),

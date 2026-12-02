@@ -55,6 +55,8 @@ const POST_PATHS = new Set([
   "/api/agent/queue/update",
   "/api/agent/queue/delete",
   "/api/agent/queue/reorder",
+  "/api/agent/queue/pause",
+  "/api/agent/queue/resume",
   "/api/agent/queue/send",
   "/api/agent/round/revise",
   "/api/agent/round/fork",
@@ -228,6 +230,14 @@ describe("register_api_routes", () => {
       revision: 7,
     });
     expect(fixture.reorder_queued_messages).toHaveBeenCalledWith(reorder);
+    expect(read_post_handler(fixture.post_json, "/api/agent/queue/pause")({})).toEqual({
+      revision: 7,
+    });
+    expect(fixture.pause_input_queue).toHaveBeenCalledWith({});
+    await expect(
+      read_post_handler(fixture.post_json, "/api/agent/queue/resume")({}),
+    ).resolves.toEqual({ revision: 7 });
+    expect(fixture.input_command).toHaveBeenCalledWith("queue_resume", {});
     await expect(
       read_post_handler(fixture.post_json, "/api/agent/queue/send")(queued),
     ).resolves.toEqual({ revision: 7 });
@@ -377,6 +387,7 @@ function create_route_fixture() {
   const update_queued_message = vi.fn(() => acknowledgement);
   const delete_queued_message = vi.fn(() => acknowledgement);
   const reorder_queued_messages = vi.fn(() => acknowledgement);
+  const pause_input_queue = vi.fn(() => acknowledgement);
   const compact_context = vi.fn(async () => acknowledgement);
   const stop = vi.fn(() => acknowledgement);
   const reset = vi.fn(async () => acknowledgement);
@@ -428,6 +439,7 @@ function create_route_fixture() {
     update_queued_message,
     delete_queued_message,
     reorder_queued_messages,
+    pause_input_queue,
     compact_context,
     stop,
     reset,
@@ -503,6 +515,7 @@ function create_route_fixture() {
     resolve_question,
     resolve_write_approval,
     reorder_queued_messages,
+    pause_input_queue,
     update_queued_message,
     get_timeline_page,
     get_timeline_entry,

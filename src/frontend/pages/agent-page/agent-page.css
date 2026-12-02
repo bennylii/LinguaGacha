@@ -917,7 +917,70 @@ button.agent-continue-entry:focus-visible {
 
 .agent-input-queue {
   box-sizing: border-box;
+  display: grid;
+  min-width: 0;
   background: transparent;
+}
+
+.agent-input-queue__header {
+  box-sizing: border-box;
+  display: flex;
+  height: var(--agent-status-row-height);
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: var(--agent-status-border);
+  border-top-left-radius: var(--ui-radius-card);
+  border-top-right-radius: var(--ui-radius-card);
+  padding: 1px 6px 1px 10px;
+  background: color-mix(in srgb, var(--muted) 35%, transparent);
+  transition: background-color 120ms ease;
+}
+
+.agent-input-queue[data-paused="true"] .agent-input-queue__header {
+  background: color-mix(in srgb, var(--ui-warning) 10%, transparent);
+}
+
+.agent-input-queue__summary {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-input-queue__title {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted-foreground);
+  font-size: var(--ui-font-size-12);
+  font-weight: 500;
+  line-height: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-input-queue[data-paused="true"] .agent-input-queue__title {
+  color: var(--foreground);
+}
+
+.agent-input-queue__toggle {
+  height: 22px;
+  padding-inline: 8px;
+  font-size: var(--ui-font-size-12);
+  color: var(--muted-foreground);
+}
+
+.agent-input-queue__toggle:hover:not(:disabled),
+.agent-input-queue__toggle:focus-visible {
+  color: var(--foreground);
+}
+
+.agent-input-queue[data-paused="true"] .agent-input-queue__toggle {
+  color: var(--foreground);
+}
+
+.agent-input-queue__toggle[aria-busy="true"] {
+  color: var(--primary);
 }
 
 .agent-input-queue__item:not(.agent-input-queue__item--editing) {
@@ -941,11 +1004,6 @@ button.agent-continue-entry:focus-visible {
 .agent-input-queue__item:not(.agent-input-queue__item--editing):hover,
 .agent-input-queue__item:not(.agent-input-queue__item--editing):focus-within {
   background: var(--accent);
-}
-
-.agent-input-queue {
-  display: grid;
-  min-width: 0;
 }
 
 .agent-input-queue__items {
@@ -972,12 +1030,6 @@ button.agent-continue-entry:focus-visible {
   display: block;
   padding: 8px;
   background: var(--popover);
-}
-
-.agent-input-queue__item:first-child {
-  border-top: var(--agent-status-border);
-  border-top-left-radius: var(--ui-radius-card);
-  border-top-right-radius: var(--ui-radius-card);
 }
 
 .agent-input-queue__item:last-child {

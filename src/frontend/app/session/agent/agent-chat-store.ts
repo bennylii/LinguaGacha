@@ -80,6 +80,8 @@ export type AgentCommand =
   | "queue_update"
   | "queue_delete"
   | "queue_reorder"
+  | "queue_pause"
+  | "queue_resume"
   | "queue_send"
   | "decision"
   | null;
@@ -120,6 +122,8 @@ export type AgentChatActions = Readonly<{
   updateQueuedMessage: (id: string, message: AgentMessageInput) => Promise<void>;
   deleteQueuedMessage: (id: string) => Promise<void>;
   reorderQueuedMessages: (ids: readonly string[]) => Promise<void>;
+  pauseInputQueue: () => Promise<void>;
+  resumeInputQueue: () => Promise<void>;
   sendQueuedMessage: (id: string) => Promise<void>;
   continue: (message?: AgentMessageInput) => Promise<void>;
   compactContext: () => Promise<void>;
@@ -240,6 +244,8 @@ export class AgentChatStore {
       updateQueuedMessage: this.update_queued_message,
       deleteQueuedMessage: this.delete_queued_message,
       reorderQueuedMessages: this.reorder_queued_messages,
+      pauseInputQueue: this.pause_input_queue,
+      resumeInputQueue: this.resume_input_queue,
       sendQueuedMessage: this.send_queued_message,
       continue: this.continue_chat,
       compactContext: this.compact_context,
@@ -754,6 +760,20 @@ export class AgentChatStore {
   private readonly reorder_queued_messages = async (ids: readonly string[]): Promise<void> => {
     await this.execute_command("queue_reorder", () =>
       api_fetch<AgentCommandAck>("/api/agent/queue/reorder", { ids: [...ids] }),
+    );
+  };
+
+  /** 显式暂停待发送队列，等待后端发布新队列快照。 */
+  private readonly pause_input_queue = async (): Promise<void> => {
+    await this.execute_command("queue_pause", () =>
+      api_fetch<AgentCommandAck>("/api/agent/queue/pause"),
+    );
+  };
+
+  /** 显式继续待发送队列；空闲态会启动队首轮次，沿用持久化命令身份防重发。 */
+  private readonly resume_input_queue = async (): Promise<void> => {
+    await this.execute_command("queue_resume", () =>
+      this.submit_input("queue_resume", "/api/agent/queue/resume", {}),
     );
   };
 
@@ -1699,6 +1719,7 @@ function read_pending_input(storage: Storage): PendingInputCommand | null {
     if (
       kind !== "send" &&
       kind !== "queue_send" &&
+      kind !== "queue_resume" &&
       kind !== "revise" &&
       kind !== "fork" &&
       kind !== "continue"

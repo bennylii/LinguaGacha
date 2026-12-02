@@ -802,12 +802,16 @@ describe("AgentChatStore", () => {
       await latest.updateQueuedMessage(item.id, { text: "修改后", attachments: [] });
       await latest.deleteQueuedMessage(item.id);
       await latest.reorderQueuedMessages([item.id]);
+      await latest.pauseInputQueue();
+      await latest.resumeInputQueue();
       await latest.sendQueuedMessage(item.id);
     });
     expect(desktop_api_mocks.api_fetch.mock.calls).toEqual([
       ["/api/agent/queue/update", { id: item.id, message: { text: "修改后", attachments: [] } }],
       ["/api/agent/queue/delete", { id: item.id }],
       ["/api/agent/queue/reorder", { ids: [item.id] }],
+      ["/api/agent/queue/pause"],
+      ["/api/agent/queue/resume", { chatId: expect.any(String), commandId: expect.any(String) }],
       [
         "/api/agent/queue/send",
         { id: item.id, chatId: expect.any(String), commandId: expect.any(String) },
