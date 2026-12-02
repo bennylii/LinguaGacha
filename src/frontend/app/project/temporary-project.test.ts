@@ -1,16 +1,39 @@
+import { act, createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  PROJECT_LANGUAGE_PREFERENCE_STORAGE_KEY,
+  save_project_language_preference,
+} from "@frontend/app/project/project-language-preference";
+import {
   build_temporary_project_default_file_name,
   resolve_temporary_project_save_path,
+  useTemporaryProjectActions,
 } from "@frontend/app/project/temporary-project";
-import type { SettingsSnapshot } from "@frontend/app/state/desktop-state-context";
+import type { ProjectSnapshot, SettingsSnapshot } from "@frontend/app/state/desktop-state-context";
 import { create_desktop_bridge_api_mock } from "../../../test/desktop-bridge-mock";
 
-const api_fetch_mock = vi.hoisted(() => vi.fn());
+const { api_fetch_mock, desktop_state_mock } = vi.hoisted(() => ({
+  api_fetch_mock: vi.fn(),
+  desktop_state_mock: {
+    settings_snapshot: {
+      project_save_mode: "SOURCE",
+      project_fixed_path: "",
+    } as SettingsSnapshot,
+    apply_settings_snapshot: vi.fn(),
+    apply_project_snapshot: vi.fn((payload: { project: ProjectSnapshot }) => payload.project),
+    refresh_settings: vi.fn(async () => ({}) as SettingsSnapshot),
+    refresh_batch_translation: vi.fn(async () => undefined),
+    set_pending_target_route: vi.fn(),
+  },
+}));
 
 vi.mock("@frontend/app/desktop/desktop-api", () => ({
   api_fetch: api_fetch_mock,
+}));
+vi.mock("@frontend/app/state/use-desktop-state", () => ({
+  useDesktopState: () => desktop_state_mock,
 }));
 
 /** 构造解析保存路径所需的最小设置快照。 */
@@ -124,5 +147,75 @@ describe("temporary-project 保存路径解析", () => {
     });
     expect(refresh_settings).toHaveBeenCalledOnce();
     expect(picked).toBe("E:/fixed/beta.lg");
+  });
+});
+
+describe("useTemporaryProjectActions 语言偏好透传", () => {
+  let container: HTMLDivElement | null = null;
+  let root: Root | null = null;
+  let actions: ReturnType<typeof useTemporaryProjectActions> | null = null;
+
+  /** 挂载轻量探针以调用 Hook 返回的临时工程动作。 */
+  function Probe(): null {
+    actions = useTemporaryProjectActions();
+    return null;
+  }
+
+  beforeEach(async () => {
+    api_fetch_mock.mockReset();
+    desktop_state_mock.apply_project_snapshot.mockClear();
+    desktop_state_mock.refresh_batch_translation.mockClear();
+    desktop_state_mock.set_pending_target_route.mockClear();
+    window.localStorage.removeItem(PROJECT_LANGUAGE_PREFERENCE_STORAGE_KEY);
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(createElement(Probe));
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root?.unmount();
+    });
+    container?.remove();
+    container = null;
+    root = null;
+    actions = null;
+    window.localStorage.removeItem(PROJECT_LANGUAGE_PREFERENCE_STORAGE_KEY);
+    vi.restoreAllMocks();
+  });
+
+  it("未显式指定语言时沿用已保存的本机偏好，显式传入时覆盖默认偏好", async () => {
+    save_project_language_preference({ source_language: "EN", target_language: "JA" });
+    const created_project = {
+      loaded: true,
+      temporary: true,
+      path: "D:/temp/untitled.lg",
+      languages: { source_language: "EN", target_language: "JA" },
+    } as ProjectSnapshot;
+    api_fetch_mock.mockResolvedValue({ project: created_project });
+
+    await act(async () => {
+      await actions!.create_temporary_project({ target_route: "agent" });
+    });
+    expect(api_fetch_mock).toHaveBeenNthCalledWith(1, "/api/session/project/create-temporary", {
+      languages: { source_language: "EN", target_language: "JA" },
+    });
+    expect(desktop_state_mock.set_pending_target_route).toHaveBeenCalledWith("agent");
+    expect(desktop_state_mock.apply_project_snapshot).toHaveBeenCalledWith({
+      project: created_project,
+    });
+    expect(desktop_state_mock.refresh_batch_translation).toHaveBeenCalledOnce();
+
+    await act(async () => {
+      await actions!.create_temporary_project({
+        languages: { source_language: "KO", target_language: "ZH" },
+      });
+    });
+    expect(api_fetch_mock).toHaveBeenNthCalledWith(2, "/api/session/project/create-temporary", {
+      languages: { source_language: "KO", target_language: "ZH" },
+    });
   });
 });

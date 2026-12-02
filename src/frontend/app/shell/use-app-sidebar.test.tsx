@@ -40,8 +40,8 @@ describe("应用侧栏策略", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
-    window.localStorage.removeItem(SIDEBAR_STORAGE_KEY);
     vi.restoreAllMocks();
+    window.localStorage.removeItem(SIDEBAR_STORAGE_KEY);
   });
 
   /** 模拟媒体查询只在跨断点时通知，区间内调整不发送事件。 */
@@ -153,5 +153,17 @@ describe("应用侧栏策略", () => {
     const remove_listener = vi.spyOn(query, "removeEventListener");
     await act(async () => root.render(null));
     expect(remove_listener).toHaveBeenCalledExactlyOnceWith("change", expect.any(Function));
+  });
+
+  it("存储不可用时初始化与手动切换仍可正常工作", async () => {
+    vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+      throw new Error("storage unavailable");
+    });
+    is_wide = true;
+    await navigate("workbench");
+    expect(toggle_button().getAttribute("aria-expanded")).toBe("true");
+
+    await act(async () => toggle_button().click());
+    expect(toggle_button().getAttribute("aria-expanded")).toBe("false");
   });
 });

@@ -104,14 +104,20 @@ vi.mock("./state/use-desktop-state", () => ({
   useBatchTranslationSnapshot: () => ({ progress: {} }),
   useRuntimeSnapshot: () => ({ revision: 0, owner: mocks.runtime_owner }),
 }));
-vi.mock("./navigation/screen-registry", () => ({
-  SCREEN_REGISTRY: {
-    "project-home": { component: () => null, title_key: "app.metadata.app_name" },
-    agent: { component: () => null, title_key: "app.metadata.app_name" },
-    workbench: { component: () => null, title_key: "app.metadata.app_name" },
-    proofreading: { component: () => null, title_key: "app.metadata.app_name" },
-  },
-}));
+vi.mock("./navigation/screen-registry", () => {
+  const render_screen = ({ is_sidebar_collapsed }: { is_sidebar_collapsed: boolean }) =>
+    mocks.enable_shell_probes ? (
+      <div data-testid="screen-probe" data-sidebar-collapsed={String(is_sidebar_collapsed)} />
+    ) : null;
+  return {
+    SCREEN_REGISTRY: {
+      "project-home": { component: render_screen, title_key: "app.metadata.app_name" },
+      agent: { component: render_screen, title_key: "app.metadata.app_name" },
+      workbench: { component: render_screen, title_key: "app.metadata.app_name" },
+      proofreading: { component: render_screen, title_key: "app.metadata.app_name" },
+    },
+  };
+});
 vi.mock("./session/agent/agent-chat-provider", () => ({
   AgentChatProvider: ({ children }: PropsWithChildren) => children,
 }));
@@ -142,13 +148,21 @@ vi.mock("./appearance/appearance-context", () => ({
 vi.mock("./shell/app-sidebar", () => ({
   AppSidebar: ({
     selected_route,
+    expanded_items,
     on_select_route,
+    on_toggle_group,
   }: {
     selected_route: RouteId;
+    expanded_items: ReadonlySet<RouteId>;
     on_select_route: (route_id: RouteId) => void;
+    on_toggle_group: (route_id: RouteId) => void;
   }) =>
     mocks.enable_shell_probes ? (
-      <div data-testid="sidebar-probe" data-selected-route={selected_route}>
+      <div
+        data-testid="sidebar-probe"
+        data-selected-route={selected_route}
+        data-expanded-items={[...expanded_items].join(",")}
+      >
         <button data-testid="nav-agent" onClick={() => on_select_route("agent")}>
           agent
         </button>
@@ -157,6 +171,9 @@ vi.mock("./shell/app-sidebar", () => ({
         </button>
         <button data-testid="nav-proofreading" onClick={() => on_select_route("proofreading")}>
           proofreading
+        </button>
+        <button data-testid="toggle-group" onClick={() => on_toggle_group("text-replacement")}>
+          toggle-group
         </button>
       </div>
     ) : null,
@@ -205,7 +222,14 @@ vi.mock("@frontend/features/project-rename/project-rename-dialog", () => ({
   ),
 }));
 vi.mock("@frontend/shadcn/sidebar", () => ({
-  SidebarProvider: ({ children }: PropsWithChildren) => children,
+  SidebarProvider: ({ open, children }: PropsWithChildren<{ open?: boolean }>) =>
+    mocks.enable_shell_probes ? (
+      <div data-testid="sidebar-provider-probe" data-open={String(Boolean(open))}>
+        {children}
+      </div>
+    ) : (
+      children
+    ),
   SidebarInset: ({ children }: PropsWithChildren) => children,
 }));
 vi.mock("@frontend/widgets/app-content-state", () => ({
@@ -400,6 +424,8 @@ describe("空窗导航与临时工程改名接线", () => {
 
   afterEach(() => {
     mocks.reset_desktop_state();
+    window.localStorage.removeItem("lg-sidebar-collapsed");
+    vi.restoreAllMocks();
   });
 
   /** 挂载主窗口壳层并返回可操作容器与卸载回调。 */
@@ -532,6 +558,74 @@ describe("空窗导航与临时工程改名接线", () => {
           }),
         }),
       );
+    } finally {
+      await unmount();
+    }
+  });
+
+  it("宽屏切入 Agent 临时折叠侧栏并同步页面，折叠态点击导航分组会展开并记住手动偏好", async () => {
+    window.localStorage.removeItem("lg-sidebar-collapsed");
+    const wide_query = Object.assign(new EventTarget(), {
+      media: "(min-width: 1440px)",
+      matches: true,
+    }) as MediaQueryList;
+    vi.spyOn(window, "matchMedia").mockImplementation(() => wide_query);
+
+    mocks.desktop_state.initial_state_status = "ready";
+    mocks.desktop_state.project_session_status = "ready";
+    mocks.desktop_state.project_snapshot = {
+      loaded: true,
+      temporary: false,
+      path: "D:/Projects/demo.lg",
+      languages: null,
+    };
+
+    const { container, unmount } = await mount_shell();
+    try {
+      const read_open = () =>
+        container
+          .querySelector("[data-testid='sidebar-provider-probe']")
+          ?.getAttribute("data-open");
+      const read_collapsed = () =>
+        container
+          .querySelector("[data-testid='screen-probe']")
+          ?.getAttribute("data-sidebar-collapsed");
+
+      expect(read_open()).toBe("true");
+      expect(read_collapsed()).toBe("false");
+      expect(window.localStorage.getItem("lg-sidebar-collapsed")).toBeNull();
+
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>("[data-testid='nav-agent']")!.click();
+      });
+      expect(read_open()).toBe("false");
+      expect(read_collapsed()).toBe("true");
+      expect(window.localStorage.getItem("lg-sidebar-collapsed")).toBeNull();
+
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>("[data-testid='nav-workbench']")!.click();
+      });
+      expect(read_open()).toBe("true");
+      expect(read_collapsed()).toBe("false");
+      expect(window.localStorage.getItem("lg-sidebar-collapsed")).toBeNull();
+
+      // 切回 Agent 处于临时折叠态时点击导航分组，应同时展开侧栏、展开分组并记录手动展开偏好。
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>("[data-testid='nav-agent']")!.click();
+      });
+      expect(read_open()).toBe("false");
+
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>("[data-testid='toggle-group']")!.click();
+      });
+      expect(read_open()).toBe("true");
+      expect(read_collapsed()).toBe("false");
+      expect(
+        container
+          .querySelector("[data-testid='sidebar-probe']")
+          ?.getAttribute("data-expanded-items"),
+      ).toBe("text-replacement");
+      expect(window.localStorage.getItem("lg-sidebar-collapsed")).toBe("false");
     } finally {
       await unmount();
     }

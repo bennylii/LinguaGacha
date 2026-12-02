@@ -1,5 +1,5 @@
 import { act, type ComponentProps } from "react";
-import { Grid2x2Check, ReplaceAll } from "lucide-react";
+import { Grid2x2Check, ListTree, ReplaceAll } from "lucide-react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -187,6 +187,11 @@ describe("AppSidebar", () => {
               title_key: "proofreading_page.title",
               icon: Grid2x2Check,
             },
+            {
+              id: "workbench",
+              title_key: "workbench_page.title",
+              icon: ListTree,
+            },
           ],
         },
       ],
@@ -198,7 +203,11 @@ describe("AppSidebar", () => {
     const proofreading_button = container!.querySelector<HTMLButtonElement>(
       'button[aria-label="校对"]',
     )!;
+    const workbench_button = container!.querySelector<HTMLButtonElement>(
+      'button[aria-label="工作台"]',
+    )!;
     expect(proofreading_button.querySelector(".app-badge")).toBeNull();
+    expect(workbench_button.querySelector(".app-badge")).toBeNull();
 
     // 收到工程统计后显示完成率，不单独进入焦点顺序，点击胶囊仍导航到校对页。
     const partial_stats: ProjectTranslationStats = {
@@ -214,6 +223,7 @@ describe("AppSidebar", () => {
     expect(badge).not.toBeNull();
     expect(badge.textContent).toBe("36.00%");
     expect(badge.hasAttribute("tabindex")).toBe(false);
+    expect(workbench_button.querySelector(".app-badge")).toBeNull();
 
     await act(async () => {
       badge.dispatchEvent(
