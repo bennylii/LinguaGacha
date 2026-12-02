@@ -212,6 +212,7 @@ const AgentRound = memo(function AgentRound(props: AgentRoundProps): ReactNode {
     <>
       <AgentMessageFrame
         role="user"
+        round_id={props.roundId}
         round_header
         actions={
           ended && user_editor === null ? (
@@ -363,6 +364,7 @@ const AgentRoundItem = memo(function AgentRoundItem(
 /** 消息容器统一拥有角色对齐与操作归属，工具和轮次状态不进入该结构。 */
 function AgentMessageFrame(props: {
   role: "user" | "assistant";
+  round_id?: string | undefined;
   actions: ReactNode;
   children: ReactNode;
   round_header?: boolean; // 轮次头位于前插点之上，阅读锚点需要跳过它
@@ -370,6 +372,7 @@ function AgentMessageFrame(props: {
   return (
     <div
       className={`agent-message-frame agent-message-frame--${props.role}`}
+      data-agent-round-id={props.round_id}
       data-round-header={props.round_header === true ? "true" : undefined}
     >
       {props.children}
