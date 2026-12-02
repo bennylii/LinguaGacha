@@ -1,21 +1,34 @@
-export const ja_jp_skills_page = {
-  title: "スキル",
+export const ja_jp_knowledge_page = {
+  title: "ナレッジ",
   builtin: "内蔵スキル",
   user: "ユーザースキル",
+  knowledge: "プロジェクトナレッジ",
+  empty: {
+    user: "ユーザースキルはありません",
+  },
   readonly: "読み取り専用",
   personality_description: "アシスタントのキャラクター設定",
+  knowledge_description: "プロジェクトと一緒に保存される設定・取り決め・結論",
   install: {
     title: "インストールガイド",
     description: "スキルのリンクを AGENT に送り、「このスキルをインストールして」と伝えてください",
     placeholder: "[ここにスキルのリンクを入力]",
-    request: "このスキルをインストールしてください：{LINK}",
+    request: "このスキルをインストールしてください：{PLACEHOLDER}",
+  },
+  knowledge_create: {
+    title: "記録ガイド",
+    description:
+      "記録したい設定、約束事、結論を AGENT に伝えると、プロジェクトナレッジとして整理します",
+    placeholder: "[ここに記録したい内容を入力]",
+    request: "プロジェクトナレッジとして記録してください：{PLACEHOLDER}",
   },
   editor: {
     save_failed: "保存失敗",
     reset: "リセット",
     delete_skill_confirm: "スキルを削除しますか …?",
     reset_skill_confirm: "スキルをリセットしますか …?",
-    back: "スキル一覧に戻る",
+    reset_knowledge_confirm: "プロジェクトナレッジをリセットしますか …?",
+    back: "一覧に戻る",
     files: "ファイル",
     create_file: "ファイルを追加",
     create_directory: "フォルダーを追加",
@@ -28,9 +41,8 @@ export const ja_jp_skills_page = {
     discard: "変更を破棄して再読み込み",
     overwrite: "ファイルを上書き",
     conflict: "バージョンの競合",
-    invalid_name:
-      "名前は64文字以内の英小文字、数字、単一のハイフンを使用し、先頭と末尾は英数字にしてください …",
-    invalid_description: "1024文字以内の説明を1行で入力してください …",
+    invalid_name: "1〜64文字のスキル名を入力してください",
+    invalid_description: "スキルの説明を入力してください",
     unsupported: "UTF-8テキストではないか、2 MBを超えているため編集できません …",
   },
 } as const;

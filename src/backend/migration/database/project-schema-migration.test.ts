@@ -58,4 +58,16 @@ describe("run_project_schema_migration", () => {
       { path: "a.txt", sort_order: 1, file_type: "NONE" },
     ]);
   });
+
+  it("旧库缺少 knowledge 表时补建主键唯一约束并允许空记录", () => {
+    using db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
+
+    run_project_schema_migration(db);
+
+    expect(db.prepare("SELECT path, text FROM knowledge").all()).toEqual([]);
+    const insert = db.prepare("INSERT INTO knowledge (path, text) VALUES (?, ?)");
+    insert.run("project-knowledge.md", "# 工程知识");
+    expect(() => insert.run("project-knowledge.md", "重复")).toThrow("UNIQUE constraint failed");
+  });
 });

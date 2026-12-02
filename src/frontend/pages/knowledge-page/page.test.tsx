@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LocaleProvider } from "@frontend/app/locale/locale-provider";
 import { TooltipProvider } from "@frontend/shadcn/tooltip";
 import type { AgentSkillEntry, AgentSkillIdentity } from "@shared/agent-skills";
-import { SkillsPage } from "./page";
-import { zh_cn_skills_page } from "@shared/i18n/resources/zh-CN/skills-page";
+import { PROJECT_KNOWLEDGE_DOCUMENT } from "@shared/project-knowledge";
+import { KnowledgePage } from "./page";
+import { zh_cn_knowledge_page } from "@shared/i18n/resources/zh-CN/knowledge-page";
 
 const mocks = vi.hoisted(() => ({
   api: vi.fn(),
@@ -31,6 +32,11 @@ vi.mock("./skill-editor", () => ({
     <button onClick={on_back}>
       {skill.source}/{skill.name}
     </button>
+  ),
+}));
+vi.mock("./project-knowledge", () => ({
+  ProjectKnowledgeEditor: ({ on_back }: { on_back: () => void }) => (
+    <button onClick={on_back}>{PROJECT_KNOWLEDGE_DOCUMENT}</button>
   ),
 }));
 
@@ -73,7 +79,7 @@ describe("技能页面", () => {
       root.render(
         <LocaleProvider locale="zh-CN">
           <TooltipProvider>
-            <SkillsPage />
+            <KnowledgePage />
           </TooltipProvider>
         </LocaleProvider>,
       ),
@@ -89,25 +95,41 @@ describe("技能页面", () => {
         }),
     );
     await render();
-    expect(container.querySelector('.skills-page[aria-busy="true"]')).not.toBeNull();
+    expect(container.querySelector('.knowledge-page[aria-busy="true"]')).not.toBeNull();
     const personality = container.querySelector<HTMLButtonElement>(
-      '.skills-page__open[aria-label="personality"]',
+      '.document-list__open[aria-label="personality"]',
     )!;
     expect(personality.disabled).toBe(true);
-    const empty_text = container.textContent;
     await act(async () => resolve({ skills: [] }));
-    expect(container.textContent).toBe(empty_text);
-    expect(container.querySelector('.skills-page__open[aria-label="personality"]')).toBe(
+    expect(container.textContent).toContain(zh_cn_knowledge_page.empty.user);
+    expect(container.querySelector('.document-list__open[aria-label="personality"]')).toBe(
       personality,
     );
     expect(personality.disabled).toBe(false);
+  });
+
+  it("工程知识入口独立于技能读取并进入知识编辑器", async () => {
+    mocks.api.mockResolvedValue({ skills: [] });
+    await render();
+    const list = container.querySelector<HTMLElement>(".knowledge-page__list")!;
+    const entry = container.querySelector<HTMLButtonElement>(
+      `.document-list__open[aria-label="${PROJECT_KNOWLEDGE_DOCUMENT}"]`,
+    )!;
+    expect(entry.disabled).toBe(false);
+    await act(async () => entry.click());
+    expect(list.hidden).toBe(true);
+    const back = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent === PROJECT_KNOWLEDGE_DOCUMENT,
+    )!;
+    await act(async () => back.click());
+    expect(list.hidden).toBe(false);
   });
 
   it("安装帮助可取消，前往 Agent 时携带完整请求和占位选区", async () => {
     mocks.api.mockResolvedValue({ skills: [] });
     await render();
     const help = container.querySelector<HTMLButtonElement>(
-      `button[aria-label="${zh_cn_skills_page.install.title}"]`,
+      `button[aria-label="${zh_cn_knowledge_page.install.title}"]`,
     )!;
     await act(async () => help.click());
     /** 通过弹窗中的可见动作文字查找按钮。 */
@@ -122,7 +144,7 @@ describe("技能页面", () => {
     const request = mocks.navigate_to_agent.mock.calls[0]![0];
     expect(request.mode).toBe("replace");
     expect(request.text.slice(request.selection.from, request.selection.to)).toBe(
-      zh_cn_skills_page.install.placeholder,
+      zh_cn_knowledge_page.install.placeholder,
     );
   });
 
@@ -131,11 +153,12 @@ describe("技能页面", () => {
     mocks.api.mockResolvedValue({ skills: [skill("sample", "user")] });
     await render();
     const entry = container.querySelector<HTMLButtonElement>(
-      '.skills-page__open[aria-label="sample"]',
+      '.document-list__open[aria-label="sample"]',
     )!;
     expect(
-      entry.closest(".skills-page__card")?.querySelector<HTMLButtonElement>(".skills-page__handle")
-        ?.disabled,
+      entry
+        .closest(".document-list__row")
+        ?.querySelector<HTMLButtonElement>(".document-list__handle")?.disabled,
     ).toBe(true);
     expect(entry.disabled).toBe(false);
     for (const button of container.querySelectorAll<HTMLButtonElement>("button[aria-pressed]"))
@@ -147,13 +170,13 @@ describe("技能页面", () => {
     async (source) => {
       mocks.api.mockResolvedValue({ skills: [skill("sample", source)] });
       await render();
-      const list = container.querySelector<HTMLElement>(".skills-page__list")!;
+      const list = container.querySelector<HTMLElement>(".knowledge-page__list")!;
       const entry = container.querySelector<HTMLButtonElement>(
-        'button.skills-page__open[aria-label="sample"]',
+        'button.document-list__open[aria-label="sample"]',
       )!;
       const handle = entry
-        .closest(".skills-page__card")!
-        .querySelector<HTMLButtonElement>(".skills-page__handle")!;
+        .closest(".document-list__row")!
+        .querySelector<HTMLButtonElement>(".document-list__handle")!;
       await act(async () => handle.click());
       expect(list.hidden).toBe(false);
       await act(async () => entry.click());
@@ -194,30 +217,32 @@ describe("技能页面", () => {
       },
     );
     await render();
-    const cards = [...container.querySelectorAll<HTMLElement>(".skills-page__card")].filter(
+    const cards = [...container.querySelectorAll<HTMLElement>(".document-list__row")].filter(
       (card) =>
         card.querySelector(
-          '.skills-page__open[aria-label="custom"], .skills-page__open[aria-label="another"]',
+          '.document-list__open[aria-label="custom"], .document-list__open[aria-label="another"]',
         ),
     );
-    expect(cards[0]?.querySelector<HTMLButtonElement>(".skills-page__handle")?.disabled).toBe(true);
-    expect(cards[1]?.querySelector<HTMLButtonElement>(".skills-page__handle")?.disabled).toBe(
+    expect(cards[0]?.querySelector<HTMLButtonElement>(".document-list__handle")?.disabled).toBe(
+      true,
+    );
+    expect(cards[1]?.querySelector<HTMLButtonElement>(".document-list__handle")?.disabled).toBe(
       false,
     );
-    expect(cards[2]?.querySelector<HTMLButtonElement>(".skills-page__handle")?.disabled).toBe(
+    expect(cards[2]?.querySelector<HTMLButtonElement>(".document-list__handle")?.disabled).toBe(
       false,
     );
     const builtin_toggle = cards[0]?.querySelector(
-      '.skills-page__actions button[aria-pressed="false"]',
+      '.document-list__actions button[aria-pressed="false"]',
     );
     const toggle = cards[1]?.querySelector<HTMLButtonElement>(
-      '.skills-page__actions button[aria-pressed="false"]',
+      '.document-list__actions button[aria-pressed="false"]',
     );
     hold_read = true;
     mocks.settings = {};
     await render();
     await act(async () => toggle?.click());
-    expect(container.querySelector<HTMLElement>(".skills-page__list")?.hidden).toBe(false);
+    expect(container.querySelector<HTMLElement>(".knowledge-page__list")?.hidden).toBe(false);
     expect(mocks.api).toHaveBeenCalledWith("/api/skills/enabled", {
       source: "user",
       name: "custom",
@@ -238,7 +263,7 @@ describe("技能页面", () => {
     });
     await render();
     const toggle = container.querySelector<HTMLButtonElement>(
-      '.skills-page__actions button[aria-pressed="false"]',
+      '.document-list__actions button[aria-pressed="false"]',
     );
     await act(async () => toggle?.click());
     expect(toggle?.getAttribute("aria-pressed")).toBe("false");

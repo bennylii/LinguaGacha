@@ -390,6 +390,11 @@ export class ProjectDatabase {
   ): Promise<ReturnType<ProjectDatabaseAccess["get_all_meta"]>> {
     return this.read(args[0], (reader) => reader.get_all_meta(...args));
   }
+  public read_knowledge(
+    ...args: Parameters<ProjectDatabaseAccess["read_knowledge"]>
+  ): Promise<ReturnType<ProjectDatabaseAccess["read_knowledge"]>> {
+    return this.read(args[0], (reader) => reader.read_knowledge(...args));
+  }
   public read_pdf_document(
     ...args: Parameters<ProjectDatabaseAccess["read_pdf_document"]>
   ): Promise<ReturnType<ProjectDatabaseAccess["read_pdf_document"]>> {

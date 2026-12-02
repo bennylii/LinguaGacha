@@ -33,7 +33,7 @@ export function SkillEntryNameDialog(props: Props): JSX.Element {
   return (
     <AppPageDialog
       open
-      title={t(`skills_page.editor.${props.operation}`)}
+      title={t(`knowledge_page.editor.${props.operation}`)}
       size="sm"
       submitting={props.busy}
       onClose={props.on_close}
@@ -46,8 +46,8 @@ export function SkillEntryNameDialog(props: Props): JSX.Element {
     >
       <Input
         autoFocus
-        aria-label={t(`skills_page.editor.${props.operation}`)}
-        placeholder={t(`skills_page.editor.${props.operation}`)}
+        aria-label={t(`knowledge_page.editor.${props.operation}`)}
+        placeholder={t(`knowledge_page.editor.${props.operation}`)}
         value={name}
         disabled={disabled}
         onFocus={(event) => event.target.select()}

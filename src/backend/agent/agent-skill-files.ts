@@ -1,3 +1,4 @@
+import { AGENT_DOCUMENT_MAX_BYTES } from "../../shared/agent";
 import { AGENT_SKILL_MAIN_FILE, AGENT_SKILL_UI_FILE } from "../../shared/agent-skills";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -9,10 +10,8 @@ import type {
   AgentSkillIdentity,
 } from "../../shared/agent-skills";
 import { AppError } from "../../shared/error";
+import { validate_file_name } from "../../shared/utils/file-name";
 import { read_agent_skill_document } from "./agent-skill-document";
-
-const MAX_TEXT_BYTES = 2 * 1024 * 1024;
-const RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
 /** 相对路径协议及内部文件保护对所有文件操作一致。 */
 function skill_path_parts(relative: string): string[] {
@@ -38,15 +37,7 @@ function skill_path_parts(relative: string): string[] {
 
 /** 新名称使用可跨平台管理的文件名；已有条目按磁盘事实定位。 */
 export function validate_skill_entry_name(name: string): void {
-  if (
-    !name ||
-    /[\\/:<>"|?*]/.test(name) ||
-    [...name].some((char) => char.charCodeAt(0) < 32) ||
-    /[. ]$/.test(name) ||
-    RESERVED_NAME.test(name)
-  ) {
-    throw new AppError("request.validation_failed");
-  }
+  validate_file_name(name);
 }
 
 /** root 已由服务定位为真实技能包目录；包内链接与文件树采用相同的不跟随规则。 */
@@ -110,7 +101,7 @@ export function read_skill_file(
   const target = skill_existing_path(root, relative);
   const stat = fs.stat(target);
   if (!stat.isFile()) throw new AppError("request.validation_failed");
-  if (stat.size > MAX_TEXT_BYTES)
+  if (stat.size > AGENT_DOCUMENT_MAX_BYTES)
     return { skill, path: relative, size: stat.size, revision: "", text: null };
   const bytes = fs.read_file(target);
   let text: string | null = null;
@@ -134,7 +125,8 @@ export function read_skill_file(
 
 /** 编辑大小限制归技能接口，原子替换与失败清理由文件系统门面负责。 */
 export function write_skill_file(target: string, text: string): void {
-  if (Buffer.byteLength(text) > MAX_TEXT_BYTES) throw new AppError("request.validation_failed");
+  if (Buffer.byteLength(text) > AGENT_DOCUMENT_MAX_BYTES)
+    throw new AppError("request.validation_failed");
   fs.write_file_atomic(target, text);
 }
 

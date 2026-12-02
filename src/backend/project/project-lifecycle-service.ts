@@ -1,4 +1,6 @@
+import { resolve_app_locale } from "../../domain/app-language";
 import { GameDirectoryOperations } from "../file/shared/game/game-directory-operations";
+import { project_knowledge_template, record_source_paths } from "./project-knowledge";
 import { read_godot_pack_orders } from "../file/godot/source";
 import type { GamePrepareExecution } from "../file/shared/game/prepare-worker";
 import { normalize_batch_translation_progress } from "../../domain/batch-translation";
@@ -376,10 +378,8 @@ export class ProjectLifecycleService {
         this.native_fs.to_identity_path(previous.projectPath) !==
           this.native_fs.to_identity_path(project_path)
       ) {
-        return await this.finish_project_close(
-          previous.projectPath,
-          publish,
-          () => this.restore_after_publish_failure(previous.projectPath),
+        return await this.finish_project_close(previous.projectPath, publish, () =>
+          this.restore_after_publish_failure(previous.projectPath),
         );
       }
       return await publish();
@@ -522,6 +522,14 @@ export class ProjectLifecycleService {
                 );
               }
             }
+            const locale = resolve_app_locale(this.app_setting_service.read_app_language());
+            // 仅记录用户选择的本机来源路径，远端下载临时路径不写入工程知识。
+            writer.set_knowledge(
+              project_path,
+              record_source_paths(null, { paths: local_source_paths, locale }) ??
+                project_knowledge_template(locale),
+            );
+            writer.bump_section_revisions(project_path, ["knowledge"]);
             // 预过滤条目已分配身份并通过校验，写库只转换持久字段，提交后缓存可复用同一事实。
             snapshot = new ProjectDataReader(writer).read_snapshot(project_path);
             // 新建预过滤已按同文件规则完成全量协调，记录可复用该事实的 revision。

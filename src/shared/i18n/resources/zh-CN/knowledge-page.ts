@@ -1,21 +1,33 @@
-export const zh_cn_skills_page = {
-  title: "技能",
+export const zh_cn_knowledge_page = {
+  title: "知识",
   builtin: "内置技能",
   user: "用户技能",
+  knowledge: "工程知识",
+  empty: {
+    user: "暂无用户技能",
+  },
   readonly: "只读",
   personality_description: "智能助手的角色设定",
+  knowledge_description: "随工程保存的设定、约定与结论",
   install: {
     title: "安装指南",
     description: "将技能链接发送给 AGENT，并告诉它「请帮我安装这个技能」",
     placeholder: "[在这里输入技能链接]",
-    request: "请帮我安装这个技能：{LINK}",
+    request: "请帮我安装这个技能：{PLACEHOLDER}",
+  },
+  knowledge_create: {
+    title: "记录指南",
+    description: "告诉 AGENT 要记录的设定、约定或结论，它会整理成工程知识",
+    placeholder: "[在这里描述要记录的内容]",
+    request: "请帮我记录一条工程知识：{PLACEHOLDER}",
   },
   editor: {
     save_failed: "保存失败",
     reset: "重置",
     delete_skill_confirm: "是否确认删除技能 …?",
     reset_skill_confirm: "是否确认重置技能 …?",
-    back: "返回技能列表",
+    reset_knowledge_confirm: "是否确认重置工程知识 …?",
+    back: "返回列表",
     files: "文件",
     create_file: "新增文件",
     create_directory: "新增文件夹",
@@ -28,8 +40,8 @@ export const zh_cn_skills_page = {
     discard: "放弃修改并重新加载",
     overwrite: "覆盖磁盘内容",
     conflict: "版本冲突",
-    invalid_name: "名称限 64 个小写字母、数字和单个连接字符，首尾须为字母或数字 …",
-    invalid_description: "请填写不超过 1024 个字符的单行描述 …",
+    invalid_name: "请填写 1–64 个字符的技能名称",
+    invalid_description: "请填写技能描述",
     unsupported: "此文件不是 UTF-8 文本或超过 2 MB，暂不支持文本编辑 …",
   },
 } as const;

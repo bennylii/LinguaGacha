@@ -14,6 +14,7 @@ import {
   create_empty_agent_workspace_intent_batch,
   type AgentWorkspaceIntentBatch,
   type AgentWorkspaceItemUpdateIntent,
+  type AgentWorkspaceKnowledgeUpdateIntent,
   type AgentWorkspacePromptUpdateIntent,
   type AgentWorkspaceQualityCreateIntent,
   type AgentWorkspaceQualityDeleteIntent,
@@ -22,6 +23,7 @@ import {
 } from "../../project/agent-workspace-write";
 
 import {
+  AGENT_WORKSPACE_KNOWLEDGE_UPDATE_SCHEMA,
   AGENT_WORKSPACE_ITEM_UPDATE_SCHEMA,
   AGENT_WORKSPACE_PROMPT_UPDATE_SCHEMA,
   AGENT_WORKSPACE_QUALITY_SCHEMAS,
@@ -101,7 +103,19 @@ export async function prepare_agent_workspace_changes(args: {
     }
     quality[kind] = { creates, updates, deletes };
   }
-  return { batch: { items, prompts, quality, pages }, rejected };
+  const knowledge: AgentWorkspaceKnowledgeUpdateIntent[] = [];
+  for (const row of await read_change_rows(
+    args.nativeFs,
+    path.join(args.workspacePath, AGENT_WORKSPACE_CHANGE_PATHS.knowledge.updates),
+  )) {
+    if (Check(AGENT_WORKSPACE_KNOWLEDGE_UPDATE_SCHEMA, row.value))
+      knowledge.push({ ...row.value, line: row.line });
+    else
+      rejected.push(
+        invalid_change(AGENT_WORKSPACE_KNOWLEDGE_UPDATE_SCHEMA, row, "knowledge", "update"),
+      );
+  }
+  return { batch: { items, prompts, knowledge, quality, pages }, rejected };
 }
 
 /** Schema 负责记录结构，解析器只把合法记录转换为领域意图。 */

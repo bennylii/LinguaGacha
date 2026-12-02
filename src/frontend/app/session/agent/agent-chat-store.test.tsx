@@ -890,6 +890,7 @@ describe("AgentChatStore", () => {
         textPreserve: 0,
         preReplacement: 0,
         postReplacement: 0,
+        knowledge: 0,
         prompts: 0,
       },
     };
@@ -968,6 +969,7 @@ describe("AgentChatStore", () => {
           textPreserve: 0,
           preReplacement: 0,
           postReplacement: 0,
+          knowledge: 0,
           prompts: 0,
         },
       } satisfies AgentPendingDecision,
@@ -1088,6 +1090,7 @@ describe("AgentChatStore", () => {
         textPreserve: 0,
         preReplacement: 0,
         postReplacement: 0,
+        knowledge: 0,
         prompts: 0,
       },
     };
@@ -1124,13 +1127,31 @@ describe("AgentChatStore", () => {
           id: "question-1",
           question: {
             prompt: "选择范围",
-            options: [{ id: "only", label: "唯一选项" }],
+            options: [],
           },
         },
       });
     });
 
     expect(latest.pendingDecision).toEqual(pending);
+  });
+
+  it("单选项问题决策正常受理并保留选项内容", async () => {
+    const single_option: AgentPendingDecision = {
+      kind: "question",
+      id: "question-single",
+      question: {
+        prompt: "是否按默认方案继续？",
+        options: [{ id: "continue", label: "继续执行" }],
+      },
+    };
+    desktop_api_mocks.api_get.mockResolvedValue(agent_snapshot({ pendingDecision: single_option }));
+    let latest!: ReturnType<typeof useAgentChat>;
+    await render_probe(() => {
+      latest = useAgentChat();
+    });
+    await wait_for(() => expect(latest.transport).toBe("ready"));
+    expect(latest.pendingDecision).toEqual(single_option);
   });
 
   it("携带消息 continue 通过唯一入口受理并清空草稿", async () => {

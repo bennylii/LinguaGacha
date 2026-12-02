@@ -102,21 +102,21 @@ describe("App 项目导航状态", () => {
     { project_loaded: true, project_session_status: "warming", disabled: true },
     { project_loaded: true, project_session_status: "ready", disabled: false },
   ] as const)(
-    "技能入口在 loaded=$project_loaded、session=$project_session_status 时遵循工程就绪状态",
+    "知识入口在 loaded=$project_loaded、session=$project_session_status 时遵循工程就绪状态",
     ({ project_loaded, project_session_status, disabled }) => {
       expect(
-        resolve_disabled_route_ids({ project_loaded, project_session_status }).has("skills"),
+        resolve_disabled_route_ids({ project_loaded, project_session_status }).has("knowledge"),
       ).toBe(disabled);
       expect(
         resolve_route_selection({
-          route_id: "skills",
+          route_id: "knowledge",
           project_loaded,
           project_session_status,
           pending_target_route: null,
         }),
       ).toEqual({
-        selected_route: disabled ? "project-home" : "skills",
-        pending_target_route: disabled ? "skills" : null,
+        selected_route: disabled ? "project-home" : "knowledge",
+        pending_target_route: disabled ? "knowledge" : null,
       });
     },
   );

@@ -1096,6 +1096,7 @@ describe("AgentConversation", () => {
         textPreserve: 0,
         preReplacement: 0,
         postReplacement: 0,
+        knowledge: 0,
         prompts: 0,
       },
     };
@@ -1182,7 +1183,13 @@ describe("AgentConversation", () => {
     const compactContext = vi.fn(async () => undefined);
     const entries: AgentEntry[] = [
       user_entry("user", "检查", "success", 0, 1_000),
-      { kind: "context_compaction", createdAt: null, id: "compact", roundId: "user", status: "error" },
+      {
+        kind: "context_compaction",
+        createdAt: null,
+        id: "compact",
+        roundId: "user",
+        status: "error",
+      },
     ];
     const options = {
       entries,

@@ -97,6 +97,7 @@ export const ja_jp_agent_page = {
       text_preserve: "テキスト保護ルール {count} 件",
       pre_replacement: "翻訳前置換ルール {count} 件",
       post_replacement: "翻訳後置換ルール {count} 件",
+      knowledge: "プロジェクトナレッジ {count} 件",
       prompts: "カスタムプロンプト {count} 件",
     },
     reject: "拒否",

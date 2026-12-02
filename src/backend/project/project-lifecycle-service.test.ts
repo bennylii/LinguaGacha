@@ -289,6 +289,33 @@ describe("ProjectLifecycleService", () => {
       expect(await database.get_all_asset_records(project_path)).toMatchObject([
         { path: "remote.epub", file_type: "EPUB" },
       ]);
+      // 远端下载的临时路径不写入工程知识，仅保留模板结构。
+      const knowledge = await database.read_knowledge(project_path);
+      expect(knowledge).not.toBeNull();
+      expect(knowledge).not.toContain(source);
+    } finally {
+      await database.close();
+    }
+  });
+
+  it("新建本机来源工程时将用户选择的路径写入工程知识并去重", async () => {
+    const root = create_temp_dir();
+    const first = write_file(path.join(root, "ch1.txt"), "原文一");
+    const second = write_file(path.join(root, "ch2.txt"), "原文二");
+    const database = new ProjectDatabase("1.0.0");
+    const service = create_service({ database });
+    try {
+      const project_path = path.join(root, "local.lg");
+      await service.create_project_commit({
+        path: project_path,
+        source_paths: [first, second, first],
+      });
+      const knowledge = await database.read_knowledge(project_path);
+      expect(knowledge).toContain(`- ${first}\n`);
+      expect(knowledge).toContain(`- ${second}\n`);
+      expect(
+        knowledge?.match(new RegExp(first.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g")),
+      ).toHaveLength(1);
     } finally {
       await database.close();
     }
@@ -2204,6 +2231,8 @@ describe("ProjectLifecycleService", () => {
         initialize?.(),
       ),
       set_meta: vi.fn(),
+      set_knowledge: vi.fn(),
+      bump_section_revisions: vi.fn(),
       set_rules: vi.fn(),
       set_rule_text: vi.fn(),
       add_asset: vi.fn(),
@@ -2232,6 +2261,7 @@ describe("ProjectLifecycleService", () => {
   // 设置服务 fake 合并项目默认值，确保 create-commit 用例只声明场景差异。
   function create_setting_service(config: MutableJsonRecord) {
     return {
+      read_app_language: vi.fn(() => config["app_language"] ?? "ZH"),
       read_setting: vi.fn(() => ({
         app_language: "ZH",
         mtool_optimizer_enable: true,

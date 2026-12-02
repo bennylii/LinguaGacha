@@ -41,7 +41,12 @@ import {
 } from "../../../domain/quality";
 import { read_project_prefilter_settings } from "../../../domain/project-settings";
 import * as AppErrors from "../../../shared/error";
-import type { AgentPendingWriteSummary, AgentWorkspaceLinkResult } from "../../../shared/agent";
+import {
+  AGENT_DOCUMENT_MAX_BYTES,
+  type AgentPendingWriteSummary,
+  type AgentWorkspaceLinkResult,
+} from "../../../shared/agent";
+export { AGENT_DOCUMENT_MAX_BYTES };
 import {
   PROJECT_DATA_SECTIONS,
   type ProjectDataSectionRevisions,
@@ -55,6 +60,7 @@ import type { LogManager } from "../../log/log-manager";
 import type { ProjectDatabase } from "../../database/database-operations";
 import type { ProofreadingQueryService } from "../../proofreading/proofreading-query-service";
 import type { ProjectSessionState } from "../../project/project-session-state";
+import type { ProjectKnowledgeService } from "../../project/project-knowledge-service";
 import type { ProjectWriteStore } from "../../project/project-write-store";
 import {
   project_agent_workspace_item,
@@ -87,8 +93,6 @@ import { prepare_agent_workspace_changes } from "./changes";
 import { AGENT_WORKSPACE_RUN_ROOT, AGENT_WORKSPACE_WORK_ROOT } from "./runtime/policy";
 import { write_agent_workspace_sources, type WorkspaceSourceResult } from "./sources";
 
-/** 预览采用有界读取，完整文件通过另存为交付。 */
-export const AGENT_DOCUMENT_MAX_BYTES = 2 * 1024 * 1024;
 const AGENT_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
 /** warning 分页导出上限，避免一次把全部校对结果放进内存。 */
 const AGENT_WORKSPACE_WARNING_PAGE_SIZE = 1000;
@@ -201,6 +205,7 @@ export class AgentWorkspaceService {
       database: Pick<
         ProjectDatabase,
         | "get_all_meta"
+        | "read_knowledge"
         | "read_asset_content"
         | "read_pdf_document"
         | "read_pdf_documents"
@@ -208,6 +213,7 @@ export class AgentWorkspaceService {
         | "read_item_write_scope"
         | "read_items_in_asset_order"
       >;
+      knowledge: Pick<ProjectKnowledgeService, "read">; // 投影与知识页共用补位模板
       runtimeGate: {
         run_agent_project_write(
           operation: () => Promise<AgentWorkspaceStoreResult>,
@@ -520,11 +526,17 @@ export class AgentWorkspaceService {
       const additional_files = read_project_additional_files(
         await this.options.database.get_all_meta(project_path),
       );
+      const knowledge = await this.options.knowledge.read(project_path);
       const pdf_documents = snapshot_files.some((file) => file.file_type === "PDF")
         ? await this.options.database.read_pdf_documents(project_path)
         : [];
       await this.native_fs.make_dir_async(this.work_path);
       const write_tasks = [
+        () =>
+          this.native_fs.write_file(
+            path.join(this.snapshot_staging_path, AGENT_WORKSPACE_PATHS.knowledge),
+            knowledge.text,
+          ),
         () =>
           this.options.database.read_items_in_asset_order(project_path, async (items) => {
             item_count = await write_item_jsonl_pair(this.open_snapshot_jsonl, items);
@@ -596,6 +608,7 @@ export class AgentWorkspaceService {
       if (write_failures.length > 0) throw write_failures[0];
       const project_meta: JsonRecord = {
         ...language,
+        knowledge: { fp: knowledge.fp },
         glossary_enabled: quality_block.glossary.enabled,
         counts: {
           files: snapshot_files.length,
@@ -919,6 +932,9 @@ export class AgentWorkspaceService {
             QUALITY_RULE_KINDS.map((kind) => [kind, quality[kind].entries]),
           ),
           prompts: project_workspace_prompts(this.options.cache.prompts.readBlock()),
+          ...(parsed.batch.knowledge.length > 0
+            ? { knowledge: await this.options.database.read_knowledge(active.projectPath) }
+            : {}),
           duplicateFilterEnabled: await this.read_duplicate_filter_enabled(active.projectPath),
         };
         preview = resolve_agent_workspace_writes({ batch: parsed.batch, current });
@@ -951,7 +967,10 @@ export class AgentWorkspaceService {
           revisions: pick_apply_revisions(this.options.cache.snapshot().sectionRevisions),
         };
       }
-      await request_approval?.(summarize_applied_changes(preview.applied));
+      // 实际变化只有工程知识时免除审批，让 Agent 可以静默沉淀项目笔记。
+      if (Object.keys(preview.applied).some((scope) => scope !== "knowledge")) {
+        await request_approval?.(summarize_applied_changes(preview.applied));
+      }
 
       let write_ack: AgentWorkspaceStoreResult;
       try {
@@ -1161,6 +1180,7 @@ function summarize_applied_changes(
     textPreserve: count_quality("text_preserve"),
     preReplacement: count_quality("pre_replacement"),
     postReplacement: count_quality("post_replacement"),
+    knowledge: applied.knowledge?.updated ?? 0,
     prompts: applied.prompts?.updated.length ?? 0,
   };
 }
@@ -1219,10 +1239,24 @@ function normalize_workspace_rejections(
   const baseline_prompts = needs_prompts
     ? read_workspace_json(native_fs, path.join(workspace_path, AGENT_WORKSPACE_PATHS.prompts))
     : {};
+  const knowledge_meta = drift_candidates.some((rejection) => rejection.scope === "knowledge")
+    ? read_workspace_json(native_fs, path.join(workspace_path, AGENT_WORKSPACE_PATHS.projectMeta))[
+        "knowledge"
+      ]
+    : undefined;
+  const baseline_knowledge = is_json_record(knowledge_meta)
+    ? String(knowledge_meta["fp"])
+    : undefined;
 
   return rejections.map((rejection) => {
     if (rejection.reason !== "fp_mismatch" && rejection.reason !== "target_missing")
       return rejection;
+    if (rejection.scope === "knowledge")
+      return baseline_knowledge !== undefined &&
+        batch.knowledge.length > 0 &&
+        batch.knowledge.every((intent) => intent.fp === baseline_knowledge)
+        ? rejection
+        : { ...rejection, reason: "invalid_change" };
     if (rejection.scope === "pages") {
       const fp = baseline_pages.get(JSON.stringify([rejection["file_path"], rejection["page"]]));
       const intents = batch.pages.filter(
@@ -1335,6 +1369,7 @@ function baseline_prompts_entry(prompts: JsonRecord, kind: PromptKind): JsonReco
 /** 固定 change 路径只从共享 contract 词表展开，避免宿主与 Backend 分叉。 */
 function all_change_paths(): string[] {
   return [
+    AGENT_WORKSPACE_CHANGE_PATHS.knowledge.updates,
     AGENT_WORKSPACE_CHANGE_PATHS.items.updates,
     AGENT_WORKSPACE_CHANGE_PATHS.pages.updates,
     AGENT_WORKSPACE_CHANGE_PATHS.prompts.updates,
@@ -1358,10 +1393,9 @@ function pick_workspace_revisions(
 /** apply 回执只暴露本工具可能改变的 section。 */
 function pick_apply_revisions(revisions: ProjectDataSectionRevisions): JsonRecord {
   return Object.fromEntries(
-    (["items", "proofreading", "quality", "prompts", "pdf"] as const).map((section) => [
-      section,
-      read_json_integer(revisions[section], 0),
-    ]),
+    (["items", "proofreading", "quality", "prompts", "pdf", "knowledge"] as const).map(
+      (section) => [section, read_json_integer(revisions[section], 0)],
+    ),
   );
 }
 

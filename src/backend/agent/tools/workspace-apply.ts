@@ -24,7 +24,7 @@ export function create_agent_workspace_apply_tool(options: {
   return define_agent_tool({
     name: "workspace_apply",
     description: [
-      "把工作区 `changes/` 中的变更清单提交到工程。被拒绝的记录列入 `rejected`，其余修改在同一事务中提交，事务失败时全部回滚。",
+      "把工作区 `changes/` 中的变更清单（条目、页面、提示词、质量规则和工程知识）提交到工程。先完成检查，再按审批模式请求审批，实际变化只有工程知识时不请求审批。被拒绝的记录列入 `rejected`，其余修改在同一事务中提交，事务失败时全部回滚。",
       "",
       "### 回执",
       "",

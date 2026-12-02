@@ -1,7 +1,9 @@
 import { QUALITY_RULE_KINDS, type QualityRuleKind } from "../../../domain/quality";
+import { PROJECT_KNOWLEDGE_DOCUMENT } from "../../../shared/project-knowledge";
 
 /** 工作区快照与模型契约共同使用的固定路径。 */
 export const AGENT_WORKSPACE_PATHS = Object.freeze({
+  knowledge: PROJECT_KNOWLEDGE_DOCUMENT,
   projectMeta: "project_meta.json",
   contract: "contract.json",
   reference: "reference",
@@ -15,6 +17,7 @@ export const AGENT_WORKSPACE_PATHS = Object.freeze({
 
 /** 快照替换只覆盖这些发布目标，sources、work 与 source_issues 保持独立生命周期。 */
 export const AGENT_WORKSPACE_SNAPSHOT_PATHS = Object.freeze([
+  AGENT_WORKSPACE_PATHS.knowledge,
   AGENT_WORKSPACE_PATHS.projectMeta,
   AGENT_WORKSPACE_PATHS.contract,
   AGENT_WORKSPACE_PATHS.reference,
@@ -66,6 +69,7 @@ export const AGENT_WORKSPACE_QUALITY_CHANGE_PATHS = Object.freeze(
 
 /** 模型可写的全部固定 change 路径；datasets 本身始终只读。 */
 export const AGENT_WORKSPACE_CHANGE_PATHS = Object.freeze({
+  knowledge: Object.freeze({ updates: "changes/knowledge/updates.jsonl" }),
   pages: Object.freeze({ updates: "changes/pages/updates.jsonl" }),
   items: Object.freeze({ updates: "changes/items/updates.jsonl" }),
   prompts: Object.freeze({ updates: "changes/prompts/updates.jsonl" }),

@@ -10,7 +10,7 @@ export type RouteId =
   | "workbench"
   | "function-settings"
   | "glossary"
-  | "skills"
+  | "knowledge"
   | "text-preserve"
   | "text-replacement"
   | "pre-translation-replacement"

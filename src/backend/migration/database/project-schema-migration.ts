@@ -68,6 +68,10 @@ function ensure_current_schema(db: DatabaseSync): void {
         type TEXT NOT NULL,
         data TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS knowledge (
+        path TEXT PRIMARY KEY,
+        text TEXT NOT NULL
+      );
       DROP INDEX IF EXISTS idx_assets_path;
       CREATE INDEX IF NOT EXISTS idx_rules_type ON rules(type);
   `);

@@ -1,3 +1,4 @@
+import { AGENT_DOCUMENT_MAX_BYTES } from "../../../shared/agent";
 import { Check } from "typebox/value";
 import {
   AGENT_WORKSPACE_PATHS,
@@ -13,6 +14,7 @@ import { Type, type Static, type TSchema } from "@earendil-works/pi-ai";
 import { PROMPT_KINDS } from "../../../domain/prompt";
 import { QUALITY_RULE_KINDS, type QualityRuleKind } from "../../../domain/quality";
 import {
+  AGENT_WORKSPACE_KNOWLEDGE_UPDATE_SCHEMA,
   AGENT_WORKSPACE_FP_SCHEMA,
   AGENT_WORKSPACE_PAGE_SCHEMA,
   AGENT_WORKSPACE_PAGE_UPDATE_SCHEMA,
@@ -80,8 +82,11 @@ const quality_notes = [
 ];
 /** 参考资料随工作区提供给模型，说明提交副作用和跨记录关系。 */
 const reference_notes: Readonly<Record<string, readonly string[]>> = {
+  knowledge: [
+    `\`fp\` 从 \`project_meta.json\` 的 \`knowledge\` 复制。\`text\` 是整篇最终正文，UTF-8 编码不超过 ${AGENT_DOCUMENT_MAX_BYTES / 1024 / 1024} MiB。`,
+  ],
   project_meta: [
-    "工程元数据描述当前快照的语言、完整数量和文件顺序。`glossary_enabled` 表示术语表是否参与翻译；向未启用的术语表写入条目不会自动启用它。",
+    `工程元数据描述当前快照的语言、完整数量、文件顺序和知识指纹。\`knowledge\` 是工程知识的指纹，正文位于 \`${AGENT_WORKSPACE_PATHS.knowledge}\`。\`glossary_enabled\` 表示术语表是否参与翻译；向未启用的术语表写入条目不会自动启用它。`,
   ],
   items: [
     "`warnings` 按 `item_id` 关联条目，保存快照加载时的校对证据。正文与姓名属于同一个条目。",
@@ -152,7 +157,7 @@ const definition = {
     project_meta: {
       path: AGENT_WORKSPACE_PATHS.projectMeta,
       format: "json" as const,
-      purpose: "工程语言、完整数量与文件顺序",
+      purpose: "工程语言、完整数量、文件顺序与知识指纹",
       schema: AGENT_WORKSPACE_PROJECT_META_SCHEMA,
       reference: reference_path("project_meta"),
     },
@@ -191,6 +196,14 @@ const definition = {
     ...quality_entry_datasets,
   },
   changes: {
+    knowledge: {
+      updates: {
+        path: AGENT_WORKSPACE_CHANGE_PATHS.knowledge.updates,
+        format: "jsonl" as const,
+        schema: AGENT_WORKSPACE_KNOWLEDGE_UPDATE_SCHEMA,
+        reference: reference_path("knowledge"),
+      },
+    },
     pages: {
       updates: {
         path: AGENT_WORKSPACE_CHANGE_PATHS.pages.updates,

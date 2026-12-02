@@ -375,6 +375,96 @@ describe("ApiGatewayServer", () => {
     await expect(gateway.stop()).resolves.toBeUndefined();
   });
 
+  it("工程知识 HTTP 路由覆盖未加载报错、模板读取、参数校验、保存、指纹冲突与置空重置", async () => {
+    const app_root = create_app_root();
+    const database = new ProjectDatabase("1.0.0");
+    const { gateway, backend_services } = create_gateway_fixture(app_root, database);
+    const { baseUrl } = await gateway.start();
+
+    const unloaded = await post_json(baseUrl, "/api/project/knowledge/read", {});
+    expect(unloaded.status).toBe(409);
+    await expect(unloaded.json()).resolves.toMatchObject({
+      ok: false,
+      error: { code: "project.not_loaded" },
+    });
+
+    const project_path = path.join(app_root, "knowledge-http.lg");
+    await database.create_project(project_path, "knowledge-http");
+    await backend_services.project.lifecycle.load_project({ path: project_path });
+
+    const initial_res = await post_json(baseUrl, "/api/project/knowledge/read", {});
+    expect(initial_res.status).toBe(200);
+    const initial_body = (await initial_res.json()) as {
+      ok: boolean;
+      data: { text: string; fp: string };
+    };
+    expect(initial_body.ok).toBe(true);
+    expect(initial_body.data.text).toContain("# ");
+    expect(initial_body.data.fp).toBeTruthy();
+
+    const invalid_res = await post_json(baseUrl, "/api/project/knowledge/save", {
+      text: 123,
+      fp: initial_body.data.fp,
+    });
+    expect(invalid_res.status).toBe(400);
+    await expect(invalid_res.json()).resolves.toMatchObject({
+      ok: false,
+      error: { code: "request.validation_failed" },
+    });
+
+    const custom_text = "# 工程知识\n\n- 称谓统一：主角称“前辈”\n";
+    const saved_res = await post_json(baseUrl, "/api/project/knowledge/save", {
+      text: custom_text,
+      fp: initial_body.data.fp,
+    });
+    expect(saved_res.status).toBe(200);
+    const saved_body = (await saved_res.json()) as {
+      ok: boolean;
+      data: {
+        accepted: boolean;
+        document: { text: string; fp: string };
+        changes: Array<{ updatedSections: string[]; sectionRevisions: { knowledge: number } }>;
+      };
+    };
+    expect(saved_body.ok).toBe(true);
+    expect(saved_body.data.accepted).toBe(true);
+    expect(saved_body.data.document.text).toBe(custom_text);
+    expect(saved_body.data.document.fp).not.toBe(initial_body.data.fp);
+    expect(saved_body.data.changes[0]?.updatedSections).toEqual(["knowledge"]);
+    expect(saved_body.data.changes[0]?.sectionRevisions.knowledge).toBe(1);
+
+    const conflict_res = await post_json(baseUrl, "/api/project/knowledge/save", {
+      text: "stale",
+      fp: initial_body.data.fp,
+    });
+    expect(conflict_res.status).toBe(409);
+    await expect(conflict_res.json()).resolves.toMatchObject({
+      ok: false,
+      error: { code: "data.revision_conflict" },
+    });
+
+    const reset_res = await post_json(baseUrl, "/api/project/knowledge/save", {
+      text: null,
+      fp: saved_body.data.document.fp,
+    });
+    expect(reset_res.status).toBe(200);
+    const reset_body = (await reset_res.json()) as {
+      ok: boolean;
+      data: {
+        accepted: boolean;
+        document: { text: string; fp: string };
+        changes: Array<{ updatedSections: string[]; sectionRevisions: { knowledge: number } }>;
+      };
+    };
+    expect(reset_body.data.accepted).toBe(true);
+    expect(reset_body.data.document).toEqual(initial_body.data);
+    expect(reset_body.data.changes[0]?.sectionRevisions.knowledge).toBe(2);
+
+    const reread_res = await post_json(baseUrl, "/api/project/knowledge/read", {});
+    expect(reread_res.status).toBe(200);
+    await expect(reread_res.json()).resolves.toEqual({ ok: true, data: initial_body.data });
+  });
+
   /** 为生命周期测试创建可自动释放的网关。 */
   function create_gateway(): ApiGatewayServer {
     return create_gateway_fixture(create_app_root(), new ProjectDatabase("1.0.0")).gateway;

@@ -1,3 +1,5 @@
+import { resolve_app_locale } from "../../domain/app-language";
+import type { AppSettingService } from "../app/app-setting-service";
 import { read_project_additional_files } from "./project-additional-files";
 import { GameDirectoryOperations } from "../file/shared/game/game-directory-operations";
 import type { GodotPackOrder } from "../../shared/godot";
@@ -164,6 +166,7 @@ export class ProjectContentService {
     native_fs: NativeFs = default_native_fs,
     log_manager: Pick<LogManager, "warning"> | null = null,
     private readonly game_prepare_execution?: GamePrepareExecution,
+    private readonly app_setting_service?: Pick<AppSettingService, "read_app_language">,
   ) {
     this.database = database;
     this.runtime_gate = runtime_gate;
@@ -267,12 +270,21 @@ export class ProjectContentService {
   }
 
   /** 导入核心：HTTP 入口与 Agent 工具共用同一条解析、预过滤与事务路径。 */
+  /** 请求只携带用户选择的入口，不能从展开的资产路径反推。 */
+  private read_source_paths(value: JsonValue | undefined): string[] {
+    if (value === undefined) return [];
+    if (!Array.isArray(value) || value.some((item) => typeof item !== "string"))
+      throw new AppErrors.AppError("request.validation_failed");
+    return (value as string[]).map((item) => item.trim()).filter(Boolean);
+  }
+
   private async import_files_in_write(
     project_path: string,
     request: JsonRecord,
     signal: AbortSignal,
   ): Promise<ProjectWriteResult> {
     this.assert_no_legacy_fields(request, PROJECT_DERIVED_FIELDS);
+    const source_paths = this.read_source_paths(request["source_paths"]);
     const conflict_action = this.normalize_import_conflict_action(request["conflict_action"]);
     const file_commands = this.normalize_import_file_commands(request["files"]);
     if (file_commands.length === 0) {
@@ -462,6 +474,14 @@ export class ProjectContentService {
           assetWrites: asset_writes,
           items: build_project_item_persistent_records(write_output.items),
           meta: this.build_prefilter_reset_meta(settings, write_output),
+          ...(source_paths.length > 0
+            ? {
+                sourceRecord: {
+                  paths: source_paths,
+                  locale: resolve_app_locale(this.app_setting_service?.read_app_language()),
+                },
+              }
+            : {}),
         })
         .catch((error: unknown) => {
           throw source_operation_error(

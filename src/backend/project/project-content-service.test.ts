@@ -3213,4 +3213,42 @@ describe("ProjectContentService", () => {
       await database.close();
     }
   });
+
+  it("导入本机文件携带 source_paths 时增量追加到工程知识且跳过重复路径", async () => {
+    const { database, service, lg_path } = await create_service();
+    const first = project_path("ch1.txt");
+    const second = project_path("ch2.txt");
+    fs.writeFileSync(first, "第一行", "utf-8");
+    fs.writeFileSync(second, "第二行", "utf-8");
+    try {
+      const revisions = async () => {
+        const meta = await database.get_all_meta(lg_path);
+        return {
+          files: get_section_revision(meta, "files"),
+          items: get_section_revision(meta, "items"),
+        };
+      };
+      const first_preview = await service.preview_import_files({ source_paths: [first] });
+      await service.import_files({
+        files: first_preview.files!,
+        source_paths: [first],
+        conflict_action: "replace",
+        expected_section_revisions: await revisions(),
+      });
+      const knowledge_after_first = await database.read_knowledge(lg_path);
+      expect(knowledge_after_first).toContain(`- ${first}\n`);
+
+      const second_preview = await service.preview_import_files({ source_paths: [first, second] });
+      await service.import_files({
+        files: second_preview.files!,
+        source_paths: [first, second],
+        conflict_action: "replace",
+        expected_section_revisions: await revisions(),
+      });
+      const knowledge_after_second = await database.read_knowledge(lg_path);
+      expect(knowledge_after_second).toContain(`- ${first}\n- ${second}\n`);
+    } finally {
+      await database.close();
+    }
+  });
 });

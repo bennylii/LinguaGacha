@@ -34,6 +34,7 @@ import { PiModelCatalog } from "../llm/pi-model-catalog";
 import { ModelService } from "../model/model-service";
 import { ChatGPTAuthService } from "../auth/chatgpt-auth-service";
 import { ProjectContentService } from "../project/project-content-service";
+import { ProjectKnowledgeService } from "../project/project-knowledge-service";
 import { adapt_project_change } from "../project/project-write-event-adapter";
 import {
   ProjectDataReader,
@@ -119,6 +120,7 @@ export interface BackendProjectServices {
 
   summary: ProjectSummaryService;
   content: ProjectContentService;
+  knowledge: ProjectKnowledgeService;
   translationTransfer: ProjectTranslationTransferService;
 }
 
@@ -270,6 +272,7 @@ export class BackendServices {
       undefined,
       this.logManager,
       this.game_prepare_worker.run,
+      this.app_setting_service,
     );
     const novelia_client = new NoveliaClient(
       { fetch: options.noveliaFetch ?? globalThis.fetch },
@@ -417,6 +420,13 @@ export class BackendServices {
 
       summary: project_summary,
       content: project_content,
+      knowledge: new ProjectKnowledgeService(
+        options.database,
+        session_state,
+        write_store,
+        this.runtime_gate,
+        this.app_setting_service,
+      ),
       translationTransfer: new ProjectTranslationTransferService(
         options.database,
         this.runtime_gate,

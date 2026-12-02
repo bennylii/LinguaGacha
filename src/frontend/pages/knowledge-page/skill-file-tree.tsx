@@ -238,7 +238,7 @@ export function SkillFileTree(props: Props): JSX.Element {
                     <button
                       type="button"
                       className="skill-tree__action"
-                      aria-label={t(`skills_page.editor.${operation}`)}
+                      aria-label={t(`knowledge_page.editor.${operation}`)}
                       disabled={props.busy}
                       onClick={() => start(operation, entry)}
                     >
@@ -250,7 +250,7 @@ export function SkillFileTree(props: Props): JSX.Element {
                     </button>
                   }
                 />
-                <TooltipContent>{t(`skills_page.editor.${operation}`)}</TooltipContent>
+                <TooltipContent>{t(`knowledge_page.editor.${operation}`)}</TooltipContent>
               </Tooltip>
             ))}
           </div>
@@ -276,7 +276,7 @@ export function SkillFileTree(props: Props): JSX.Element {
   return (
     <>
       <div className="skill-tree__toolbar">
-        <span className="skill-tree__title">{t("skills_page.editor.files")}</span>
+        <span className="skill-tree__title">{t("knowledge_page.editor.files")}</span>
         {!props.readonly &&
           (["create_file", "create_directory"] as const).map((operation) => (
             <Tooltip key={operation}>
@@ -285,19 +285,19 @@ export function SkillFileTree(props: Props): JSX.Element {
                   variant="ghost"
                   size="icon-sm"
                   disabled={props.busy}
-                  aria-label={t(`skills_page.editor.${operation}`)}
+                  aria-label={t(`knowledge_page.editor.${operation}`)}
                   onClick={() => create(operation)}
                 >
                   {operation === "create_file" ? <FilePlus2 /> : <FolderPlus />}
                 </AppButton>
               </TooltipTrigger>
-              <TooltipContent>{t(`skills_page.editor.${operation}`)}</TooltipContent>
+              <TooltipContent>{t(`knowledge_page.editor.${operation}`)}</TooltipContent>
             </Tooltip>
           ))}
       </div>
       <nav
         className="skill-tree__scroll"
-        aria-label={t("skills_page.editor.files")}
+        aria-label={t("knowledge_page.editor.files")}
         onKeyDown={keyboard}
       >
         {row({ path: "", kind: "directory" })}
@@ -305,16 +305,16 @@ export function SkillFileTree(props: Props): JSX.Element {
       </nav>
       <AppActionDialog
         open={deleting !== null}
-        title={t("skills_page.editor.delete")}
+        title={t("knowledge_page.editor.delete")}
         description={t(
           deleting?.kind === "directory"
-            ? "skills_page.editor.delete_directory_confirm"
-            : "skills_page.editor.delete_file_confirm",
+            ? "knowledge_page.editor.delete_directory_confirm"
+            : "knowledge_page.editor.delete_file_confirm",
         )}
         submitting={props.busy}
         onClose={() => set_deleting(null)}
         primaryAction={{
-          label: t("skills_page.editor.delete"),
+          label: t("knowledge_page.editor.delete"),
           destructive: true,
           disabled: props.readonly,
           onSelect: async () => {

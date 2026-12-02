@@ -1,3 +1,7 @@
+import {
+  project_knowledge_fingerprint,
+  project_knowledge_text_too_large,
+} from "./project-knowledge";
 import type { PDFDocumentRecord, PDFPageRecord } from "../../shared/pdf";
 import {
   resolve_agent_workspace_page_updates,
@@ -46,10 +50,16 @@ export type AgentWorkspaceRejectionReason =
   | "dependency_conflict";
 
 export type AgentWorkspaceRejectedChange = JsonRecord & {
-  scope: "items" | "quality" | "prompts" | "pages";
+  scope: "items" | "quality" | "prompts" | "pages" | "knowledge";
   op: "create" | "update" | "delete";
   reason: AgentWorkspaceRejectionReason;
 };
+
+export type AgentWorkspaceKnowledgeUpdateIntent = Readonly<{
+  line: number;
+  fp: string;
+  text: string;
+}>;
 
 export type AgentWorkspaceItemUpdateIntent = Readonly<{
   line: number;
@@ -98,6 +108,7 @@ export type AgentWorkspaceIntentBatch = Readonly<{
   pages: readonly AgentWorkspacePageUpdateIntent[];
   items: readonly AgentWorkspaceItemUpdateIntent[];
   prompts: readonly AgentWorkspacePromptUpdateIntent[];
+  knowledge: readonly AgentWorkspaceKnowledgeUpdateIntent[];
   quality: Readonly<Record<QualityRuleKind, AgentWorkspaceQualityIntents>>;
 }>;
 
@@ -106,6 +117,7 @@ export type AgentWorkspaceCurrentFacts = Readonly<{
   items: readonly JsonRecord[]; // 本批目标及同组协调成员，供指纹校验与重复组协调
   quality: Partial<Record<QualityRuleKind, readonly JsonRecord[]>>; // 本批涉及的质量规则
   prompts: Partial<Record<PromptKind, string | null>>; // 本批涉及的提示词覆盖
+  knowledge?: string | null; // 已保存的工程知识正文，尚未保存时为 null
   duplicateFilterEnabled: boolean; // 项目持久设置中的重复过滤口径
 }>;
 
@@ -120,6 +132,7 @@ export type AgentWorkspaceAppliedSummary = Readonly<{
   items?: Readonly<{ updated: number }>;
   quality?: Partial<Record<QualityRuleKind, AgentWorkspaceQualitySummary>>;
   prompts?: Readonly<{ updated: PromptKind[] }>;
+  knowledge?: Readonly<{ updated: number }>;
 }>;
 
 export type AgentWorkspaceQualityWrite = Readonly<{
@@ -137,6 +150,7 @@ export type AgentWorkspaceWriteResolution = Readonly<{
   itemChanges: ProjectItemWriteChange[];
   qualityChanges: AgentWorkspaceQualityWrite[];
   promptChanges: AgentWorkspacePromptWrite[];
+  knowledgeChange: string | null;
   applied: AgentWorkspaceAppliedSummary;
   rejected: AgentWorkspaceRejectedChange[];
   candidates: AgentWorkspaceIntentBatch;
@@ -155,6 +169,7 @@ export function create_empty_agent_workspace_intent_batch(): AgentWorkspaceInten
     pages: [],
     items: [],
     prompts: [],
+    knowledge: [],
     quality: Object.fromEntries(
       QUALITY_RULE_KINDS.map((kind) => [kind, { creates: [], updates: [], deletes: [] }]),
     ) as unknown as Record<QualityRuleKind, AgentWorkspaceQualityIntents>,
@@ -270,6 +285,7 @@ export function resolve_agent_workspace_writes(args: {
     duplicate_filter_enabled: args.current.duplicateFilterEnabled,
   });
   const prompt_result = resolve_prompts(args.batch.prompts, args.current.prompts);
+  const knowledge_result = resolve_knowledge(args.batch.knowledge, args.current.knowledge ?? null);
   const quality_results = QUALITY_RULE_KINDS.map((kind) =>
     resolve_quality_kind({
       kind,
@@ -294,22 +310,26 @@ export function resolve_agent_workspace_writes(args: {
     itemChanges: item_changes,
     qualityChanges: quality_changes,
     promptChanges: prompt_result.changes,
+    knowledgeChange: knowledge_result.change,
     applied: {
       ...(pages.changes.length ? { pages: { updated: pages.changes.length } } : {}),
       ...(item_changes.length === 0 ? {} : { items: { updated: item_changes.length } }),
       ...(quality_changes.length === 0 ? {} : { quality: quality_summary }),
       ...(prompt_kinds.length === 0 ? {} : { prompts: { updated: prompt_kinds } }),
+      ...(knowledge_result.change === null ? {} : { knowledge: { updated: 1 } }),
     },
     rejected: [
       ...pages.rejected,
       ...item_result.rejected,
       ...quality_results.flatMap((result) => result.rejected),
       ...prompt_result.rejected,
+      ...knowledge_result.rejected,
     ],
     candidates: {
       pages: pages.candidates,
       items: item_result.candidates,
       prompts: prompt_result.candidates,
+      knowledge: knowledge_result.candidates,
       quality: Object.fromEntries(
         quality_results.map((result) => [result.kind, result.candidates]),
       ) as Record<QualityRuleKind, AgentWorkspaceQualityIntents>,
@@ -413,6 +433,40 @@ function resolve_items(
     });
   }
   return { changes, rejected, candidates };
+}
+
+/** 单篇工程知识的同值行去重，异值行按对象冲突处理。 */
+function resolve_knowledge(
+  intents: readonly AgentWorkspaceKnowledgeUpdateIntent[],
+  stored: string | null,
+): {
+  change: string | null;
+  rejected: AgentWorkspaceRejectedChange[];
+  candidates: AgentWorkspaceKnowledgeUpdateIntent[];
+} {
+  const first = intents[0];
+  if (first === undefined) return { change: null, rejected: [], candidates: [] };
+  const line = Math.min(...intents.map((intent) => intent.line));
+  const reject = (reason: AgentWorkspaceRejectionReason, message?: string) => ({
+    change: null,
+    rejected: [
+      {
+        scope: "knowledge" as const,
+        op: "update" as const,
+        line,
+        reason,
+        ...(message === undefined ? {} : { message }),
+      },
+    ],
+    candidates: [],
+  });
+  const fp = project_knowledge_fingerprint(stored);
+  if (intents.some((intent) => intent.fp !== fp)) return reject("fp_mismatch");
+  if (intents.some((intent) => intent.text !== first.text)) return reject("merge_conflict");
+  if (project_knowledge_text_too_large(first.text))
+    return reject("invalid_change", "knowledge_document_too_large");
+  if (first.text === stored) return { change: null, rejected: [], candidates: [] };
+  return { change: first.text, rejected: [], candidates: [{ line, fp, text: first.text }] };
 }
 
 /** 同 kind prompt 的同值行去重，异值行按对象冲突处理。 */

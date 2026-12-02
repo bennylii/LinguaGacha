@@ -171,9 +171,16 @@ export const AGENT_WORKSPACE_PROMPT_UPDATE_SCHEMA = Type.Object(
   { additionalProperties: false },
 );
 
-/** project_meta.json 提供语言、数量、文件顺序和附加原稿的处理归属。 */
+/** JSONL 校验字段结构，工程层再校验正文与指纹。 */
+export const AGENT_WORKSPACE_KNOWLEDGE_UPDATE_SCHEMA = Type.Object(
+  { fp: AGENT_WORKSPACE_FP_SCHEMA, text: Type.String() },
+  { additionalProperties: false },
+);
+
+/** project_meta.json 提供语言、数量、文件顺序、知识指纹和附加原稿的处理归属。 */
 export const AGENT_WORKSPACE_PROJECT_META_SCHEMA = Type.Object(
   {
+    knowledge: Type.Object({ fp: AGENT_WORKSPACE_FP_SCHEMA }, { additionalProperties: false }),
     additional_files: Type.Record(Type.String(), Type.Array(Type.String()), {
       description: "资产路径到附加原稿成员路径的映射，附加原稿不产生条目，按系统指令制作补丁",
     }),

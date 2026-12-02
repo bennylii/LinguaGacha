@@ -1,3 +1,4 @@
+import { useAutosaveDocument } from "./use-autosave-document";
 import { push_error_toast } from "@frontend/app/feedback/desktop-toast";
 import { read_error_message } from "@shared/error";
 import {
@@ -13,23 +14,8 @@ import { api_fetch, DesktopApiError } from "@frontend/app/desktop/desktop-api";
 import { useRuntimeSnapshot } from "@frontend/app/state/use-desktop-state";
 import { useI18n } from "@frontend/app/locale/locale-context";
 
-import {
-  SKILL_AUTOSAVE_DELAY_MS,
-  format_skill_editor_document,
-  read_skill_editor_document,
-} from "./skill-editor-document";
+import { format_skill_editor_document, read_skill_editor_document } from "./skill-editor-document";
 
-type EditorState = {
-  tree: AgentSkillTree | null;
-  file: AgentSkillFile | null;
-  draft: string;
-  reset_count: number; // 明确放弃修改时重建编辑器，清除旧撤销历史。
-  loading: boolean;
-  busy: boolean;
-  saving: boolean;
-  composing: boolean;
-  save_failure: "failed" | "conflict" | null; // 失败暂停自动保存，冲突决定可用的恢复操作。
-};
 /** 草稿和保存基线统一使用 LF，与编辑器的逻辑行表示一致。 */
 function file_draft(file: AgentSkillFile): string {
   return file.document
@@ -43,49 +29,33 @@ export function useSkillEditor(identity: AgentSkillIdentity) {
   const locked = useRuntimeSnapshot().owner === "agent";
   const environment = useRef({ locked, t }); // 异步回调读取当前占用与语言，语言切换保留草稿。
   environment.current = { locked, t };
-  const [state, set_state] = useState<EditorState>({
-    tree: null,
-    file: null,
-    draft: "",
-    reset_count: 0,
-    loading: true,
-    busy: false,
-    saving: false,
-    composing: false,
-    save_failure: null,
-  });
-  const current = useRef(state); // 异步回调读取最新输入，避免捕获旧渲染。
-  const mounted = useRef(false); // 卸载后停止向页面发布请求结果。
-  const write = useRef<Promise<boolean> | null>(null); // 保存和文件操作共同等待同一写入。
-  const operation = useRef<Promise<boolean> | null>(null); // 离页同时等待文件操作，错误留在当前工作面。
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null); // 离页和文件操作接管尚未触发的自动保存。
-  const reading = useRef<AbortController | null>(null); // 重试和 StrictMode 重挂载失效旧查询。
-  const deleting = useRef(false); // 删除接管草稿后，正在保存的循环只完成当前请求。
-  /** 同步刷新异步操作读取的状态和 React 展示。 */
-  const update = useCallback((patch: Partial<EditorState>) => {
-    current.current = { ...current.current, ...patch };
-    if (mounted.current) set_state(current.current);
-  }, []);
-  /** 文件操作或离页立即接管尚未触发的自动保存。 */
-  const cancel = useCallback(() => {
-    if (timer.current !== null) clearTimeout(timer.current);
-    timer.current = null;
-  }, []);
-  /** 错误反馈使用当前语言，并保留版本冲突的恢复入口。 */
-  const report = useCallback(
-    (error: unknown, context: "load_failed" | "save_failed" = "save_failed") => {
-      const text = environment.current.t;
-      if (context === "save_failed")
-        update({
-          save_failure:
-            error instanceof DesktopApiError && error.code === "data.revision_conflict"
-              ? "conflict"
-              : "failed",
-        });
-      push_error_toast(text(`app.feedback.${context}`), error);
+  const [tree, set_tree] = useState<AgentSkillTree | null>(null);
+  const current_tree = useRef(tree); // 重载失败后仍按最后成功的技能身份读取。
+  current_tree.current = tree;
+  const operation = useRef<Promise<boolean> | null>(null); // 离页与文件命令等待同一操作。
+  const reading = useRef<AbortController | null>(null); // 重载和卸载取消旧读取。
+  const deleting = useRef(false); // 删除接管草稿后暂停保存循环。
+  const autosave = useAutosaveDocument<AgentSkillFile>({
+    locked,
+    read_text: file_draft,
+    readonly: (file) => file.skill.source === "builtin",
+    paused: () => deleting.current,
+    can_save: (file, draft) =>
+      !file.document || !validate_agent_skill_document(read_skill_editor_document(draft)),
+    save: async (file, draft): Promise<AgentSkillFile> => {
+      const document = file.document ? read_skill_editor_document(draft) : undefined;
+      const saved = await api_fetch<AgentSkillFile>("/api/skills/file/save", {
+        ...file.skill,
+        path: file.path,
+        revision: file.revision,
+        ...(document ? { document } : { text: draft }),
+      });
+      if (mounted.current)
+        set_tree((previous) => (previous ? { ...previous, skill: saved.skill } : null));
+      return saved;
     },
-    [update],
-  );
+  });
+  const { state, current, mounted, write, update, cancel, report, flush, dirty } = autosave;
   /** 文件命令的失败通过通知反馈，不占用正文保存的恢复状态。 */
   const notify = useCallback((error: unknown) => {
     const text = environment.current.t;
@@ -99,7 +69,7 @@ export function useSkillEditor(identity: AgentSkillIdentity) {
     reading.current = controller;
     update({ loading: true });
     try {
-      const skill = current.current.file?.skill ?? current.current.tree?.skill ?? identity;
+      const skill = current.current.file?.skill ?? current_tree.current?.skill ?? identity;
       const tree = await api_fetch<AgentSkillTree>("/api/skills/tree", skill, controller.signal);
       const file = await api_fetch<AgentSkillFile>(
         "/api/skills/file/read",
@@ -109,92 +79,27 @@ export function useSkillEditor(identity: AgentSkillIdentity) {
         },
         controller.signal,
       );
-      if (mounted.current && !controller.signal.aborted)
-        update({ tree, file, draft: file_draft(file), loading: false });
+      if (mounted.current && !controller.signal.aborted) {
+        set_tree(tree);
+        update({ file, draft: file_draft(file), loading: false });
+      }
     } catch (error) {
       if (mounted.current && !controller.signal.aborted) {
         report(error, "load_failed");
         update({ loading: false });
       }
     }
-  }, [identity, report, update]);
+  }, [current, identity, mounted, report, update]);
   useEffect(() => {
-    mounted.current = true;
     void load();
     return () => {
-      mounted.current = false;
       reading.current?.abort();
-      cancel();
     };
-  }, [load, cancel]);
+  }, [load]);
 
-  /** 串行保存最新草稿，在途编辑继续提交直到成功基线追上输入。 */
-  const flush = useCallback(async (): Promise<boolean> => {
-    cancel();
-    if (write.current) return await write.current;
-    /** 每轮提交前重新检查组词和字段状态。 */
-    const run = async (): Promise<boolean> => {
-      update({ save_failure: null });
-      while (mounted.current) {
-        if (deleting.current) return true;
-        if (current.current.composing) return false;
-        const { file, draft } = current.current;
-        if (!file || file.skill.source === "builtin" || draft === file_draft(file)) return true;
-        if (environment.current.locked) return false;
-        const document = file.document ? read_skill_editor_document(draft) : undefined;
-        if (document && validate_agent_skill_document(document)) return false;
-        update({ saving: true });
-        try {
-          const saved = await api_fetch<AgentSkillFile>("/api/skills/file/save", {
-            ...file.skill,
-            path: file.path,
-            revision: file.revision,
-            ...(document ? { document } : { text: draft }),
-          });
-          if (!mounted.current) return false;
-          update({
-            file: saved,
-            ...(current.current.draft === draft ? { draft: file_draft(saved) } : {}),
-            tree: current.current.tree ? { ...current.current.tree, skill: saved.skill } : null,
-          });
-        } catch (error) {
-          if (mounted.current) report(error);
-          return false;
-        }
-      }
-      return false;
-    };
-    const pending = run();
-    write.current = pending;
-    try {
-      return await pending;
-    } finally {
-      write.current = null;
-      if (mounted.current) update({ saving: false });
-    }
-  }, [cancel, report, update]);
-
-  const dirty = state.file !== null && state.draft !== file_draft(state.file);
   const invalid = state.file?.document
     ? validate_agent_skill_document(read_skill_editor_document(state.draft))
     : null;
-  // 文件命令可能在同次 React 提交内结束，仍需按最新状态恢复被接管的保存计时。
-  useEffect(() => {
-    if (
-      !locked &&
-      dirty &&
-      !invalid &&
-      !state.composing &&
-      !state.busy &&
-      !state.loading &&
-      !state.saving &&
-      !state.save_failure
-    )
-      timer.current = setTimeout(() => {
-        void flush();
-      }, SKILL_AUTOSAVE_DELAY_MS);
-    return cancel;
-  }, [state, dirty, invalid, locked, cancel, flush]);
 
   /** 切换前保存当前草稿，成功读取后才替换编辑内容。 */
   async function open_file(relative: string): Promise<boolean> {
@@ -216,10 +121,11 @@ export function useSkillEditor(identity: AgentSkillIdentity) {
       tree = await api_fetch<AgentSkillTree>("/api/skills/tree", skill);
     } catch (error) {
       if (!(error instanceof DesktopApiError) || error.code !== "file.not_found") throw error;
-      update({ file: null, tree: null, draft: "", save_failure: null });
+      set_tree(null);
+      update({ file: null, draft: "", save_failure: null });
       return true;
     }
-    update({ tree });
+    set_tree(tree);
     const current_file = current.current.file;
     if (
       current_file &&
@@ -276,7 +182,7 @@ export function useSkillEditor(identity: AgentSkillIdentity) {
       }
       throw error;
     }
-    update({ tree });
+    set_tree(tree);
     const next_path =
       change.operation === "create_file"
         ? change.path
@@ -356,6 +262,7 @@ export function useSkillEditor(identity: AgentSkillIdentity) {
 
   return {
     ...state,
+    tree,
     dirty,
     locked,
     invalid,
@@ -371,7 +278,8 @@ export function useSkillEditor(identity: AgentSkillIdentity) {
           if (!file) return false;
           await api_fetch("/api/skills/delete", file.skill);
           // 删除成功后清除保存基线，离页和延迟回调都无法重新写入旧包。
-          update({ file: null, tree: null, draft: "", save_failure: null });
+          set_tree(null);
+          update({ file: null, draft: "", save_failure: null });
           return true;
         } catch (error) {
           const skill = current.current.file?.skill;
@@ -397,15 +305,7 @@ export function useSkillEditor(identity: AgentSkillIdentity) {
     change_file: (change: AgentSkillFileChange) =>
       run_operation(() => change_file(change), "file_operation"),
     recover: (overwrite = false) => run_operation(() => recover(overwrite), "load_failed"),
-    /** 输入更新草稿后清除上一次保存错误，恢复自动保存。 */
-    edit: (draft: string) => {
-      if (!environment.current.locked && !current.current.busy && !current.current.loading)
-        update({ draft, save_failure: null });
-    },
-    /** 组词开始时取消待保存任务，结束后由草稿监听恢复计时。 */
-    compose: (composing: boolean) => {
-      if (composing) cancel();
-      update({ composing });
-    },
+    edit: autosave.edit,
+    compose: autosave.compose,
   };
 }

@@ -1,21 +1,34 @@
-export const de_de_skills_page = {
-  title: "Skills",
+export const de_de_knowledge_page = {
+  title: "Wissen",
   builtin: "Integrierte Skills",
   user: "Benutzer-Skills",
+  knowledge: "Projektwissen",
+  empty: {
+    user: "Keine Benutzer-Skills",
+  },
   readonly: "Schreibgeschützt",
   personality_description: "Persönlichkeitseinstellungen des intelligenten Assistenten",
+  knowledge_description: "Mit dem Projekt gespeicherte Einstellungen, Konventionen und Beschlüsse",
   install: {
     title: "Installationsanleitung",
-    description: "Sende den Skill-Link an AGENT und bitte ihn, den Skill zu installieren",
+    description: "Skill-Link an AGENT senden und um die Installation des Skills bitten",
     placeholder: "[Skill-Link hier eingeben]",
-    request: "Bitte installiere diesen Skill für mich: {LINK}",
+    request: "Bitte installiere diesen Skill für mich: {PLACEHOLDER}",
+  },
+  knowledge_create: {
+    title: "Erfassungsanleitung",
+    description:
+      "Teile AGENT die Einstellungen, Vereinbarungen oder Erkenntnisse mit, die festgehalten werden sollen, und es legt daraus Projektwissen an",
+    placeholder: "[Hier beschreiben, was festgehalten werden soll]",
+    request: "Bitte halte dies als Projektwissen fest: {PLACEHOLDER}",
   },
   editor: {
     save_failed: "Speichern fehlgeschlagen",
     reset: "Zurücksetzen",
     delete_skill_confirm: "Skill wirklich löschen …?",
     reset_skill_confirm: "Skill wirklich zurücksetzen …?",
-    back: "Zurück zu Skills",
+    reset_knowledge_confirm: "Projektwissen wirklich zurücksetzen …?",
+    back: "Zurück zur Liste",
     files: "Dateien",
     create_file: "Neue Datei",
     create_directory: "Neuer Ordner",
@@ -28,9 +41,8 @@ export const de_de_skills_page = {
     discard: "Änderungen verwerfen und neu laden",
     overwrite: "Datei überschreiben",
     conflict: "Versionskonflikt",
-    invalid_name:
-      "Maximal 64 Kleinbuchstaben, Ziffern und einzelne Bindestriche. Anfang und Ende müssen alphanumerisch sein …",
-    invalid_description: "Eine einzeilige Beschreibung mit maximal 1024 Zeichen eingeben …",
+    invalid_name: "Einen Skill-Namen mit 1–64 Zeichen eingeben",
+    invalid_description: "Eine Skill-Beschreibung eingeben",
     unsupported:
       "Diese Datei ist kein UTF-8-Text oder größer als 2 MB und kann hier nicht bearbeitet werden …",
   },

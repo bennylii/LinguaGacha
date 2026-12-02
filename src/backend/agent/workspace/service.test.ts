@@ -1,6 +1,8 @@
 import { project_agent_workspace_warning } from "./service";
 import { Check } from "typebox/value";
 import { AGENT_WORKSPACE_PROJECT_META_SCHEMA, AGENT_WORKSPACE_WARNING_SCHEMA } from "./schema";
+import { PROJECT_KNOWLEDGE_DOCUMENT } from "../../../shared/project-knowledge";
+import { project_knowledge_fingerprint } from "../../project/project-knowledge";
 import type {
   ProofreadingClientItem,
   ProofreadingWarning,
@@ -1354,7 +1356,7 @@ describe("AgentWorkspaceService", () => {
       },
       rejected: [],
       destroyed: true,
-      revisions: { items: 2, proofreading: 2, quality: 2, prompts: 2, pdf: 0 },
+      revisions: { items: 2, proofreading: 2, quality: 2, prompts: 2, pdf: 0, knowledge: 0 },
     });
     expect(request_approval).toHaveBeenCalledWith({
       pages: 0,
@@ -1363,6 +1365,7 @@ describe("AgentWorkspaceService", () => {
       textPreserve: 0,
       preReplacement: 0,
       postReplacement: 0,
+      knowledge: 0,
       prompts: 1,
     });
     expect(fixture.write_store).toHaveBeenCalledWith(
@@ -1422,6 +1425,53 @@ describe("AgentWorkspaceService", () => {
     ).rejects.toThrow("denied");
     expect(fixture.write_store).not.toHaveBeenCalled();
     expect(fixture.active_path()).not.toBe("");
+  });
+
+  it("纯工程知识写入免审批直写，与条目混合写入时摘要包含 knowledge 计数", async () => {
+    const fixture = await create_fixture(temp_dir);
+    await run_workspace(fixture);
+    const meta = read_json(path.join(fixture.active_path(), AGENT_WORKSPACE_PATHS.projectMeta));
+    const knowledge_fp = String(read_json_record(meta["knowledge"])["fp"]);
+    expect(fs.existsSync(path.join(fixture.active_path(), AGENT_WORKSPACE_PATHS.knowledge))).toBe(
+      true,
+    );
+
+    // 纯知识写入不触发审批回调
+    write_rows(fixture.active_path(), AGENT_WORKSPACE_CHANGE_PATHS.knowledge.updates, [
+      { fp: knowledge_fp, text: "# 工程知识\n\n- 称谓统一\n" },
+    ]);
+    const request_approval = vi.fn(async () => undefined);
+    await expect(fixture.service.apply_workspace(request_approval)).resolves.toEqual({
+      status: "applied",
+      applied: { knowledge: { updated: 1 } },
+      rejected: [],
+      destroyed: true,
+      revisions: { items: 1, proofreading: 1, quality: 1, prompts: 1, pdf: 0, knowledge: 1 },
+    });
+    expect(request_approval).not.toHaveBeenCalled();
+
+    // 与条目混合写入时触发审批，摘要包含 knowledge: 1
+    await run_workspace(fixture);
+    write_rows(fixture.active_path(), AGENT_WORKSPACE_CHANGE_PATHS.items.updates, [
+      { item_id: 2, fp: item_fp(fixture.active_path(), 2), dst: "混合译文" },
+    ]);
+    write_rows(fixture.active_path(), AGENT_WORKSPACE_CHANGE_PATHS.knowledge.updates, [
+      { fp: knowledge_fp, text: "# 工程知识\n\n- 混合更新\n" },
+    ]);
+    await expect(fixture.service.apply_workspace(request_approval)).resolves.toMatchObject({
+      status: "applied",
+      applied: { items: { updated: 1 }, knowledge: { updated: 1 } },
+    });
+    expect(request_approval).toHaveBeenCalledExactlyOnceWith({
+      pages: 0,
+      items: 1,
+      glossary: 0,
+      textPreserve: 0,
+      preReplacement: 0,
+      postReplacement: 0,
+      knowledge: 1,
+      prompts: 0,
+    });
   });
 
   it("预演按写入范围补齐重复组并保持事务提交口径", async () => {
@@ -1569,7 +1619,7 @@ describe("AgentWorkspaceService", () => {
       applied: {},
       rejected: [],
       destroyed: false,
-      revisions: { items: 1, proofreading: 1, quality: 1, prompts: 1, pdf: 0 },
+      revisions: { items: 1, proofreading: 1, quality: 1, prompts: 1, pdf: 0, knowledge: 0 },
     });
     expect(request_approval).not.toHaveBeenCalled();
     expect(fixture.write_store).not.toHaveBeenCalled();
@@ -1705,6 +1755,7 @@ async function create_fixture(temp_dir: string, native_fs?: NativeFs) {
           ]),
         ),
         prompts: { translation: "翻译正文" },
+        knowledge: null,
         duplicateFilterEnabled: false,
       },
     });
@@ -1722,6 +1773,7 @@ async function create_fixture(temp_dir: string, native_fs?: NativeFs) {
         ...(outcome.itemChanges.length === 0 ? {} : { items: 2, proofreading: 2 }),
         ...(outcome.qualityChanges.length === 0 ? {} : { quality: 2 }),
         ...(outcome.promptChanges.length === 0 ? {} : { prompts: 2 }),
+        ...(outcome.knowledgeChange === null ? {} : { knowledge: 1 }),
       },
     };
   });
@@ -1795,6 +1847,7 @@ async function create_fixture(temp_dir: string, native_fs?: NativeFs) {
     proofreading: { query_warnings },
     database: {
       get_all_meta: read_meta,
+      read_knowledge: async () => null,
       read_asset_content,
       read_pdf_document: async () => null,
       read_pdf_documents: async () => [],
@@ -1804,6 +1857,13 @@ async function create_fixture(temp_dir: string, native_fs?: NativeFs) {
         project_path: string,
         consume: (items: IterableIterator<JsonRecord>) => T | Promise<T>,
       ) => Promise<T>,
+    },
+    knowledge: {
+      read: async () => ({
+        path: PROJECT_KNOWLEDGE_DOCUMENT,
+        text: "",
+        fp: project_knowledge_fingerprint(null),
+      }),
     },
     runtimeGate: { run_agent_project_write: runtime_gate },
     writeStore: { apply_agent_workspace_changes: write_store },
@@ -2005,6 +2065,7 @@ it("PDF 零条目工程按页保存、隔离旧指纹，语言变化后重建工
       cache: services.state.cache,
       proofreading: services.proofreading.query,
       database: resources.database,
+      knowledge: services.project.knowledge,
       runtimeGate: { run_agent_project_write: async (operation) => operation() },
       writeStore: services.state.writes,
       logManager: resources.logManager,
@@ -2090,6 +2151,7 @@ it("PDF 零条目工程按页保存、隔离旧指纹，语言变化后重建工
       textPreserve: 0,
       preReplacement: 0,
       postReplacement: 0,
+      knowledge: 0,
       prompts: 0,
     });
     expect((await services.project.summary.read())["snapshot"]).toMatchObject({

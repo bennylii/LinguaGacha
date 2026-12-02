@@ -1,3 +1,9 @@
+import {
+  project_knowledge_fingerprint,
+  project_knowledge_text_too_large,
+  record_source_paths,
+  type KnowledgeSourceRecord,
+} from "./project-knowledge";
 import { read_project_additional_files } from "./project-additional-files";
 import type { QualityStatisticsTextChangeScope } from "../../shared/project-event";
 import { assert_source_file_paths } from "../file/source-file-paths";
@@ -64,7 +70,7 @@ import {
 import type { PromptKind } from "../../domain/prompt";
 import { QUALITY_RULE_KINDS, type QualityRuleKind } from "../../domain/quality";
 
-type RevisionBackedSection = "project" | "files" | "items" | "proofreading" | "pdf";
+type RevisionBackedSection = "knowledge" | "project" | "files" | "items" | "proofreading" | "pdf";
 const PROJECT_ITEM_WRITE_VALIDATOR = Compile(Type.Array(PROJECT_ITEM_WRITE_SCHEMA)); // 全量写入复用编译结果，校验完成后再替换事实。
 type ProjectWriteRevisionContext = {
   database: ProjectDatabaseAccess;
@@ -280,6 +286,7 @@ export class ProjectWriteStore {
       resetPDFPaths?: string[];
       items?: Item[];
       meta?: MutableJsonRecord;
+      sourceRecord?: KnowledgeSourceRecord;
     } & (
       | {
           requireExpectedSectionRevisions: false;
@@ -337,8 +344,14 @@ export class ProjectWriteStore {
           if (changed) sections.add(section);
           else sections.delete(section);
         }
+        const source_writes = this.build_source_record_writes(
+          request.projectPath,
+          revision_context.database,
+          request.sourceRecord,
+        );
+        if (source_writes.length > 0) sections.add("knowledge");
         const updated_sections = [...sections];
-        const writes: ProjectDatabaseWrite[] = [];
+        const writes: ProjectDatabaseWrite[] = [...source_writes];
         if (request.resetPDFPaths?.length)
           writes.push((db) =>
             db.reset_pdf_translations(request.projectPath, request.resetPDFPaths!),
@@ -589,6 +602,56 @@ export class ProjectWriteStore {
     });
   }
 
+  /** 管理页按指纹保存整篇正文，`null` 清除已保存的覆盖。 */
+  public async save_knowledge(request: {
+    projectPath: string;
+    fp: string;
+    text: string | null;
+  }): Promise<ProjectWriteResult> {
+    const { projectPath, fp, text } = request;
+    return this.commit_runtime_change({
+      projectPath,
+      source: "project_knowledge",
+      requireExpectedSectionRevisions: false,
+      revisionSections: [],
+      updatedSections: [],
+      prepare: (context) => {
+        const stored = context.database.read_knowledge(projectPath);
+        if (fp !== project_knowledge_fingerprint(stored))
+          throw new AppErrors.AppError("data.revision_conflict");
+        if (text !== null && project_knowledge_text_too_large(text))
+          throw new AppErrors.AppError("request.validation_failed", {
+            public_details: { reason: "knowledge_document_too_large" },
+          });
+        if (text === stored) return { writes: [], updatedSections: [] };
+        const sections: ProjectDataSection[] = ["knowledge"];
+        this.stage_section_revisions({ ...context, sections });
+        return {
+          writes: [(db) => db.set_knowledge(projectPath, text)],
+          updatedSections: sections,
+        };
+      },
+    });
+  }
+
+  /** 将已校验的正文交给当前事务执行，`null` 表示没有变化。 */
+  private build_knowledge_writes(project: string, text: string | null): ProjectDatabaseWrite[] {
+    return text === null ? [] : [(db) => db.set_knowledge(project, text)];
+  }
+
+  /** 来源路径与资产共用事务基线，资产失败时一起回滚。 */
+  private build_source_record_writes(
+    project: string,
+    db: ProjectDatabaseAccess,
+    record: KnowledgeSourceRecord | undefined,
+  ): ProjectDatabaseWrite[] {
+    if (!record) return [];
+    return this.build_knowledge_writes(
+      project,
+      record_source_paths(db.read_knowledge(project), record),
+    );
+  }
+
   /** 在单事务内按当前对象重算 Agent 意图，并只发布实际提交的 section。 */
   public async apply_agent_workspace_changes(request: {
     projectPath: string;
@@ -707,6 +770,9 @@ export class ProjectWriteStore {
           quality_kinds.map((kind) => [kind, Array.isArray(quality[kind]) ? quality[kind] : []]),
         ),
         prompts,
+        ...(request.batch.knowledge.length > 0
+          ? { knowledge: database.read_knowledge(request.projectPath) }
+          : {}),
         duplicateFilterEnabled: this.is_duplicate_filter_enabled(meta),
       },
       createQualityEntryId: create_quality_rule_entry_id,
@@ -721,6 +787,7 @@ export class ProjectWriteStore {
     if (outcome.itemChanges.length > 0) sections.push("items", "proofreading");
     if (outcome.qualityChanges.length > 0) sections.push("quality");
     if (outcome.promptChanges.length > 0) sections.push("prompts");
+    if (outcome.knowledgeChange !== null) sections.push("knowledge");
     return sections;
   }
 
@@ -777,6 +844,7 @@ export class ProjectWriteStore {
         revision_context.pendingMeta[storage.revision_meta_key] = prompt_revision;
       }
     }
+    writes.push(...this.build_knowledge_writes(project_path, outcome.knowledgeChange));
     this.stage_section_revisions({
       ...revision_context,
       sections: updated_sections,
@@ -986,6 +1054,7 @@ export class ProjectWriteStore {
   private filter_revision_backed_sections(sections: ProjectDataSection[]): RevisionBackedSection[] {
     return sections.filter(
       (section): section is RevisionBackedSection =>
+        section === "knowledge" ||
         section === "project" ||
         section === "files" ||
         section === "items" ||

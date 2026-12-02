@@ -179,6 +179,7 @@ describe("AgentDecision", () => {
           textPreserve: 1,
           preReplacement: 0,
           postReplacement: 0,
+          knowledge: 1,
           prompts: 0,
         },
       },
@@ -195,7 +196,8 @@ describe("AgentDecision", () => {
       [...container.querySelectorAll(".agent-write-summary__value")].map(
         (value) => value.textContent,
       ),
-    ).toEqual(["2", "12", "3", "1"]);
+    ).toEqual(["2", "12", "3", "1", "1"]);
+    expect(container.textContent).toContain("agent_page.approval.summary.knowledge");
     await act(async () => actions[1]?.click());
     expect(on_resolve_write_approval).toHaveBeenCalledWith("allow_once");
   });
@@ -217,6 +219,7 @@ describe("AgentDecision", () => {
                 textPreserve: 0,
                 preReplacement: 0,
                 postReplacement: 0,
+                knowledge: 0,
                 prompts: 0,
               },
             };

@@ -256,6 +256,8 @@ export function register_api_routes(context: ApiRouteContext): void {
   context.postJson("/api/project/settings/update", (body) =>
     project_content.update_project_settings(body),
   );
+  context.postJson("/api/project/knowledge/read", () => services.project.knowledge.read());
+  context.postJson("/api/project/knowledge/save", (body) => services.project.knowledge.save(body));
   context.postJson("/api/workbench/translation/reset", (body) =>
     project_content.reset_translation(body),
   );

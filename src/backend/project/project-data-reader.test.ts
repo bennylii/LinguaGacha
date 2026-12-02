@@ -85,7 +85,7 @@ describe("project section revision", () => {
       items: 9,
       quality: 2,
       prompts: 8,
-
+      knowledge: 0,
       proofreading: 6,
     });
   });

@@ -19,6 +19,7 @@ import type {
   ProjectCommittedChangeHandler,
 } from "./project-committed-change";
 import { ProjectWriteStore } from "./project-write-store";
+import { project_knowledge_fingerprint } from "./project-knowledge";
 import {
   create_empty_agent_workspace_intent_batch,
   project_agent_workspace_item,
@@ -171,6 +172,70 @@ describe("ProjectWriteStore", () => {
     expect(await read_meta(database, project_path)).not.toHaveProperty(
       "quality_prompt_revision.translation",
     );
+  });
+
+  it("Agent 工作区写入工程知识支持空基线落库、指纹冲突拒绝与事务失败回滚", async () => {
+    const committed = vi.fn();
+    const { database, project_path, store } = await create_store("agent-knowledge", {
+      projectEventHandler: committed,
+    });
+    const empty_fp = project_knowledge_fingerprint(null);
+    const first_text = "# 工程知识\n\n- 称谓统一\n";
+    const first = await store.apply_agent_workspace_changes({
+      projectPath: project_path,
+      source: "agent_workspace_apply",
+      batch: agent_batch({
+        items: [],
+        quality: {},
+        prompts: [],
+        knowledge: [{ line: 1, fp: empty_fp, text: first_text }],
+      }),
+    });
+    expect(first.applied).toEqual({ knowledge: { updated: 1 } });
+    expect(first.rejected).toEqual([]);
+    expect(first.sectionRevisions.knowledge).toBe(1);
+    expect(await database.read_knowledge(project_path)).toBe(first_text);
+    expect(committed.mock.calls.at(-1)?.[0]).toMatchObject({
+      updatedSections: ["knowledge"],
+      sectionRevisions: expect.objectContaining({ knowledge: 1 }),
+    });
+
+    // 复用旧指纹会被拒绝，保留已落库内容且不推进修订号。
+    const stale = await store.apply_agent_workspace_changes({
+      projectPath: project_path,
+      source: "agent_workspace_apply",
+      batch: agent_batch({
+        items: [],
+        quality: {},
+        prompts: [],
+        knowledge: [{ line: 1, fp: empty_fp, text: "stale" }],
+      }),
+    });
+    expect(stale.applied).toEqual({});
+    expect(stale.rejected).toEqual([
+      { scope: "knowledge", op: "update", line: 1, reason: "fp_mismatch" },
+    ]);
+    expect(await database.read_knowledge(project_path)).toBe(first_text);
+
+    // 事务后续步骤抛错时回滚工程知识写入。
+    vi.spyOn(ProjectDatabaseAccess.prototype, "upsert_meta_entries").mockImplementationOnce(() => {
+      throw new Error("meta write failed");
+    });
+    await expect(
+      store.apply_agent_workspace_changes({
+        projectPath: project_path,
+        source: "agent_workspace_apply",
+        batch: agent_batch({
+          items: [],
+          quality: {},
+          prompts: [],
+          knowledge: [
+            { line: 1, fp: project_knowledge_fingerprint(first_text), text: "rolled back" },
+          ],
+        }),
+      }),
+    ).rejects.toThrow();
+    expect(await database.read_knowledge(project_path)).toBe(first_text);
   });
   const cleanup_callbacks: Array<() => void> = [];
 
@@ -1259,6 +1324,7 @@ describe("ProjectWriteStore", () => {
   function agent_batch(
     args: Pick<AgentWorkspaceIntentBatch, "items" | "prompts"> & {
       quality: Partial<AgentWorkspaceIntentBatch["quality"]>;
+      knowledge?: AgentWorkspaceIntentBatch["knowledge"];
     },
   ): AgentWorkspaceIntentBatch {
     const empty = create_empty_agent_workspace_intent_batch();
@@ -1266,6 +1332,7 @@ describe("ProjectWriteStore", () => {
       pages: [],
       items: args.items,
       prompts: args.prompts,
+      knowledge: args.knowledge ?? [],
       quality: { ...empty.quality, ...args.quality },
     };
   }

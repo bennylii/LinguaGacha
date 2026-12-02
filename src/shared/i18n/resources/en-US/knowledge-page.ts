@@ -1,21 +1,34 @@
-export const en_us_skills_page = {
-  title: "Skills",
+export const en_us_knowledge_page = {
+  title: "Knowledge",
   builtin: "Built-in skills",
   user: "User skills",
+  knowledge: "Project knowledge",
+  empty: {
+    user: "No user skills",
+  },
   readonly: "Read-only",
   personality_description: "Personality settings for your intelligent assistant",
+  knowledge_description: "Settings, conventions and decisions saved with the project",
   install: {
     title: "Installation guide",
     description: "Send the skill link to AGENT and ask it to install the skill",
     placeholder: "[Enter the skill link here]",
-    request: "Please install this skill for me: {LINK}",
+    request: "Please install this skill for me: {PLACEHOLDER}",
+  },
+  knowledge_create: {
+    title: "Recording guide",
+    description:
+      "Tell AGENT the settings, conventions or conclusions to record, and it will organize them as project knowledge",
+    placeholder: "[Describe what to record here]",
+    request: "Please record this as project knowledge: {PLACEHOLDER}",
   },
   editor: {
     save_failed: "Save failed",
     reset: "Reset",
     delete_skill_confirm: "Confirm deleting the skill …?",
     reset_skill_confirm: "Confirm resetting the skill …?",
-    back: "Back to skills",
+    reset_knowledge_confirm: "Confirm resetting project knowledge …?",
+    back: "Back to list",
     files: "Files",
     create_file: "New file",
     create_directory: "New folder",
@@ -28,9 +41,8 @@ export const en_us_skills_page = {
     discard: "Discard changes and reload",
     overwrite: "Overwrite file",
     conflict: "Version conflict",
-    invalid_name:
-      "Use up to 64 lowercase letters, digits and single hyphens. Start and end with a letter or digit …",
-    invalid_description: "Enter a single-line description of up to 1024 characters …",
+    invalid_name: "Enter a skill name of 1–64 characters",
+    invalid_description: "Enter a skill description",
     unsupported: "This file is not UTF-8 text or exceeds 2 MB and cannot be edited here …",
   },
 } as const;

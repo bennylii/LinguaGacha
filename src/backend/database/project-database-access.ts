@@ -1,5 +1,6 @@
 import { database_error } from "./database-error";
 import { read_project_revision } from "../../domain/project-revision";
+import { PROJECT_KNOWLEDGE_DOCUMENT } from "../../shared/project-knowledge";
 import type { PDFDocument, PDFDocumentRecord, PDFPage, PDFSummary } from "../../shared/pdf";
 import { read_pdf_document } from "../../shared/pdf-schema";
 import path from "node:path";
@@ -165,7 +166,30 @@ export class ProjectDatabaseAccess {
     return this.with_project_connection(project_path, (db) => this.read_all_meta(db));
   }
 
-  /** 推进 files/items revision，重复 section 在同次调用中只计一次。 */
+  /** 单篇知识沿用路径主键表，固定以文档名为键，其余行不再读取。 */
+  public read_knowledge(project_path: string): string | null {
+    return this.with_project_connection(project_path, (db) => {
+      const row = db
+        .prepare("SELECT text FROM knowledge WHERE path = ?")
+        .get(PROJECT_KNOWLEDGE_DOCUMENT);
+      return row === undefined ? null : row_text(row, "text");
+    });
+  }
+
+  /** 工程层先校验正文，`null` 在同一事务中清除覆盖。 */
+  public set_knowledge(project_path: string, text: string | null): void {
+    this.with_project_connection(project_path, (db) => {
+      if (text === null) {
+        db.prepare("DELETE FROM knowledge WHERE path = ?").run(PROJECT_KNOWLEDGE_DOCUMENT);
+        return;
+      }
+      db.prepare(
+        "INSERT INTO knowledge(path, text) VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET text = excluded.text",
+      ).run(PROJECT_KNOWLEDGE_DOCUMENT, text);
+    });
+  }
+
+  /** 推进 files/items/knowledge revision，重复 section 在同次调用中只计一次。 */
   public bump_section_revisions(project_path: string, sections: string[]): JsonRecord {
     return this.with_project_connection(project_path, (db) =>
       this.advance_section_revisions(db, sections),
@@ -529,7 +553,7 @@ export class ProjectDatabaseAccess {
    * 由内部任务数据路由调用的窄 revision 推进入口。公开读取和 ack 仍由 项目域计算
    */
   private advance_section_revisions(db: DatabaseSync, sections: string[]): JsonRecord {
-    const supported_sections = new Set(["files", "items"]);
+    const supported_sections = new Set(["files", "items", "knowledge"]);
     const next_revisions: Record<string, number> = {};
     for (const section of sections) {
       if (!supported_sections.has(section) || section in next_revisions) {

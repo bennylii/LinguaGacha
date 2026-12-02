@@ -90,7 +90,7 @@ describe("技能文件树", () => {
     await act(async () =>
       host
         .querySelector<HTMLButtonElement>(
-          `button[aria-label="${t("skills_page.editor.create_file")}"]`,
+          `button[aria-label="${t("knowledge_page.editor.create_file")}"]`,
         )!
         .click(),
     );
@@ -111,7 +111,7 @@ describe("技能文件树", () => {
 
   it("改名提交目标路径，删除等待确认，内置树保留文件选择", async () => {
     await render();
-    await row_action(t("skills_page.editor.rename"));
+    await row_action(t("knowledge_page.editor.rename"));
     await enter_name("renamed.md");
     await act(async () =>
       document
@@ -126,19 +126,21 @@ describe("技能文件树", () => {
       destination: "renamed.md",
     });
     change.mockClear();
-    await row_action(t("skills_page.editor.delete"));
+    await row_action(t("knowledge_page.editor.delete"));
     expect(change).not.toHaveBeenCalled();
     const dialog = document.querySelector('[role="alertdialog"]')!;
     await act(async () =>
       [...dialog.querySelectorAll("button")]
-        .find((button) => button.textContent?.startsWith(t("skills_page.editor.delete")))!
+        .find((button) => button.textContent?.startsWith(t("knowledge_page.editor.delete")))!
         .click(),
     );
     expect(change).toHaveBeenCalledExactlyOnceWith({ operation: "delete", path: "note.md" });
     expect(open).not.toHaveBeenCalled();
     await render(true);
-    expect(host.querySelector(`[aria-label="${t("skills_page.editor.create_file")}"]`)).toBeNull();
-    expect(host.querySelector(`[aria-label="${t("skills_page.editor.rename")}"]`)).toBeNull();
+    expect(
+      host.querySelector(`[aria-label="${t("knowledge_page.editor.create_file")}"]`),
+    ).toBeNull();
+    expect(host.querySelector(`[aria-label="${t("knowledge_page.editor.rename")}"]`)).toBeNull();
     await act(async () => entry_button("note.md").click());
     expect(open).toHaveBeenCalledExactlyOnceWith("note.md");
   });
@@ -234,7 +236,9 @@ describe("技能文件树", () => {
     await act(async () => root_entry.click());
     await act(async () =>
       host
-        .querySelector<HTMLButtonElement>(`[aria-label="${t("skills_page.editor.create_file")}"]`)!
+        .querySelector<HTMLButtonElement>(
+          `[aria-label="${t("knowledge_page.editor.create_file")}"]`,
+        )!
         .click(),
     );
     await enter_name("root-note");
@@ -245,7 +249,9 @@ describe("技能文件树", () => {
     );
     expect(change).toHaveBeenLastCalledWith({ operation: "create_file", path: "root-note.md" });
     expect(
-      root_entry.parentElement?.querySelector(`[aria-label="${t("skills_page.editor.delete")}"]`),
+      root_entry.parentElement?.querySelector(
+        `[aria-label="${t("knowledge_page.editor.delete")}"]`,
+      ),
     ).toBeNull();
   });
 });

@@ -71,7 +71,6 @@ function normalize_question(params: Static<typeof ASK_USER_PARAMETERS>): AgentQu
     prompt === "" ||
     description === "" ||
     first === undefined ||
-    second === undefined ||
     options.some(({ id, label }) => id === "" || label === "") ||
     new Set(options.map(({ id }) => id)).size !== options.length
   ) {
@@ -80,7 +79,12 @@ function normalize_question(params: Static<typeof ASK_USER_PARAMETERS>): AgentQu
   return {
     prompt,
     ...(description === undefined ? {} : { description }),
-    options: third === undefined ? [first, second] : [first, second, third],
+    options:
+      second === undefined
+        ? [first]
+        : third === undefined
+          ? [first, second]
+          : [first, second, third],
   };
 }
 

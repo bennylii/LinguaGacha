@@ -36,7 +36,7 @@ describe("技能编辑工作面", () => {
   });
   /** 从工具栏读取当前保存反馈。 */
   function status() {
-    return container.querySelector(".skill-editor__status-label")?.textContent;
+    return container.querySelector(".document-editor__status-label")?.textContent;
   }
   /** 使用真实编辑器，文件接口由当前场景提供。 */
   async function render(source: "user" | "builtin", failure?: Error) {
@@ -113,7 +113,7 @@ describe("技能编辑工作面", () => {
     await render("user");
     vi.useFakeTimers();
     const button = [
-      ...container.querySelectorAll<HTMLButtonElement>(".skill-editor__toolbar button"),
+      ...container.querySelectorAll<HTMLButtonElement>(".document-editor__toolbar button"),
     ].find((button) => button.getAttribute("aria-label") === "删除")!;
     await act(async () => button.click());
     const dialog = document.querySelector('[role="alertdialog"]')!;
@@ -141,25 +141,29 @@ describe("技能编辑工作面", () => {
         .click();
     });
     expect(container.querySelector(".cm-content")?.textContent).toBe("Body");
-    expect(container.querySelector(".skill-editor__path")?.textContent).toContain("reference.md");
+    expect(container.querySelector(".document-editor__path")?.textContent).toContain(
+      "reference.md",
+    );
   });
   it("Agent 执行期间用户技能只读，仍可浏览包内文件", async () => {
     runtime_state.owner = "agent";
     await render("user");
-    expect(status()).toBe(t("skills_page.editor.saved"));
+    expect(status()).toBe(t("knowledge_page.editor.saved"));
     expect(container.querySelector(".cm-content")?.getAttribute("contenteditable")).toBe("false");
     await act(async () => {
       [...container.querySelectorAll<HTMLButtonElement>(".skill-tree__select")]
         .find((button) => button.textContent === "reference.md")!
         .click();
     });
-    expect(container.querySelector(".skill-editor__path")?.textContent).toContain("reference.md");
+    expect(container.querySelector(".document-editor__path")?.textContent).toContain(
+      "reference.md",
+    );
     expect(mocks.api.mock.calls.some(([url]) => url.endsWith("/save"))).toBe(false);
   });
 
   it("内置技能保留选择与阅读，隐藏写入入口与保存状态", async () => {
     await render("builtin");
-    expect(container.querySelector(".skill-editor__status")).toBeNull();
+    expect(container.querySelector(".document-editor__status")).toBeNull();
     expect(container.querySelector(".cm-content")?.textContent).toContain("name: sample");
     expect(container.querySelector(".cm-content")?.getAttribute("contenteditable")).toBe("false");
     await act(async () => {
@@ -167,7 +171,9 @@ describe("技能编辑工作面", () => {
         .find((button) => button.textContent === "reference.md")!
         .click();
     });
-    expect(container.querySelector(".skill-editor__path")?.textContent).toContain("reference.md");
+    expect(container.querySelector(".document-editor__path")?.textContent).toContain(
+      "reference.md",
+    );
   });
 
   it("自动保存保留编辑会话，放弃修改清除旧历史", async () => {
@@ -182,10 +188,10 @@ describe("技能编辑工作面", () => {
         userEvent: "input",
       }),
     );
-    expect(status()).toBe(t("skills_page.editor.modified"));
+    expect(status()).toBe(t("knowledge_page.editor.modified"));
     await act(async () => view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } }));
     await act(async () => vi.advanceTimersByTimeAsync(SKILL_AUTOSAVE_DELAY_MS));
-    expect(status()).toBe(t("skills_page.editor.saved"));
+    expect(status()).toBe(t("knowledge_page.editor.saved"));
     expect(mocks.api.mock.calls.find(([url]) => url.endsWith("/save"))?.[1]).toMatchObject({
       document: { name: "sample", description: 'A: "quote" # tag', body: "Body" },
     });
@@ -200,9 +206,9 @@ describe("技能编辑工作面", () => {
       view.dispatch({ changes: { from: name_start, to: name_start + "sample".length } }),
     );
     expect(view.contentDOM.getAttribute("aria-invalid")).toBe("true");
-    expect(status()).toBe(t("skills_page.editor.modified"));
+    expect(status()).toBe(t("knowledge_page.editor.modified"));
     const discard = [...container.querySelectorAll("button")].find(
-      (button) => button.textContent === t("skills_page.editor.discard"),
+      (button) => button.textContent === t("knowledge_page.editor.discard"),
     );
     await act(async () => discard!.click());
     const restored = EditorView.findFromDOM(container.querySelector(".cm-content")!)!;

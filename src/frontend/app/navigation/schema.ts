@@ -5,6 +5,7 @@ import {
   BookA,
   BookOpenCheck,
   Boxes,
+  Brain,
   CloudDownload,
   FlaskConical,
   Grid2x2Check,
@@ -12,7 +13,6 @@ import {
   ReplaceAll,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   ToolCase,
 } from "lucide-react";
 
@@ -74,7 +74,7 @@ export const NAVIGATION_GROUPS: NavigationGroup[] = [
   {
     id: "quality",
     items: [
-      { id: "skills", icon: Sparkles, title_key: "skills_page.title" },
+      { id: "knowledge", icon: Brain, title_key: "knowledge_page.title" },
       {
         id: "glossary",
         icon: BookA,

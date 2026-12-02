@@ -1,27 +1,24 @@
 import {
   type JSX,
-  Fragment,
   useEffect,
   useState,
   type CSSProperties,
   type ComponentProps,
   type ReactNode,
 } from "react";
-import { ChevronLeft, RotateCcw, Trash2 } from "lucide-react";
 import { AGENT_SKILL_MAIN_FILE, type AgentSkillIdentity } from "@shared/agent-skills";
 import { useI18n } from "@frontend/app/locale/locale-context";
 import { usePageLeave } from "@frontend/app/navigation/page-leave-context";
 import { AppButton } from "@frontend/widgets/app-button";
 import { AppEditor } from "@frontend/widgets/app-editor/app-editor";
 import { AppContentState } from "@frontend/widgets/app-content-state";
-import { AppConfirmDialog } from "@frontend/widgets/app-alert-dialog";
-import { CommandBar } from "@frontend/widgets/command-bar/command-bar";
 import { Card } from "@frontend/shadcn/card";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@frontend/shadcn/tooltip";
 import { SkillFileTree } from "./skill-file-tree";
 import { useSkillEditor } from "./use-skill-editor";
 import { skill_editor_extension } from "./skill-editor-extension";
 import "./skill-editor.css";
+import "./document-editor.css";
+import { DocumentEditorToolbar } from "./document-editor-toolbar";
 
 /** 组合技能导航与连续编辑文档，并将自动保存接入离页流程。 */
 export function SkillEditor({
@@ -43,7 +40,7 @@ export function SkillEditor({
   ];
   return (
     <section
-      className="skill-editor"
+      className="document-editor"
       aria-busy={editor.loading}
       onCompositionStart={() => editor.compose(true)}
       onCompositionEnd={() => editor.compose(false)}
@@ -54,10 +51,11 @@ export function SkillEditor({
         }
       }}
     >
-      <SkillEditorToolbar
+      <DocumentEditorToolbar
+        confirm_description={t("knowledge_page.editor.delete_skill_confirm")}
         recovery={
           editor.save_failure === "conflict" && (
-            <div className="skill-editor__recovery">
+            <div className="document-editor__recovery">
               <AppButton
                 size="sm"
                 variant="ghost"
@@ -66,7 +64,7 @@ export function SkillEditor({
                   void editor.recover();
                 }}
               >
-                {t("skills_page.editor.discard")}
+                {t("knowledge_page.editor.discard")}
               </AppButton>
 
               <AppButton
@@ -77,7 +75,7 @@ export function SkillEditor({
                   void editor.recover(true);
                 }}
               >
-                {t("skills_page.editor.overwrite")}
+                {t("knowledge_page.editor.overwrite")}
               </AppButton>
             </div>
           )
@@ -118,10 +116,10 @@ export function SkillEditor({
           on_open={editor.open_file}
           on_change={editor.change_file}
         >
-          <Card className="skill-editor__content" data-readonly={readonly || undefined}>
+          <Card className="document-editor__content" data-readonly={readonly || undefined}>
             {editor.invalid && !readonly && (
-              <div className="skill-editor__error">
-                <span>{t(`skills_page.editor.invalid_${editor.invalid}`)}</span>
+              <div className="document-editor__error">
+                <span>{t(`knowledge_page.editor.invalid_${editor.invalid}`)}</span>
                 <AppButton
                   size="sm"
                   variant="ghost"
@@ -130,19 +128,19 @@ export function SkillEditor({
                     void editor.recover();
                   }}
                 >
-                  {t("skills_page.editor.discard")}
+                  {t("knowledge_page.editor.discard")}
                 </AppButton>
               </div>
             )}
             {editor.file.text === null ? (
-              <div className="skill-editor__unsupported">
-                {t("skills_page.editor.unsupported")}
+              <div className="document-editor__unsupported">
+                {t("knowledge_page.editor.unsupported")}
                 <span>{editor.file.size.toLocaleString()} B</span>
               </div>
             ) : (
               <AppEditor
                 key={`${editor.file.path}:${editor.reset_count}`}
-                class_name="skill-editor__text"
+                class_name="document-editor__text"
                 aria_label={editor.file.path}
                 syntax={
                   /\.(md|markdown)$/i.test(editor.file.path)
@@ -169,115 +167,6 @@ export function SkillEditor({
   );
 }
 
-/** 文件与角色编辑共用导航、保存反馈和危险操作，具体写入由各自编辑状态拥有。 */
-export function SkillEditorToolbar(props: {
-  path: string[];
-  status: "saved" | "modified" | "save_failed" | "conflict" | null;
-  recovery?: ReactNode; // 草稿有差异或保存尚在进行时均为已修改，防止在途撤销提前显示已保存。
-  busy: boolean;
-  locked: boolean;
-  action?: "delete" | "reset" | undefined;
-  on_back: () => void;
-  on_action: () => Promise<boolean>;
-}): JSX.Element {
-  const { t } = useI18n();
-  const [confirming, set_confirming] = useState(false);
-  const action_label = props.action ? t(`skills_page.editor.${props.action}`) : "";
-  return (
-    <>
-      <CommandBar
-        className="skill-editor__toolbar"
-        actions={
-          <div className="skill-editor__toolbar-start">
-            <Tooltip>
-              <TooltipTrigger render={<span className="inline-flex shrink-0" />}>
-                <AppButton
-                  variant="ghost"
-                  size="icon-sm"
-                  disabled={props.busy}
-                  aria-label={t("skills_page.editor.back")}
-                  onClick={props.on_back}
-                >
-                  <ChevronLeft />
-                </AppButton>
-              </TooltipTrigger>
-              <TooltipContent>{t("skills_page.editor.back")}</TooltipContent>
-            </Tooltip>
-            <div className="skill-editor__file-info">
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <span className="skill-editor__path">
-                      {props.path.map((part, index) => (
-                        <Fragment key={index}>
-                          {index > 0 && <span className="skill-editor__path-separator">/</span>}
-                          <span
-                            className="skill-editor__path-segment"
-                            data-directory={
-                              (index > 0 && index < props.path.length - 1) || undefined
-                            }
-                          >
-                            {part}
-                          </span>
-                        </Fragment>
-                      ))}
-                    </span>
-                  }
-                />
-                <TooltipContent>{props.path.join(" / ")}</TooltipContent>
-              </Tooltip>
-              {props.status && (
-                <span className="skill-editor__status" data-status={props.status}>
-                  <span aria-hidden="true">·</span>
-                  <span className="skill-editor__status-label">
-                    {t(`skills_page.editor.${props.status}`)}
-                  </span>
-                </span>
-              )}
-            </div>
-          </div>
-        }
-        hint={
-          <>
-            {props.recovery}
-            {props.action ? (
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <AppButton
-                      variant="ghost"
-                      size="icon"
-                      className={props.action === "delete" ? "hover:text-destructive" : undefined}
-                      disabled={props.busy || props.locked}
-                      aria-label={action_label}
-                      onClick={() => set_confirming(true)}
-                    />
-                  }
-                >
-                  {props.action === "reset" ? <RotateCcw /> : <Trash2 />}
-                </TooltipTrigger>
-                <TooltipContent side="left">{action_label}</TooltipContent>
-              </Tooltip>
-            ) : null}
-          </>
-        }
-      />
-      {props.action && (
-        <AppConfirmDialog
-          open={confirming}
-          confirmDisabled={props.locked}
-          submitting={props.busy}
-          description={t(`skills_page.editor.${props.action}_skill_confirm`)}
-          onClose={() => set_confirming(false)}
-          onConfirm={async () => {
-            if (!props.locked && (await props.on_action())) set_confirming(false);
-          }}
-        />
-      )}
-    </>
-  );
-}
-
 const TREE_WIDTH = { initial: 220, min: 180, max: 480, step: 20 };
 
 /** 普通技能与人格技能共用文件树、分栏尺寸和键盘调整行为。 */
@@ -289,17 +178,17 @@ export function SkillEditorWorkspace({
   const [width, set_width] = useState(TREE_WIDTH.initial);
   return (
     <div
-      className="skill-editor__workspace"
+      className="document-editor__workspace"
       style={{ "--skill-tree-width": `${width}px` } as CSSProperties}
     >
-      <Card render={<aside />} className="skill-editor__tree">
+      <Card render={<aside />} className="document-editor__tree">
         <SkillFileTree {...tree} />
       </Card>
       <div
-        className="skill-editor__divider"
+        className="document-editor__divider"
         role="separator"
         tabIndex={0}
-        aria-label={t("skills_page.editor.files")}
+        aria-label={t("knowledge_page.editor.files")}
         aria-orientation="vertical"
         aria-valuemin={TREE_WIDTH.min}
         aria-valuemax={TREE_WIDTH.max}

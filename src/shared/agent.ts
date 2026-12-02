@@ -47,6 +47,9 @@ export type AgentRunFailure = JsonRecord & {
   detail: string;
 };
 
+/** 技能文件与工程知识共用编辑体积上限。 */
+export const AGENT_DOCUMENT_MAX_BYTES = 2 * 1024 * 1024;
+
 /** 待审批写入的结构化变更摘要。按业务种类统计受影响对象数量。 */
 export type AgentPendingWriteSummary = Readonly<{
   pages: number; // 本批实际变化的 PDF 原页数
@@ -55,6 +58,7 @@ export type AgentPendingWriteSummary = Readonly<{
   textPreserve: number;
   preReplacement: number;
   postReplacement: number;
+  knowledge: number;
   prompts: number;
 }>;
 
@@ -65,18 +69,19 @@ export type AgentQuestionOption = JsonRecord & {
 };
 
 /** 单题固定选项与自定义入口共同保持在四个可见选择以内。 */
-export const AGENT_QUESTION_OPTION_MIN = 2;
+export const AGENT_QUESTION_OPTION_MIN = 1;
 export const AGENT_QUESTION_OPTION_MAX = 3;
 /** 问题文本限制同时约束模型载荷与决定页布局，后端和 renderer 共用。 */
 export const AGENT_QUESTION_PROMPT_LIMIT = 64;
 export const AGENT_QUESTION_DESCRIPTION_LIMIT = 96;
 export const AGENT_QUESTION_LABEL_LIMIT = 40;
 
-/** 单次工具调用只提出一个问题和二至三个固定选项，自定义答案由 renderer 提供。 */
+/** 单次工具调用提出一个问题和一至三个固定选项，自定义答案由 renderer 提供。 */
 export type AgentQuestion = JsonRecord & {
   prompt: string;
   description?: string;
   options:
+    | [AgentQuestionOption]
     | [AgentQuestionOption, AgentQuestionOption]
     | [AgentQuestionOption, AgentQuestionOption, AgentQuestionOption];
 };

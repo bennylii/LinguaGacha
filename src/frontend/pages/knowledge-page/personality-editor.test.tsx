@@ -62,7 +62,7 @@ describe("角色设定编辑", () => {
   });
   /** 从工具栏读取当前保存反馈。 */
   function status() {
-    return container.querySelector(".skill-editor__status-label")?.textContent;
+    return container.querySelector(".document-editor__status-label")?.textContent;
   }
   /** 通过真实编辑工作面验证保存与重置。 */
   async function render() {
@@ -110,7 +110,7 @@ describe("角色设定编辑", () => {
   /** 从顶栏打开确认窗。 */
   async function open_reset() {
     await act(async () =>
-      [...container.querySelectorAll<HTMLButtonElement>(".skill-editor__toolbar button")]
+      [...container.querySelectorAll<HTMLButtonElement>(".document-editor__toolbar button")]
         .find((button) => button.getAttribute("aria-label") === "重置")!
         .click(),
     );
@@ -123,16 +123,16 @@ describe("角色设定编辑", () => {
   }
   it("角色仅首尾空白变化时，自动保存、显式保存与返回均不提交正文", async () => {
     await edit(" \nCustom role\t ");
-    expect(status()).toBe(t("skills_page.editor.saved"));
+    expect(status()).toBe(t("knowledge_page.editor.saved"));
     await act(async () => vi.advanceTimersByTime(SKILL_AUTOSAVE_DELAY_MS));
-    expect(status()).toBe(t("skills_page.editor.saved"));
+    expect(status()).toBe(t("knowledge_page.editor.saved"));
     await act(async () =>
       container
-        .querySelector(".skill-editor")!
+        .querySelector(".document-editor")!
         .dispatchEvent(new KeyboardEvent("keydown", { key: "s", ctrlKey: true, bubbles: true })),
     );
     const button = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
-      (button) => button.getAttribute("aria-label") === t("skills_page.editor.back"),
+      (button) => button.getAttribute("aria-label") === t("knowledge_page.editor.back"),
     );
     expect(button).toBeDefined();
     await act(async () => button!.click());
@@ -162,19 +162,19 @@ describe("角色设定编辑", () => {
   });
   it("空正文可自动保存，运行占用期间暂停写入并在空闲后恢复", async () => {
     await edit("");
-    expect(status()).toBe(t("skills_page.editor.modified"));
+    expect(status()).toBe(t("knowledge_page.editor.modified"));
     mocks.owner = "agent";
     await render();
-    expect(status()).toBe(t("skills_page.editor.modified"));
+    expect(status()).toBe(t("knowledge_page.editor.modified"));
     await act(async () => vi.advanceTimersByTime(SKILL_AUTOSAVE_DELAY_MS * 2));
     expect(disk.body).toBe("Custom role");
     expect(view().contentDOM.getAttribute("contenteditable")).toBe("false");
     mocks.owner = null;
     await render();
-    expect(status()).toBe(t("skills_page.editor.modified"));
+    expect(status()).toBe(t("knowledge_page.editor.modified"));
     await act(async () => vi.advanceTimersByTime(SKILL_AUTOSAVE_DELAY_MS));
     expect(disk.body).toBe("");
-    expect(status()).toBe(t("skills_page.editor.saved"));
+    expect(status()).toBe(t("knowledge_page.editor.saved"));
   });
   it("在途保存期间撤销到原文仍显示已修改，全部写入完成后显示已保存", async () => {
     let release!: () => void;
@@ -188,11 +188,11 @@ describe("角色设定编辑", () => {
       expect(undo(view())).toBe(true);
     });
     expect(read_skill_editor_document(view().state.doc.toString()).body).toBe("Custom role");
-    expect(status()).toBe(t("skills_page.editor.modified"));
+    expect(status()).toBe(t("knowledge_page.editor.modified"));
     hold = undefined;
     await act(async () => release());
     expect(disk.body).toBe("Custom role");
-    expect(status()).toBe(t("skills_page.editor.saved"));
+    expect(status()).toBe(t("knowledge_page.editor.saved"));
   });
   it("重置等待在途保存后恢复默认并清除撤销历史", async () => {
     let release!: () => void;
@@ -203,7 +203,7 @@ describe("角色设定编辑", () => {
     await edit("Saving role");
     await act(async () => vi.advanceTimersByTime(SKILL_AUTOSAVE_DELAY_MS));
     await edit("Discarded draft");
-    expect(status()).toBe(t("skills_page.editor.modified"));
+    expect(status()).toBe(t("knowledge_page.editor.modified"));
     await open_reset();
     await act(async () => confirmation().click());
     expect(mocks.api.mock.calls.some(([, body]) => body.body === null)).toBe(false);
@@ -230,16 +230,16 @@ describe("角色设定编辑", () => {
     expect(read_skill_editor_document(view().state.doc.toString()).body).toBe("Unsaved role");
     expect(disk.body).toBe("Custom role");
     expect(container.querySelector('[role="alert"]')).toBeNull();
-    expect(status()).toBe(t("skills_page.editor.save_failed"));
+    expect(status()).toBe(t("knowledge_page.editor.save_failed"));
     await act(async () => vi.advanceTimersByTime(SKILL_AUTOSAVE_DELAY_MS * 2));
     expect(disk.body).toBe("Custom role");
     await act(async () =>
       container
-        .querySelector(".skill-editor")!
+        .querySelector(".document-editor")!
         .dispatchEvent(new KeyboardEvent("keydown", { key: "s", ctrlKey: true, bubbles: true })),
     );
     expect(disk.body).toBe("Unsaved role");
     expect(container.querySelector('[role="alert"]')).toBeNull();
-    expect(status()).toBe(t("skills_page.editor.saved"));
+    expect(status()).toBe(t("knowledge_page.editor.saved"));
   });
 });

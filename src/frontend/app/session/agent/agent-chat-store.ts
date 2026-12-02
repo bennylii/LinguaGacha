@@ -51,7 +51,12 @@ import type {
 import { normalize_agent_doing } from "@shared/agent-doing";
 import { is_json_record, read_json_record, type JsonRecord } from "@domain/json";
 import { LOCALES } from "@domain/app-language";
-import { api_fetch, api_get, DesktopApiError, open_event_stream } from "@frontend/app/desktop/desktop-api";
+import {
+  api_fetch,
+  api_get,
+  DesktopApiError,
+  open_event_stream,
+} from "@frontend/app/desktop/desktop-api";
 import {
   read_agent_input_history,
   replace_agent_input_history,
@@ -139,7 +144,14 @@ type PendingInputCommand = {
   message: AgentMessageInput | null;
 };
 
-type StoreSlice = "speed" | "controls" | "queue" | "skills" | "input" | "countdown" | "timeline_status";
+type StoreSlice =
+  | "speed"
+  | "controls"
+  | "queue"
+  | "skills"
+  | "input"
+  | "countdown"
+  | "timeline_status";
 type Listener = () => void;
 type CommandEventQueue = { base_revision: number; events: AgentChatEvent[] };
 
@@ -1443,8 +1455,7 @@ function normalize_entry(value: unknown): AgentEntry[] {
     const ended_at = value["endedAt"];
     const message = normalize_agent_message_input(value);
     if (status === null || message === null) return [];
-    const is_round =
-      value["delivery"] === "round" || value["delivery"] === "auto_continue";
+    const is_round = value["delivery"] === "round" || value["delivery"] === "auto_continue";
     const base = {
       kind: "user_message" as const,
       id: value["id"],
@@ -1586,17 +1597,26 @@ function normalize_pending_decision(value: unknown): AgentPendingDecision | null
   const text_preserve = raw_summary["textPreserve"];
   const pre_replacement = raw_summary["preReplacement"];
   const post_replacement = raw_summary["postReplacement"];
+  const knowledge = raw_summary["knowledge"];
   const prompts = raw_summary["prompts"];
   if (
-    ![pages, items, glossary, text_preserve, pre_replacement, post_replacement, prompts].every(
-      (count) => typeof count === "number" && Number.isInteger(count) && count >= 0,
-    ) ||
+    ![
+      pages,
+      items,
+      glossary,
+      text_preserve,
+      pre_replacement,
+      post_replacement,
+      knowledge,
+      prompts,
+    ].every((count) => typeof count === "number" && Number.isInteger(count) && count >= 0) ||
     (pages as number) +
       (items as number) +
       (glossary as number) +
       (text_preserve as number) +
       (pre_replacement as number) +
       (post_replacement as number) +
+      (knowledge as number) +
       (prompts as number) ===
       0
   ) {
@@ -1609,6 +1629,7 @@ function normalize_pending_decision(value: unknown): AgentPendingDecision | null
     textPreserve: text_preserve as number,
     preReplacement: pre_replacement as number,
     postReplacement: post_replacement as number,
+    knowledge: knowledge as number,
     prompts: prompts as number,
   };
   return { kind: "write_approval", id, summary };
@@ -1654,11 +1675,11 @@ function normalize_question(value: unknown): AgentQuestion | null {
     return [{ id, label }];
   });
   const [first, second, third] = options;
-  if (first === undefined || second === undefined || options.length !== raw_options.length) {
+  if (first === undefined || options.length !== raw_options.length) {
     return null;
   }
   const normalized_options: AgentQuestion["options"] =
-    third === undefined ? [first, second] : [first, second, third];
+    second === undefined ? [first] : third === undefined ? [first, second] : [first, second, third];
   return description === undefined
     ? { prompt, options: normalized_options }
     : { prompt, description: description.trim(), options: normalized_options };

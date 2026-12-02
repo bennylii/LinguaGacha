@@ -93,6 +93,8 @@ const POST_PATHS = new Set([
   "/api/workbench/file/delete",
   "/api/workbench/files/reorder",
   "/api/workbench/files/preview",
+  "/api/project/knowledge/read",
+  "/api/project/knowledge/save",
   "/api/project/settings/update",
   "/api/workbench/translation/reset",
   "/api/proofreading/query",
@@ -333,6 +335,29 @@ describe("register_api_routes", () => {
     expect(read_post_handler(fixture.post_json, "/api/models/copy")(request)).toBe(response);
     expect(fixture.copy_model).toHaveBeenCalledExactlyOnceWith(request);
   });
+
+  it("工程知识读取与保存路由分别转交到唯一工程知识服务", async () => {
+    const fixture = create_route_fixture();
+    const read_doc = { text: "# 工程知识\n", fp: "fp-empty" };
+    const save_response = {
+      accepted: true,
+      changes: [],
+      document: { text: "# 更新\n", fp: "fp-next" },
+    };
+    fixture.read_knowledge.mockResolvedValue(read_doc);
+    fixture.save_knowledge.mockResolvedValue(save_response);
+
+    await expect(
+      read_post_handler(fixture.post_json, "/api/project/knowledge/read")({}),
+    ).resolves.toBe(read_doc);
+    expect(fixture.read_knowledge).toHaveBeenCalledExactlyOnceWith();
+
+    const save_request = { text: "# 更新\n", fp: "fp-empty" };
+    await expect(
+      read_post_handler(fixture.post_json, "/api/project/knowledge/save")(save_request),
+    ).resolves.toBe(save_response);
+    expect(fixture.save_knowledge).toHaveBeenCalledExactlyOnceWith(save_request);
+  });
 });
 
 /** 每个行为独立注册一次，避免跨测试共享 mock 调用历史。 */
@@ -373,6 +398,8 @@ function create_route_fixture() {
   const generate_files = vi.fn();
   const select_model = vi.fn((request: JsonRecord) => ({ selected: request }));
   const copy_model = vi.fn();
+  const read_knowledge = vi.fn();
+  const save_knowledge = vi.fn();
   const source_file_summary = { source_file_count: 1, format_hit_counts: { txt: 1 } };
   const summarize_source_files = vi.fn(() => source_file_summary);
   const bind_source = vi.fn(async () => ({
@@ -412,6 +439,7 @@ function create_route_fixture() {
       lifecycle: { summarize_source_files },
       summary: {},
       content: {},
+      knowledge: { read: read_knowledge, save: save_knowledge },
     },
     remote: {
       sources: { bind_existing: bind_source },
@@ -485,6 +513,8 @@ function create_route_fixture() {
     generate_files,
     select_model,
     copy_model,
+    read_knowledge,
+    save_knowledge,
   };
 }
 
