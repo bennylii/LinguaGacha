@@ -54,12 +54,11 @@ function create_workbench_command_bar_props(): ComponentProps<typeof WorkbenchCo
       translation_waveform_history: [],
       translation_detail_sheet_open: false,
       task_confirm_state: null,
-      translation_task_menu_disabled: false,
-      translation_task_menu_busy: false,
+      translation_action_blocked: false,
       open_translation_detail_sheet: () => {},
       close_translation_detail_sheet: () => {},
       request_start_or_continue_translation: vi.fn(async () => {}),
-      request_task_action_confirmation: () => {},
+      request_task_action_confirmation: vi.fn(),
       confirm_task_action: async () => {},
       close_task_action_confirmation: () => {},
     },
@@ -149,6 +148,26 @@ describe("WorkbenchCommandBar", () => {
     expect(
       props.batch_translation_task.request_start_or_continue_translation,
     ).toHaveBeenCalledOnce();
+  });
+
+  it("重置按钮请求会话确认", async () => {
+    const props = await render_command_bar();
+    await act(async () => find_button("app.action.reset").click());
+    expect(
+      props.batch_translation_task.request_task_action_confirmation,
+    ).toHaveBeenCalledExactlyOnceWith("reset-all");
+  });
+
+  it("任务运行时禁用重置，仍可悬停查看用途", async () => {
+    const props = create_workbench_command_bar_props();
+    props.batch_translation_task.translation_task_metrics.active = true;
+    await render_command_bar(props);
+    const reset = find_button("app.action.reset");
+    expect(reset.disabled).toBe(true);
+    await act(async () => {
+      reset.parentElement!.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+    });
+    expect(document.querySelector('[role="tooltip"][data-open]')).not.toBeNull();
   });
 
   it("运行中的摘要使用命令栏收到的工程完成率", async () => {

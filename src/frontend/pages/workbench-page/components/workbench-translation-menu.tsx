@@ -1,5 +1,5 @@
 import type { JSX } from "react";
-import { BrushCleaning, Paintbrush, Play, ScanText } from "lucide-react";
+import { Paintbrush, Play, ScanText } from "lucide-react";
 
 import "@frontend/features/batch-translation/batch-translation.css";
 import { useI18n } from "@frontend/app/locale/locale-context";
@@ -18,30 +18,29 @@ import {
   AppDropdownMenuTrigger,
 } from "@frontend/widgets/app-dropdown-menu";
 import { SegmentedProgress } from "@frontend/widgets/segmented-progress/segmented-progress";
-import type { TranslationTaskActionKind } from "@shared/batch-translation/batch-translation";
-
-type WorkbenchTaskResetKind = "reset-all" | "reset-failed";
 
 type WorkbenchTranslationMenuProps = {
   active: boolean;
   workbench_stats: ProjectTranslationStats | null;
   disabled: boolean;
-  busy: boolean;
+  reset_failed_submitting: boolean;
   model_selection: ModelSelectionController;
-  active_task_action_kind: TranslationTaskActionKind | null;
   on_start_or_continue: () => Promise<void>;
-  on_request_reset: (kind: WorkbenchTaskResetKind) => void;
+  on_request_reset_failed: () => void;
 };
 
 /**
- * 翻译任务菜单展示进度并提供模型选择、开始与重置操作。
+ * 翻译任务菜单展示进度并提供模型选择、开始与重置失败数据操作。
  *
  * 运行事实来自共享 Store，确认框和完成提示由会话 Hook 持有。
  */
 export function WorkbenchTranslationMenu(props: WorkbenchTranslationMenuProps): JSX.Element {
   const { t } = useI18n();
   const action_items_disabled =
-    props.active || props.busy || props.disabled || props.model_selection.updating;
+    props.active ||
+    props.reset_failed_submitting ||
+    props.disabled ||
+    props.model_selection.updating;
   const progress_percent = props.workbench_stats?.completion_percent;
 
   return (
@@ -123,24 +122,10 @@ export function WorkbenchTranslationMenu(props: WorkbenchTranslationMenuProps): 
             variant="destructive"
             disabled={action_items_disabled}
             onClick={() => {
-              props.on_request_reset("reset-all");
+              props.on_request_reset_failed();
             }}
           >
-            {props.active_task_action_kind === "reset-all" && props.busy ? (
-              <Spinner data-icon="inline-start" />
-            ) : (
-              <BrushCleaning data-icon="inline-start" />
-            )}
-            {t("workbench_page.action.reset_task_all")}
-          </AppDropdownMenuItem>
-          <AppDropdownMenuItem
-            variant="destructive"
-            disabled={action_items_disabled}
-            onClick={() => {
-              props.on_request_reset("reset-failed");
-            }}
-          >
-            {props.active_task_action_kind === "reset-failed" && props.busy ? (
+            {props.reset_failed_submitting ? (
               <Spinner data-icon="inline-start" />
             ) : (
               <Paintbrush data-icon="inline-start" />

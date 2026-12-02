@@ -1,5 +1,6 @@
 import type { JSX } from "react";
 import {
+  BrushCleaning,
   FileDown,
   Folder,
   FolderHeart,
@@ -7,7 +8,6 @@ import {
   Heart,
   HeartOff,
   PencilLine,
-  Recycle,
   Save,
   Trash2,
 } from "lucide-react";
@@ -108,7 +108,7 @@ export function PresetMenu(props: PresetMenuProps): JSX.Element {
             disabled={props.project_write_disabled}
             onClick={props.on_request_reset}
           >
-            <Recycle />
+            <BrushCleaning />
             {t("app.action.reset")}
           </AppDropdownMenuItem>
           <AppDropdownMenuItem onClick={props.on_request_save}>

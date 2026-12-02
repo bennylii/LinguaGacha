@@ -581,10 +581,12 @@ describe("LLM 协议与调用链本地 HTTP 端到端", () => {
   function create_template_root(): string {
     const builtin_root = fs.mkdtempSync(path.join(os.tmpdir(), "lg-llm-e2e-tpl-"));
     const template_dir = path.join(builtin_root, "translation_prompt", "template", "zh");
+    const preset_dir = path.join(builtin_root, "translation_prompt", "preset");
     fs.mkdirSync(template_dir, { recursive: true });
+    fs.mkdirSync(preset_dir, { recursive: true });
+    fs.writeFileSync(path.join(preset_dir, "中文.txt"), "翻译正文 {target_language}", "utf8");
     for (const [name, content] of Object.entries({
       "prefix.txt": "翻译前缀",
-      "base.txt": "翻译正文 {target_language}",
       "thinking.txt": "翻译思考",
       "suffix.txt": "翻译后缀",
     })) {

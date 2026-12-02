@@ -66,7 +66,7 @@ const shared_props = {
   active: false,
   workbench_stats,
   disabled: false,
-  busy: false,
+  reset_failed_submitting: false,
   model_selection: {
     snapshot: {
       model_selection: { translation: "", agent: "", agent_batch_translation: null },
@@ -76,9 +76,8 @@ const shared_props = {
     updating: false,
     select_model: vi.fn(async () => undefined),
   },
-  active_task_action_kind: null,
   on_start_or_continue: async () => {},
-  on_request_reset: () => {},
+  on_request_reset_failed: () => {},
 };
 
 describe("WorkbenchTranslationMenu", () => {
@@ -117,25 +116,23 @@ describe("WorkbenchTranslationMenu", () => {
     });
   }
 
-  it("启动与重置动作复用同一条交互路径", async () => {
+  it("启动与重置失败数据动作复用同一条交互路径", async () => {
     const on_start_or_continue = vi.fn(async () => {});
-    const on_request_reset = vi.fn();
+    const on_request_reset_failed = vi.fn();
     await render_menu(
       <WorkbenchTranslationMenu
         {...shared_props}
         on_start_or_continue={on_start_or_continue}
-        on_request_reset={on_request_reset}
+        on_request_reset_failed={on_request_reset_failed}
       />,
     );
 
     await act(async () => {
       find_button("workbench_page.action.start_translation").click();
-      find_button("workbench_page.action.reset_task_all").click();
       find_button("workbench_page.action.reset_task_failed").click();
     });
 
     expect(on_start_or_continue).toHaveBeenCalledOnce();
-    expect(on_request_reset).toHaveBeenNthCalledWith(1, "reset-all");
-    expect(on_request_reset).toHaveBeenNthCalledWith(2, "reset-failed");
+    expect(on_request_reset_failed).toHaveBeenCalledOnce();
   });
 });

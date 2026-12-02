@@ -111,8 +111,9 @@
   - 新增 `src/frontend/app/shell/use-app-sidebar.ts` 接入主窗口壳层：宽窄屏断点 `(min-width: 1440px)` 与进入 Agent 页按需临时折叠且不覆写 `localStorage`，手动切换立即生效并跨会话保留偏好。
 - [x] **修复新建工程对翻译语言选择的记忆（`effe0cba`）**
   - 精简 `src/frontend/app/project/project-language-preference.ts` 复用领域解析，并接入 `useFunctionSettingsState` 语言更新成功回写，使新建工程、临时工程与项目语言修改共用同一本机记忆。
-- [ ] **翻译重置与提示词预设改进（`#1117` / `31a09566`）**
-  - 涉及 `workbench-command-bar`、提示词预设管理及 `project-knowledge-service`，建议在“工程知识页”落地后再评估是否同步。
+- [x] **翻译重置与提示词预设改进（`#1117` / `31a09566`）**
+  - 已完成内置翻译提示词默认正文复用多语言内置预设（新增 6 语预设 `中文.txt`、`English.txt`、`日本語.txt`、`한국어.txt`、`Deutsch.txt`、`Português.txt`，保留本地 4 个风格预设，移除冗余 `template/{zh,en}/base.txt`）；`resolve_preset_file` / `find_existing_preset_path` 与前后端预设管理全面接入 NFC 归一化与磁盘等价文件名兼容。
+  - 已将工作台「重置全部翻译数据」提升为 `WorkbenchCommandBar` 顶层按钮（含禁用态 `TooltipTarget` 说明），保留「重置失败数据」在翻译菜单内，统一各处重置图标为 `BrushCleaning`，并将 `BatchTranslationTask` 精简为 `translation_action_blocked`（`ProjectKnowledge` 重置已在 P1 落地）。
 - [x] **统一提问审批与决策卡片快捷键（`#1102` / `b2ee6fd7`、`4ba9585a`）**
   - 已完成窗口注意力与提示音统一（`b2ee6fd7`）：`requestUserAttention` 升级为返回焦点判定布尔值的 `invoke` IPC，引入 `public/sounds/attention.ogg`、`desktop-attention.ts` 与 `AgentAttention`，跨路由统一覆盖待决提问、写入审批与轮次终态提醒。
   - 已完成 `CountdownRing`、单调时钟与决策卡片快捷键（`4ba9585a`）：`AgentDecisionCountdown` 切换 `performance.now()` 并移除冗余 `paused` 字段，抽取自包含脉冲动画的 `CountdownRing`，统一 `AgentDecision` 的取消按钮与前台捕获期 `Esc` 快捷键并清理对应国际化冗余键（跳过多工程 `project-sidebar` 部分）。

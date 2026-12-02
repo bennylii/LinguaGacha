@@ -56,8 +56,7 @@ export type BatchTranslationTask = {
   translation_waveform_history: number[];
   translation_detail_sheet_open: boolean;
   task_confirm_state: TranslationTaskConfirmState | null;
-  translation_task_menu_disabled: boolean;
-  translation_task_menu_busy: boolean;
+  translation_action_blocked: boolean;
   open_translation_detail_sheet: () => void;
   close_translation_detail_sheet: () => void;
   request_start_or_continue_translation: () => Promise<void>;
@@ -104,13 +103,9 @@ export function useBatchTranslationTask(
     now_seconds,
   });
 
-  const translation_dialog_open = task_confirm_state !== null;
-  const translation_action_submitting =
-    task_confirm_state !== null && task_confirm_state.submitting;
+  const translation_dialog_open = task_confirm_state !== null; // 确认框打开期间延后导出提示。
   const translation_action_blocked =
     !project_snapshot.loaded || is_runtime_busy(runtime_snapshot) || translation_dialog_open;
-  const translation_task_menu_busy = translation_action_submitting;
-  const translation_task_menu_disabled = translation_action_blocked;
   const can_open_translation_detail_sheet = project_snapshot.loaded;
   const translation_task_active = is_active_batch_translation_status(
     translation_task_snapshot.status,
@@ -417,8 +412,7 @@ export function useBatchTranslationTask(
       translation_waveform_history,
       translation_detail_sheet_open,
       task_confirm_state,
-      translation_task_menu_disabled,
-      translation_task_menu_busy,
+      translation_action_blocked,
       open_translation_detail_sheet,
       close_translation_detail_sheet,
       request_start_or_continue_translation,
@@ -434,10 +428,9 @@ export function useBatchTranslationTask(
     request_start_or_continue_translation,
     request_task_action_confirmation,
     task_confirm_state,
+    translation_action_blocked,
     translation_detail_sheet_open,
     translation_task_display_snapshot,
-    translation_task_menu_busy,
-    translation_task_menu_disabled,
     translation_task_metrics,
     translation_waveform_history,
   ]);

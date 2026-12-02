@@ -23,7 +23,7 @@ export const en_us_workbench_page = {
     reset: "Reset File Data",
     translation_task: "Translation",
     start_translation: "Start Translation",
-    reset_task_all: "Reset All Data",
+    reset_all_tooltip: "Reset translation data to its initial state",
     reset_task_failed: "Reset Failed Data",
   },
   dialog: {
