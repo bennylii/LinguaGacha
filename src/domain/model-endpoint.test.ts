@@ -89,6 +89,56 @@ describe("模型接口地址", () => {
     ).toBe("OpenAI");
   });
 
+  it.each([
+    ["OpenAI", "https://api.mistral.ai", "mistral-conversations", "https://api.mistral.ai/v1"],
+    ["OpenAI", "https://api.mistral.ai/v1", "mistral-conversations", "https://api.mistral.ai/v1"],
+    [
+      "OpenAI",
+      "https://api.mistral.ai/v1/chat/completions",
+      "mistral-conversations",
+      "https://api.mistral.ai/v1",
+    ],
+    [
+      "OpenAI",
+      "https://api.mistral.ai/v1/responses/",
+      "mistral-conversations",
+      "https://api.mistral.ai/v1",
+    ],
+    ["OpenAIResponses", "https://api.mistral.ai", "OpenAIResponses", "https://api.mistral.ai/v1"],
+    [
+      "OpenAIResponses",
+      "https://api.mistral.ai/v1/responses",
+      "OpenAIResponses",
+      "https://api.mistral.ai/v1",
+    ],
+    ["OpenAI", "https://api.mistral.ai/v2", "OpenAI", "https://api.mistral.ai/v2"],
+    ["OpenAI", "https://api.mistral.ai/v1?foo=1", "OpenAI", "https://api.mistral.ai/v1?foo=1"],
+    [
+      "OpenAI",
+      "https://user:pass@api.mistral.ai/v1",
+      "OpenAI",
+      "https://user:pass@api.mistral.ai/v1",
+    ],
+    [
+      "OpenAI",
+      "https://api.mistral.ai.proxy.example/v1",
+      "OpenAI",
+      "https://api.mistral.ai.proxy.example/v1",
+    ],
+    ["SakuraLLM", "https://api.mistral.ai", "SakuraLLM", "https://api.mistral.ai"],
+  ] as const)("%s 在 %s 选择适配器并保留列表根地址", (format, url, api, base_url) => {
+    expect(resolve_model_endpoint(url, format, "test-model")).toMatchObject({ api, base_url });
+  });
+
+  it("官方 Mistral 预览补齐 /v1 并按协议拼接生成端点", () => {
+    expect(build_model_request_url("https://api.mistral.ai", "OpenAI", "glm-5-2")).toBe(
+      "https://api.mistral.ai/v1/chat/completions",
+    );
+    expect(build_model_request_url("https://api.mistral.ai", "OpenAIResponses", "glm-5-2")).toBe(
+      "https://api.mistral.ai/v1/responses",
+    );
+  });
+
   it("Vertex 短名称与完整资源名指向同一请求地址", () => {
     const scoped =
       "https://aiplatform.googleapis.com/v1/projects/gemini-4-project/locations/global";

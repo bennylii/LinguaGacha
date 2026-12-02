@@ -127,10 +127,10 @@ it("已提交历史按用户、助手、工具和后续回答投影，隐藏继�
   const conversationId = 1 as ConversationId;
   const messages: Message[] = [
     { role: "user", content: "查询", timestamp: 1 },
-    fauxAssistantMessage([
-      fauxText("准备查询"),
-      fauxToolCall("query", { value: 1 }, { id: "call" }),
-    ]),
+    fauxAssistantMessage(
+      [fauxText("准备查询"), fauxToolCall("query", { value: 1 }, { id: "call" })],
+      { stopReason: "toolUse" },
+    ),
     {
       role: "toolResult",
       toolCallId: "call",
@@ -189,6 +189,60 @@ it("已提交历史按用户、助手、工具和后续回答投影，隐藏继�
     { kind: "assistant_message", parts: [{ kind: "text", text: "完成" }], status: "success" },
   ]);
 });
+
+it.each([
+  ["aborted", "stopped"],
+  ["error", "error"],
+] as const)(
+  "终态为 %s 的助手消息忽略未完成的工具调用块，保留已有正文",
+  (stopReason, expectedStatus) => {
+    const conversationId = 1 as ConversationId;
+    const state = AgentChatDoc.definition.initial(null);
+    state.rounds.round = {
+      status: expectedStatus,
+      checkpoint: 0 as EntryId,
+      endedAt: 10,
+      averageTokensPerSecond: null,
+      failure: null,
+    };
+    const records: EntryRecord[] = [
+      {
+        id: 1 as EntryId,
+        conversationId,
+        kind: AGENT_INPUT_ENTRY_KIND,
+        data: {
+          roundId: "round",
+          message: { text: "查询", attachments: [] },
+          delivery: "round",
+          queuedId: null,
+        },
+        model: [{ role: "user", content: "查询", timestamp: 1 }],
+      },
+      {
+        id: 2 as EntryId,
+        conversationId,
+        kind: "test",
+        model: [
+          fauxAssistantMessage(
+            [fauxText("准备查询"), fauxToolCall("query", { partial: true }, { id: "call" })],
+            { stopReason },
+          ),
+        ],
+      },
+    ];
+    const view = new AgentChatView();
+    view.reset(records, new Map(), [], {}, state);
+    expect(view.entries).toMatchObject([
+      { kind: "user_message", id: "round", status: expectedStatus },
+      {
+        kind: "assistant_message",
+        parts: [{ kind: "text", text: "准备查询" }],
+        status: expectedStatus,
+      },
+    ]);
+    expect(view.entries.some((entry) => entry.kind === "tool_call")).toBe(false);
+  },
+);
 
 it("失败轮次把原因摘要投影到公开的用户消息", () => {
   const conversationId = 1 as ConversationId;
@@ -629,6 +683,7 @@ it("常驻记录与投影都只保留工具输出预览，完整输出按条目�
       kind: "test",
       model: [
         fauxAssistantMessage([fauxToolCall("query", { value: 1 }, { id: "call" })], {
+          stopReason: "toolUse",
           timestamp: 2,
         }),
       ],

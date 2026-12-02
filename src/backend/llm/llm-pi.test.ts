@@ -43,6 +43,82 @@ const TEST_USER_AGENT = "LinguaGacha/Test";
 const TEST_REQUEST_IDENTITY = { user_agent: TEST_USER_AGENT, session_id: "test-session" };
 
 describe("pi-ai 请求适配", () => {
+  it.each(["OpenAI", "OpenAIResponses"] as const)(
+    "%s 官方 Mistral 从目录读取档位并发送对应协议字段",
+    async (api_format) => {
+      const chat = api_format === "OpenAI";
+      for (const [level, effort] of [
+        ["DEFAULT", undefined],
+        ["OFF", "none"],
+        ["MAX", "max"],
+      ] as const) {
+        const request = resolve_request({
+          api_format,
+          api_url: "https://api.mistral.ai/v1",
+          model_id: "glm-5-2",
+          thinking: { level },
+          threshold: { output_token_limit: 0 },
+          generation: { top_p: 0.8, top_p_custom_enable: true },
+        });
+        const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+          Response.json({}, { status: 400 }),
+        );
+        await request
+          .stream(request.model, request.context, { ...request.options, fetch })
+          .result();
+        const sent = new Request(...fetch.mock.calls[0]!);
+        const payload = await sent.json();
+        if (chat) {
+          expect(payload.reasoning_effort).toBe(effort);
+          if (level === "DEFAULT") {
+            expect(payload).toHaveProperty("top_p", 0.8);
+            expect(payload).not.toHaveProperty("max_tokens");
+            expect(payload).not.toHaveProperty("stream_options");
+          }
+        } else {
+          expect(payload.reasoning).toEqual(effort === undefined ? undefined : { effort });
+          expect(payload).not.toHaveProperty("include");
+        }
+      }
+    },
+  );
+
+  it("官方 Mistral Chat 单次请求传递输出上限，扩展覆盖同名 SDK 字段", async () => {
+    const request = resolve_request({
+      api_format: "OpenAI",
+      api_url: "https://api.mistral.ai",
+      model_id: "glm-5-2",
+      thinking: { level: "MAX" },
+      threshold: { output_token_limit: 2048 },
+      request: {
+        extra_body_custom_enable: true,
+        extra_body: { max_tokens: 1024, reasoning_effort: "low" },
+      },
+    });
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({}, { status: 400 }));
+    await request.stream(request.model, request.context, { ...request.options, fetch }).result();
+    const sent = new Request(...fetch.mock.calls[0]!);
+    expect(sent.url).toBe("https://api.mistral.ai/v1/chat/completions");
+    const payload = await sent.json();
+    expect(payload).toMatchObject({ max_tokens: 1024, reasoning_effort: "low" });
+
+    const bounded = resolve_request({
+      api_format: "OpenAI",
+      api_url: "https://api.mistral.ai/v1",
+      model_id: "glm-5-2",
+      thinking: { level: "OFF" },
+      threshold: { output_token_limit: 2048 },
+    });
+    const fetch_bounded = vi.fn<typeof globalThis.fetch>(async () =>
+      Response.json({}, { status: 400 }),
+    );
+    await bounded
+      .stream(bounded.model, bounded.context, { ...bounded.options, fetch: fetch_bounded })
+      .result();
+    const bounded_payload = await new Request(...fetch_bounded.mock.calls[0]!).json();
+    expect(bounded_payload).toMatchObject({ max_tokens: 2048, reasoning_effort: "none" });
+  });
+
   it.each([
     "gemini-2.5-flash",
     "projects/gemini-4-project/locations/global/publishers/google/models/gemini-2.5-flash",
@@ -480,7 +556,7 @@ describe("pi-ai 请求适配", () => {
       baseUrl: "https://openai.example/v1",
       reasoning: false,
     });
-    expect(request.model).not.toHaveProperty("compat");
+    expect(request.model.compat).toEqual({ supportsStrictMode: true });
     expect(request.options).toMatchObject({ temperature: 0.2, maxTokens: 4096 });
     expect(request.options).not.toHaveProperty("reasoningEffort");
     expect(payload).toMatchObject({
@@ -518,23 +594,51 @@ describe("pi-ai 请求适配", () => {
     ]);
   });
 
-  it("Responses 原样发送工具 parameters 且默认 strict=false", async () => {
+  it("Responses 默认显式发送 strict=false 并原样保留可选参数，显式关闭时省略 strict", async () => {
+    const parameters = Type.Object(
+      {
+        value: Type.String(),
+        optional_ids: Type.Optional(Type.Array(Type.Number({ minimum: 1 }), { minItems: 1 })),
+      },
+      { additionalProperties: false },
+    );
     const request = resolve_request({
       api_format: "OpenAIResponses",
+      api_url: "https://relay.example/v1",
       model_id: "custom-model",
     });
-    request.model.compat = { supportsStrictMode: true };
-    const parameters = Type.Object({ value: Type.String() }, { additionalProperties: false });
     request.context.tools = [{ name: "probe", description: "探针工具", parameters }];
-    const payload = await capture_payload(request);
-
-    expect(payload["tools"]).toEqual([
+    expect((await capture_payload(request))["tools"]).toEqual([
       {
         type: "function",
         name: "probe",
         description: "探针工具",
         parameters,
         strict: false,
+      },
+    ]);
+
+    const configured = create_model({
+      api_format: "OpenAIResponses",
+      api_url: "https://relay.example/v1",
+      model_id: "custom-model",
+    });
+    const disabled = resolve_one_shot_pi_request(
+      read_model_request_snapshot(configured, TEST_REQUEST_IDENTITY),
+      [{ role: "user", content: "ping" }],
+      new AbortController().signal,
+      {
+        ...resolve_model_capability(ConfiguredModel.from_json(configured, "fixture"), []),
+        compat: { supportsStrictMode: false },
+      },
+    );
+    disabled.context.tools = [{ name: "probe", description: "探针工具", parameters }];
+    expect((await capture_payload(disabled))["tools"]).toEqual([
+      {
+        type: "function",
+        name: "probe",
+        description: "探针工具",
+        parameters,
       },
     ]);
   });

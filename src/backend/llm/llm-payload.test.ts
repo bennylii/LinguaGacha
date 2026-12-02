@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { MISTRAL_API_BASE_URL } from "../../domain/model-endpoint";
 import { apply_request_overrides } from "./llm-payload";
 import type { ModelRequestSnapshot } from "./llm-request";
 
@@ -286,6 +287,98 @@ describe("Pi 载荷的产品规则", () => {
     ).toEqual({
       contents: [],
       config: { thinkingConfig: { thinkingBudget: 777 }, responseMimeType: "application/json" },
+    });
+  });
+
+  it("Mistral Chat 载荷按模式应用输出上限与采样，保持默认移除思考字段并用扩展覆盖 SDK 别名", () => {
+    const mistral_endpoint = {
+      base_url: MISTRAL_API_BASE_URL,
+      api: "mistral-conversations" as const,
+      model_id: "glm-5-2",
+      error: null,
+    };
+    const source = {
+      messages: [],
+      reasoningEffort: "high",
+      promptMode: "reasoning",
+      maxTokens: 8192,
+    };
+    const original = structuredClone(source);
+
+    // OneShot + DEFAULT + output_token_limit: 0：移除思考字段与 maxTokens，应用 top_p。
+    expect(
+      apply_request_overrides(
+        create_snapshot({
+          endpoint: mistral_endpoint,
+          thinking_level: "DEFAULT",
+          output_token_limit: 0,
+          generation: { top_p_custom_enable: true, top_p: 0.7 },
+        }),
+        source,
+        { one_shot_signal: new AbortController().signal },
+      ),
+    ).toEqual({ messages: [], top_p: 0.7 });
+    expect(source).toEqual(original);
+
+    // OneShot + 非零上限 + snake_case 扩展：删除对应 SDK camelCase 别名，让扩展生效。
+    expect(
+      apply_request_overrides(
+        create_snapshot({
+          endpoint: mistral_endpoint,
+          thinking_level: "HIGH",
+          output_token_limit: 4096,
+          extra_body: { max_tokens: 1024, reasoning_effort: "low", prompt_mode: "custom" },
+        }),
+        source,
+        { one_shot_signal: new AbortController().signal },
+      ),
+    ).toEqual({
+      messages: [],
+      max_tokens: 1024,
+      reasoning_effort: "low",
+      prompt_mode: "custom",
+    });
+
+    // Agent 模式保留 SDK 自身的 maxTokens 且不注入 OneShot top_p。
+    expect(
+      apply_request_overrides(
+        create_snapshot({
+          endpoint: mistral_endpoint,
+          thinking_level: "HIGH",
+          output_token_limit: 0,
+          generation: { top_p_custom_enable: true, top_p: 0.7 },
+        }),
+        source,
+      ),
+    ).toEqual(source);
+  });
+
+  it("官方 Mistral Responses 剥离自动摘要与加密推理 include，仍保留思考档位和用户扩展覆盖", () => {
+    const source = {
+      input: [{ role: "system", content: "rules" }],
+      reasoning: { effort: "high", summary: "auto" },
+      include: ["reasoning.encrypted_content"],
+    };
+    const snapshot = create_snapshot({
+      api_format: "OpenAIResponses",
+      thinking_level: "HIGH",
+      endpoint: {
+        base_url: MISTRAL_API_BASE_URL,
+        api: "OpenAIResponses",
+        model_id: "glm-5-2",
+        error: null,
+      },
+    });
+    expect(apply_request_overrides(snapshot, source)).toEqual({
+      input: [{ role: "developer", content: "rules" }],
+      reasoning: { effort: "high" },
+    });
+    expect(
+      apply_request_overrides({ ...snapshot, extra_body: { include: ["custom.field"] } }, source),
+    ).toEqual({
+      input: [{ role: "developer", content: "rules" }],
+      reasoning: { effort: "high" },
+      include: ["custom.field"],
     });
   });
 });

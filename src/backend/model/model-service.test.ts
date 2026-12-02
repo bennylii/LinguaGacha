@@ -133,6 +133,32 @@ describe("ModelService 配置管理", () => {
       expect.objectContaining({ method: "GET" }),
     );
   });
+
+  it.each(["OpenAI", "OpenAIResponses"] as const)(
+    "官方 Mistral %s 快照暴露目录思考档位并按 /v1 拉取模型列表",
+    async (api_format) => {
+      const { service, process_fetch } = await create_model_service([
+        create_model({
+          id: "mistral-official",
+          api_format,
+          api_url: "https://api.mistral.ai",
+          model_id: "glm-5-2",
+        }),
+      ]);
+      const snapshot = read_request_model_snapshot(service.get_snapshot());
+      const model = snapshot.models.find((item) => item["id"] === "mistral-official");
+      expect(model?.["available_thinking_levels"]).toEqual(["DEFAULT", "OFF", "HIGH", "MAX"]);
+
+      process_fetch.mockResolvedValue(json_response({ data: [{ id: "glm-5-2" }] }));
+      await expect(
+        service.list_available_models({ model_id: "mistral-official" }),
+      ).resolves.toEqual({ models: [{ id: "glm-5-2", name: "glm-5-2" }] });
+      expect(process_fetch).toHaveBeenCalledWith(
+        "https://api.mistral.ai/v1/models",
+        expect.objectContaining({ method: "GET" }),
+      );
+    },
+  );
   it("目录候选在 Agent 空闲后统一修正配置、切换并发布", async () => {
     const { service, runtime_gate, app_setting_service } = await create_model_service([
       create_model({ thinking: { level: "HIGH" } }),
