@@ -62,6 +62,7 @@ describe("ProjectSwitcher", () => {
 
   async function mount_switcher(args: {
     current_project_path: string;
+    current_project_busy?: boolean;
     recent_projects: Array<{ path: string; name: string }>;
     on_open_in_current_window: (project_path: string) => Promise<void>;
     on_create_project?: () => void;
@@ -75,6 +76,7 @@ describe("ProjectSwitcher", () => {
         <LocaleProvider locale="zh-CN">
           <ProjectSwitcher
             current_project_path={args.current_project_path}
+            current_project_busy={args.current_project_busy}
             recent_projects={args.recent_projects}
             on_open_in_current_window={args.on_open_in_current_window}
             on_create_project={args.on_create_project ?? vi.fn()}
@@ -225,10 +227,11 @@ describe("ProjectSwitcher", () => {
     expect(on_open_in_current_window).toHaveBeenCalledWith("E:/projects/remote.lg");
   });
 
-  it("未打开的最近工程子菜单可发起改名，当前工程暂不提供该项", async () => {
+  it("空闲当前工程与未打开最近工程均可发起改名，繁忙时仅禁用当前工程改名", async () => {
     const on_rename_project = vi.fn();
     await mount_switcher({
       current_project_path: "E:/projects/current.lg",
+      current_project_busy: false,
       recent_projects: [
         { path: "E:/projects/current.lg", name: "current" },
         { path: "E:/projects/closed.lg", name: "closed" },
@@ -237,6 +240,16 @@ describe("ProjectSwitcher", () => {
       on_rename_project,
     });
 
+    await open_menu();
+    await act(async () => {
+      find_menu_item("修改工程名称").click();
+    });
+    expect(on_rename_project).toHaveBeenCalledExactlyOnceWith({
+      path: "E:/projects/current.lg",
+      name: "current",
+    });
+
+    on_rename_project.mockReset();
     await open_menu();
     const closed_trigger = Array.from(
       document.querySelectorAll<HTMLElement>('[data-slot="dropdown-menu-sub-trigger"]'),
@@ -250,13 +263,42 @@ describe("ProjectSwitcher", () => {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
+    const submenu_rename = Array.from(
+      document.querySelectorAll<HTMLElement>(
+        '[data-slot="dropdown-menu-sub-content"] [data-slot="dropdown-menu-item"]',
+      ),
+    ).find((element) => element.textContent?.includes("修改工程名称") ?? false);
+    if (submenu_rename === undefined) throw new Error("未找到最近工程子菜单改名项。");
     await act(async () => {
-      find_menu_item("修改工程名称").click();
+      submenu_rename.click();
     });
 
     expect(on_rename_project).toHaveBeenCalledExactlyOnceWith({
       path: "E:/projects/closed.lg",
       name: "closed",
     });
+
+    // 繁忙状态下重新挂载：当前工程改名项禁用。
+    on_rename_project.mockReset();
+    await act(async () => {
+      root?.render(
+        <LocaleProvider locale="zh-CN">
+          <ProjectSwitcher
+            current_project_path="E:/projects/current.lg"
+            current_project_busy={true}
+            recent_projects={[
+              { path: "E:/projects/current.lg", name: "current" },
+              { path: "E:/projects/closed.lg", name: "closed" },
+            ]}
+            on_open_in_current_window={vi.fn(async () => {})}
+            on_create_project={vi.fn()}
+            on_rename_project={on_rename_project}
+          />
+        </LocaleProvider>,
+      );
+    });
+    await open_menu();
+    const busy_current_rename = find_menu_item("修改工程名称");
+    expect(busy_current_rename.getAttribute("aria-disabled")).toBe("true");
   });
 });

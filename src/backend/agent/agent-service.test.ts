@@ -4749,6 +4749,20 @@ describe("AgentService", () => {
     ]);
   });
 
+  it("挂起工程对话时不提前广播 inactive，恢复后保持同一 chatId", async () => {
+    const { service, publish } = await create_service();
+    const initial_chat_id = service.get_snapshot().chatId;
+    expect(initial_chat_id).not.toBeNull();
+    publish.mockClear();
+
+    await service.suspend_project_chat();
+    expect(publish).not.toHaveBeenCalled();
+
+    await service.resume_project_chat("test.lg");
+    expect(service.get_snapshot().chatId).toBe(initial_chat_id);
+    expect(publish).toHaveBeenCalled();
+  });
+
   it("分页读取窗口并拒绝失效游标与非法页大小", async () => {
     const { service } = await create_service();
     for (const text of ["第一轮", "第二轮"]) {

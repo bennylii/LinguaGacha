@@ -1016,12 +1016,15 @@ export class AgentService {
     }
     return this.ack();
   }
-  /** 旧工程回写前落盘 SDK 写入并关闭入口；公开工程尚未切换。 */
+  /** 旧工程回写前落盘 SDK 写入并关闭入口；公开工程尚未切换，不提前广播 inactive 以免清空输入草稿。 */
   public suspend_project_chat(): Promise<void> {
-    return this.transition(async () => {
-      this.chat?.log.reset("project");
-      await this.close_chat("project_change");
-    });
+    return this.transition(
+      async () => {
+        this.chat?.log.reset("project");
+        await this.close_chat("project_change");
+      },
+      { publish: false },
+    );
   }
 
   /** 回写失败时恢复同一持久化对话，不重放已结算的操作。 */
@@ -2039,19 +2042,22 @@ export class AgentService {
     this.publish_snapshot();
   }
   /** 命令和工程生命周期共用关闭屏障。所有权切换只在旧使用者收尾后发生。 */
-  private transition(operation: () => Promise<void>): Promise<void> {
+  private transition(
+    operation: () => Promise<void>,
+    options: { publish?: boolean } = {},
+  ): Promise<void> {
     this.cancel_auto_resume(false);
     this.cancel_auto_continue(false);
     if (this.chat_reset !== null)
       return this.chat_reset.then(
-        () => this.transition(operation),
-        () => this.transition(operation),
+        () => this.transition(operation, options),
+        () => this.transition(operation, options),
       ); // 前一次失败由原调用方接收，后续生命周期仍须执行。
     const pending = operation();
     this.chat_reset = pending;
     return pending.finally(() => {
       if (this.chat_reset === pending) this.chat_reset = null;
-      this.publish_snapshot(true);
+      if (options.publish !== false) this.publish_snapshot(true);
     });
   }
 

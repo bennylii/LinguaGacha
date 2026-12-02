@@ -15,6 +15,7 @@ import { is_portable_file_name } from "@shared/utils/file-name";
 export type ProjectRenameDialogProps = {
   name: string;
   submitting: boolean;
+  confirm_disabled?: boolean | undefined;
   on_close: () => void;
   on_submit: (new_name: string) => Promise<void>;
 };
@@ -31,6 +32,9 @@ export function ProjectRenameDialog(props: ProjectRenameDialogProps): JSX.Elemen
 
   /** 原样确认直接关闭，允许保留旧工程已有的名称。 */
   function submit(): void | Promise<void> {
+    if (props.confirm_disabled === true) {
+      return;
+    }
     const trimmed = name.trim();
     if (name === original_name || trimmed === original_name) {
       props.on_close();
@@ -51,7 +55,12 @@ export function ProjectRenameDialog(props: ProjectRenameDialogProps): JSX.Elemen
       size="sm"
       submitting={props.submitting}
       onClose={props.on_close}
-      primaryAction={{ label: t("app.action.confirm"), shortcut: "submit", onSelect: submit }}
+      primaryAction={{
+        label: t("app.action.confirm"),
+        shortcut: "submit",
+        disabled: props.confirm_disabled === true,
+        onSelect: submit,
+      }}
     >
       <InputGroup>
         <InputGroupInput

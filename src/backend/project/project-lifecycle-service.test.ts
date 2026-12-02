@@ -1789,11 +1789,12 @@ describe("ProjectLifecycleService", () => {
       );
 
       const session_state = create_session_state({ loaded: true, projectPath: sibling_path });
+      const runtime_gate = new RuntimeOperationGate();
       let remote_owner: { pid: number; current: boolean } | null = null;
       const service = new ProjectLifecycleService(
         new GameDirectoryOperations(),
         database,
-        create_runtime_gate(false),
+        runtime_gate,
         session_state,
         settings,
         paths,
@@ -1832,9 +1833,14 @@ describe("ProjectLifecycleService", () => {
         service.rename_project({ path: source_path, new_name: "bad/name" }),
       ).rejects.toMatchObject({ code: "request.validation_failed" });
 
-      await expect(
-        service.rename_project({ path: sibling_path, new_name: "beta-2" }),
-      ).rejects.toMatchObject({ code: "runtime.busy" });
+      const active_lease = runtime_gate.begin_runtime("agent");
+      try {
+        await expect(
+          service.rename_project({ path: sibling_path, new_name: "beta-2" }),
+        ).rejects.toMatchObject({ code: "runtime.busy" });
+      } finally {
+        runtime_gate.finish_runtime(active_lease);
+      }
 
       remote_owner = { pid: 9999, current: false };
       await expect(
@@ -1856,6 +1862,184 @@ describe("ProjectLifecycleService", () => {
       expect(fs.existsSync(path.join(root, "projects", "alpha-rollback.lg"))).toBe(false);
       expect(snapshots.read(source_path)?.text).toBe("snapshot-alpha");
     } finally {
+      await database.close();
+    }
+  });
+
+  it("重命名当前已打开的空闲工程时收尾 WAL、搬迁文件与快照、更新登记并重挂会话", async () => {
+    const { a, b, root, database, session_state, registry, observer } =
+      await create_release_fixture();
+    const paths = new AppPathService({
+      appRoot: root,
+      builtinRoot: path.join(root, "builtin"),
+    });
+    const published: Array<{ topic: string; payload: unknown }> = [];
+    const settings = new AppSettingService(paths, {
+      publish: (topic, payload) => {
+        published.push({ topic, payload });
+      },
+    });
+    const snapshots = new RemoteSnapshotStore({ paths });
+    const cache = new CacheManager({
+      database,
+      logManager: null,
+      workerClient: new ComputeWorkerClient({ execution: { kind: "in_process" } }),
+    });
+    const close_participant = {
+      suspend: vi.fn(async () => undefined),
+      resume: vi.fn(async () => undefined),
+    };
+    const lifecycle = new ProjectLifecycleService(
+      new GameDirectoryOperations(),
+      database,
+      new RuntimeOperationGate(),
+      session_state,
+      settings,
+      paths,
+      create_log_manager(),
+      cache,
+      new ProjectWriteStore(database, () => undefined, null),
+      create_pdf_execution(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        project_lock: new ProjectFileLock({ retries: 0 }),
+        remote_snapshots: snapshots,
+        find_project_owner: (project_path) => observer.find_project_owner(project_path),
+      },
+    );
+    lifecycle.bind_project_close_participant(close_participant);
+
+    try {
+      await lifecycle.load_project({ path: a });
+      settings.add_recent_project({ path: a });
+      await save_release_prompt(database, a);
+      snapshots.write(
+        a,
+        { origin: "https://n.novelia.cc", kind: "web", provider_id: "kakuyomu", novel_id: "11" },
+        "snapshot-a",
+      );
+      published.length = 0;
+
+      // 预检撞名在关闭会话前失败，不触发 Agent suspend。
+      await expect(
+        lifecycle.rename_project({ path: a, new_name: "b" }),
+      ).rejects.toMatchObject({ code: "project.already_exists" });
+      expect(close_participant.suspend).not.toHaveBeenCalled();
+
+      const renamed = await lifecycle.rename_project({ path: a, new_name: "a-renamed" });
+      const renamed_path = fs.realpathSync(path.join(root, "a-renamed.lg"));
+      expect(close_participant.suspend).toHaveBeenCalledOnce();
+      expect(fs.existsSync(a)).toBe(false);
+      expect(fs.existsSync(`${a}-wal`)).toBe(false);
+      expect(fs.existsSync(`${a}-shm`)).toBe(false);
+      expect(fs.existsSync(renamed_path)).toBe(true);
+      expect(snapshots.read(a)).toBeNull();
+      expect(snapshots.read(renamed_path)?.text).toBe("snapshot-a");
+      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: renamed_path });
+      expect(cache.snapshot()).toMatchObject({ projectPath: renamed_path, freshness: "fresh" });
+      expect(await observer.find_project_owner(a)).toBeNull();
+      expect(await observer.find_project_owner(renamed_path)).toMatchObject({ pid: 12345 });
+      expect(renamed.project).toMatchObject({ path: renamed_path, loaded: true });
+      expect(renamed.settings.recent_projects).toEqual([
+        expect.objectContaining({ path: renamed_path, name: "a-renamed" }),
+      ]);
+      expect(published).toContainEqual({
+        topic: "settings.changed",
+        payload: expect.objectContaining({ keys: ["recent_projects"] }),
+      });
+
+      // 大小写改名在同一路径键下也能解除旧屏障后重新读取并挂载。
+      const cased = await lifecycle.rename_project({ path: renamed_path, new_name: "A-Renamed" });
+      const cased_path = fs.realpathSync(path.join(root, "A-Renamed.lg"));
+      expect(cased.project).toMatchObject({ path: cased_path, loaded: true });
+      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: cased_path });
+      expect(
+        read_main_file_copy(cased_path, path.join(root, "cased-copy.lg")),
+      ).toMatchObject({ text: "已保存提示词", prompts: 1, integrity: "ok" });
+
+      // 已打开工程从最近列表中移除后，仍可按活跃会话身份改名。
+      settings.remove_recent_project({ path: cased_path });
+      const detached = await lifecycle.rename_project({ path: cased_path, new_name: "a-detached" });
+      const detached_path = fs.realpathSync(path.join(root, "a-detached.lg"));
+      expect(detached.project).toMatchObject({ path: detached_path, loaded: true });
+      expect(detached.settings.recent_projects).toEqual([]);
+      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: detached_path });
+      expect(fs.existsSync(b)).toBe(true);
+    } finally {
+      await cache.dispose();
+      await registry.stop();
+      await database.close();
+    }
+  });
+
+  it("当前工程改名在设置失败时回滚并恢复旧会话，在重挂失败时卸载会话并返回重载指引", async () => {
+    const { a, root, database, session_state, registry } = await create_release_fixture();
+    const paths = new AppPathService({
+      appRoot: root,
+      builtinRoot: path.join(root, "builtin"),
+    });
+    const settings = new AppSettingService(paths);
+    const cache = new CacheManager({
+      database,
+      logManager: null,
+      workerClient: new ComputeWorkerClient({ execution: { kind: "in_process" } }),
+    });
+    const lifecycle = new ProjectLifecycleService(
+      new GameDirectoryOperations(),
+      database,
+      new RuntimeOperationGate(),
+      session_state,
+      settings,
+      paths,
+      create_log_manager(),
+      cache,
+      new ProjectWriteStore(database, () => undefined, null),
+      create_pdf_execution(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { project_lock: new ProjectFileLock({ retries: 0 }) },
+    );
+
+    try {
+      await lifecycle.load_project({ path: a });
+      settings.add_recent_project({ path: a });
+
+      vi.spyOn(settings, "replace_recent_project_path").mockImplementationOnce(() => {
+        throw new Error("settings write failed");
+      });
+      await expect(
+        lifecycle.rename_project({ path: a, new_name: "a-rolled-back" }),
+      ).rejects.toMatchObject({ code: "file.io_failed" });
+      expect(fs.existsSync(a)).toBe(true);
+      expect(fs.existsSync(path.join(root, "a-rolled-back.lg"))).toBe(false);
+      expect(session_state.snapshot()).toEqual({ loaded: true, projectPath: a });
+      expect(cache.snapshot()).toMatchObject({ projectPath: a, freshness: "fresh" });
+
+      // 文件已改名但重读/重挂失败时，卸载旧会话避免指向已消失路径。
+      vi.spyOn(database, "read").mockRejectedValueOnce(new Error("reopen failed"));
+      const committed_path = path.join(fs.realpathSync(root), "a-reopen-failed.lg");
+      await expect(
+        lifecycle.rename_project({ path: a, new_name: "a-reopen-failed" }),
+      ).rejects.toMatchObject({
+        code: "data.committed_sync_failed",
+        public_details: {
+          committed: true,
+          path: committed_path,
+          action: "reload_project",
+        },
+      });
+      expect(fs.existsSync(a)).toBe(false);
+      expect(fs.existsSync(committed_path)).toBe(true);
+      expect(session_state.snapshot()).toEqual({ loaded: false, projectPath: "" });
+      expect(cache.snapshot()).toMatchObject({ projectPath: "", freshness: "empty" });
+    } finally {
+      await cache.dispose();
+      await registry.stop();
       await database.close();
     }
   });

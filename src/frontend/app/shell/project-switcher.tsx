@@ -1,5 +1,5 @@
 import { type JSX, useCallback, useState } from "react";
-import { ChevronsUpDown, FilePlus, FolderKanban } from "lucide-react";
+import { ChevronsUpDown, FilePlus, FolderKanban, Pencil } from "lucide-react";
 
 import { api_fetch } from "@frontend/app/desktop/desktop-api";
 import { push_error_toast } from "@frontend/app/feedback/desktop-toast";
@@ -34,6 +34,7 @@ export type ProjectSwitcherRecentProject = {
 
 type ProjectSwitcherProps = {
   current_project_path: string;
+  current_project_busy?: boolean | undefined;
   recent_projects: readonly ProjectSwitcherRecentProject[];
   on_open_in_current_window: (project_path: string) => Promise<void>;
   on_create_project: () => void;
@@ -142,6 +143,20 @@ export function ProjectSwitcher(props: ProjectSwitcherProps): JSX.Element {
               )}
             </span>
           </AppDropdownMenuItem>
+          {props.current_project_path !== "" && props.on_rename_project !== undefined ? (
+            <AppDropdownMenuItem
+              disabled={props.current_project_busy === true}
+              onClick={() => {
+                props.on_rename_project?.({
+                  path: props.current_project_path,
+                  name: current_project_name,
+                });
+              }}
+            >
+              <Pencil size={16} aria-hidden="true" />
+              {t("app.project_switcher.rename")}
+            </AppDropdownMenuItem>
+          ) : null}
         </AppDropdownMenuGroup>
 
         <AppDropdownMenuSeparator />
@@ -207,9 +222,12 @@ export function ProjectSwitcher(props: ProjectSwitcherProps): JSX.Element {
                   >
                     {t("app.project_switcher.open_new")}
                   </AppDropdownMenuItem>
-                  {props.on_rename_project !== undefined &&
-                  project.path !== props.current_project_path ? (
+                  {props.on_rename_project !== undefined ? (
                     <AppDropdownMenuItem
+                      disabled={
+                        project.path === props.current_project_path &&
+                        props.current_project_busy === true
+                      }
                       onClick={() => {
                         props.on_rename_project?.(project);
                       }}

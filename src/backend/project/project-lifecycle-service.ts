@@ -741,13 +741,15 @@ export class ProjectLifecycleService {
   }
 
   /**
-   * 重命名最近工程的 `.lg` 文件并同步最近列表与远端快照；设置写入失败时恢复原文件名。
+   * 重命名已关闭最近工程或当前空闲工程的 `.lg` 文件，并同步最近列表、远端快照与会话登记。
    */
-  public async rename_project(body: JsonRecord): Promise<SettingsSnapshotResponse> {
+  public async rename_project(
+    body: JsonRecord,
+  ): Promise<SettingsSnapshotResponse & { project?: JsonRecord }> {
     return await this.runtime_gate.run_project_write(async () => {
-      const recent_path = body["path"];
+      const requested_path = body["path"];
       const new_name = body["new_name"];
-      if (typeof recent_path !== "string" || recent_path === "") {
+      if (typeof requested_path !== "string" || requested_path === "") {
         throw new AppErrors.AppError("request.validation_failed", {
           public_details: { field: "path" },
         });
@@ -759,13 +761,27 @@ export class ProjectLifecycleService {
       }
       validate_file_name(new_name, { field: "new_name" });
 
-      if (
-        !this.app_setting_service.has_recent_project(recent_path) ||
-        !this.native_fs.exists(recent_path)
-      ) {
+      const session = this.session_state.snapshot();
+      const loaded_identity =
+        session.loaded && session.projectPath !== ""
+          ? this.build_path_identity_key(session.projectPath)
+          : null;
+      const requested_exists = this.native_fs.exists(requested_path);
+      const is_current_project =
+        loaded_identity !== null &&
+        (this.build_path_identity_key(requested_path) === loaded_identity ||
+          (requested_exists &&
+            this.build_path_identity_key(this.native_fs.real_path(requested_path)) ===
+              loaded_identity));
+
+      if (is_current_project) {
+        return await this.rename_current_project(session.projectPath, requested_path, new_name);
+      }
+
+      if (!this.app_setting_service.has_recent_project(requested_path) || !requested_exists) {
         throw new AppErrors.AppError("project.not_found");
       }
-      const project_path = this.native_fs.real_path(recent_path);
+      const project_path = this.native_fs.real_path(requested_path);
       if (
         path.extname(project_path).toLowerCase() !== PROJECT_FILE_EXTENSION ||
         !this.native_fs.stat(project_path).isFile()
@@ -773,16 +789,6 @@ export class ProjectLifecycleService {
         throw new AppErrors.AppError("request.validation_failed", {
           public_details: { field: "path" },
         });
-      }
-
-      const source_identity = this.build_path_identity_key(project_path);
-      const session = this.session_state.snapshot();
-      if (
-        session.loaded &&
-        this.build_path_identity_key(session.projectPath) === source_identity
-      ) {
-        // 已打开工程改名由后续关闭重挂流程处理，此处先明确拒绝。
-        throw new AppErrors.AppError("runtime.busy");
       }
 
       if (this.find_project_owner !== null) {
@@ -796,9 +802,10 @@ export class ProjectLifecycleService {
 
       const target_path = path.join(path.dirname(project_path), new_name + PROJECT_FILE_EXTENSION);
       if (target_path === project_path) {
-        return this.app_setting_service.replace_recent_project_path(recent_path, recent_path);
+        return this.app_setting_service.read_settings_snapshot();
       }
 
+      const source_identity = this.build_path_identity_key(project_path);
       if (
         this.find_project_owner !== null &&
         this.build_path_identity_key(target_path) !== source_identity
@@ -811,31 +818,20 @@ export class ProjectLifecycleService {
 
       return await this.run_with_project_lock(project_path, async () => {
         await this.database.move_project_file(project_path, target_path);
-        let snapshot_moved = false;
-        try {
-          snapshot_moved = this.remote_snapshots?.move(project_path, target_path) ?? false;
-        } catch (error) {
-          // 快照迁移失败不阻断改名，下次远端同步按缺失基线安全回退。
-          this.log_manager.warning("工程改名后迁移远端快照失败。", {
-            source: "project",
-            error,
-          });
-        }
+        const snapshot_moved = this.try_move_remote_snapshot(project_path, target_path);
 
-        let response: SettingsSnapshotResponse;
+        let recent_changed = false;
         try {
           // 数据库队列等待期间，最近记录可能被移除。设置服务按提交时的列表更新。
-          response = this.app_setting_service.replace_recent_project_path(recent_path, target_path);
+          recent_changed = this.app_setting_service.replace_recent_project_path(
+            requested_path,
+            target_path,
+            { require_existing: true },
+          );
         } catch (error) {
           try {
             await this.database.move_project_file(target_path, project_path);
-            if (snapshot_moved) {
-              try {
-                this.remote_snapshots?.move(target_path, project_path);
-              } catch {
-                // 远端快照回滚失败不覆盖主回滚结果。
-              }
-            }
+            if (snapshot_moved) this.try_rollback_remote_snapshot(target_path, project_path);
           } catch (cleanup) {
             throw new AppErrors.AppError("data.committed_sync_failed", {
               message: `The project was renamed, but its recent entry could not be updated. Project file: ${target_path}`,
@@ -846,10 +842,164 @@ export class ProjectLifecycleService {
           if (AppErrors.is_app_error(error)) throw error;
           throw new AppErrors.AppError("file.io_failed", { cause: error });
         }
-        this.app_setting_service.publish_settings_changed(["recent_projects"]);
-        return response;
+        if (recent_changed) this.app_setting_service.publish_settings_changed(["recent_projects"]);
+        return this.app_setting_service.read_settings_snapshot();
       });
     });
+  }
+
+  /**
+   * 当前已打开且空闲的工程改名：先预检目标，再经由标准关闭链路收尾 WAL、搬迁文件并重挂会话。
+   */
+  private async rename_current_project(
+    loaded_path: string,
+    requested_path: string,
+    new_name: string,
+  ): Promise<SettingsSnapshotResponse & { project?: JsonRecord }> {
+    if (!this.native_fs.exists(loaded_path)) {
+      throw new AppErrors.AppError("project.not_found");
+    }
+    const project_path = this.native_fs.real_path(loaded_path);
+    if (
+      path.extname(project_path).toLowerCase() !== PROJECT_FILE_EXTENSION ||
+      !this.native_fs.stat(project_path).isFile()
+    ) {
+      throw new AppErrors.AppError("request.validation_failed", {
+        public_details: { field: "path" },
+      });
+    }
+
+    const target_path = path.join(path.dirname(project_path), new_name + PROJECT_FILE_EXTENSION);
+    if (target_path === project_path) {
+      return {
+        ...this.app_setting_service.read_settings_snapshot(),
+        ...this.build_loaded_project_response(project_path, this.cache.languages.readBlock()),
+      };
+    }
+
+    const source_identity = this.build_path_identity_key(project_path);
+    if (
+      this.find_project_owner !== null &&
+      this.build_path_identity_key(target_path) !== source_identity
+    ) {
+      const target_owner = await this.find_project_owner(target_path);
+      if (target_owner !== null) {
+        throw new AppErrors.AppError("project.already_exists");
+      }
+    }
+    // 关闭活会话前先预检目标和副文件，常见撞名不触发停服重开。
+    this.database.check_rename_project_target(project_path, target_path);
+
+    const recent_path = this.app_setting_service.has_recent_project(requested_path)
+      ? requested_path
+      : this.app_setting_service.has_recent_project(loaded_path)
+        ? loaded_path
+        : project_path;
+
+    return await this.run_with_project_lock(project_path, async () => {
+      let file_committed = false;
+      return await this.finish_project_close(
+        loaded_path,
+        async (release_barriers) => {
+          await this.database.move_project_file(project_path, target_path);
+          const snapshot_moved = this.try_move_remote_snapshot(project_path, target_path);
+          const next_path = this.native_fs.real_path(target_path);
+
+          let recent_changed = false;
+          try {
+            // 已打开工程的身份由活跃会话提供，不强求它仍在最近工程列表中。
+            recent_changed = this.app_setting_service.replace_recent_project_path(
+              recent_path,
+              next_path,
+              { require_existing: false },
+            );
+          } catch (error) {
+            try {
+              await this.database.move_project_file(next_path, project_path);
+              if (snapshot_moved) this.try_rollback_remote_snapshot(next_path, project_path);
+            } catch (cleanup) {
+              file_committed = true;
+              release_barriers();
+              await this.clear_session_after_committed_rename(loaded_path);
+              throw new AppErrors.AppError("data.committed_sync_failed", {
+                message: `The project was renamed, but its recent entry could not be updated. Project file: ${next_path}`,
+                cause: new AggregateError([error, cleanup], "Project rename rollback failed."),
+                public_details: { committed: true, path: next_path, action: "reload_project" },
+              });
+            }
+            if (AppErrors.is_app_error(error)) throw error;
+            throw new AppErrors.AppError("file.io_failed", { cause: error });
+          }
+
+          file_committed = true;
+          // 大小写改名在 Windows 上共享同一路径键，重读新路径前必须先解除旧路径屏障。
+          release_barriers();
+          try {
+            const snapshot = await this.database.read(next_path, (reader) =>
+              new ProjectDataReader(reader).read_snapshot(next_path),
+            );
+            this.cache.clearProject(loaded_path);
+            this.cache.installProject(next_path, snapshot);
+            await this.session_state.mark_loaded(next_path);
+            return {
+              ...this.app_setting_service.read_settings_snapshot(),
+              ...this.build_loaded_project_response(next_path, snapshot.languages),
+            };
+          } catch (cause) {
+            await this.clear_session_after_committed_rename(loaded_path);
+            throw new AppErrors.AppError("data.committed_sync_failed", {
+              cause,
+              public_details: { committed: true, path: next_path, action: "reload_project" },
+            });
+          } finally {
+            if (recent_changed) {
+              this.app_setting_service.publish_settings_changed(["recent_projects"]);
+            }
+          }
+        },
+        async () => {
+          if (!file_committed) {
+            await this.restore_after_publish_failure(loaded_path);
+          }
+        },
+      );
+    });
+  }
+
+  /** 文件已落盘到新路径但重挂失败时卸载旧会话，避免缓存和实例登记继续指向已移走路径。 */
+  private async clear_session_after_committed_rename(previous_path: string): Promise<void> {
+    try {
+      this.cache.clearProject(previous_path);
+    } catch {
+      // 卸载清理不覆盖主错误。
+    }
+    try {
+      await this.session_state.clear();
+    } catch {
+      // 卸载清理不覆盖主错误。
+    }
+  }
+
+  /** 快照迁移失败不阻断改名，下次远端同步按缺失基线安全回退。 */
+  private try_move_remote_snapshot(source_path: string, target_path: string): boolean {
+    try {
+      return this.remote_snapshots?.move(source_path, target_path) ?? false;
+    } catch (error) {
+      this.log_manager.warning("工程改名后迁移远端快照失败。", {
+        source: "project",
+        error,
+      });
+      return false;
+    }
+  }
+
+  /** 远端快照回滚失败不覆盖主回滚结果。 */
+  private try_rollback_remote_snapshot(source_path: string, target_path: string): void {
+    try {
+      this.remote_snapshots?.move(source_path, target_path);
+    } catch {
+      // 回滚阶段仅做尽力恢复，不覆盖主失败原因。
+    }
   }
 
   /** 有跨进程文件锁时在锁内执行磁盘搬迁，避免与远端同步等跨进程写入冲突。 */
@@ -898,12 +1048,20 @@ export class ProjectLifecycleService {
   /** 到 checkpoint 成功之前，不撤下 A 的缓存事实、公开状态或登记。 */
   private async finish_project_close<T>(
     project_path: string,
-    publish: () => Promise<T>,
+    publish: (release_barriers: () => void) => Promise<T>,
     on_publish_failure?: () => Promise<void>,
   ): Promise<T> {
     const resume_session_reads = this.session_state.suspend_session_reads(project_path);
     let resume_reads = (): void => undefined;
     let resume_database_access = (): void => undefined;
+    let barriers_released = false;
+    const release_barriers = (): void => {
+      if (barriers_released) return;
+      barriers_released = true;
+      resume_database_access();
+      resume_reads();
+      resume_session_reads();
+    };
     const participant = this.close_participant;
     let participant_suspended = false;
     try {
@@ -917,9 +1075,7 @@ export class ProjectLifecycleService {
       resume_database_access = this.database.suspend_project_access(project_path);
       await this.database.close_project(project_path);
     } catch (error) {
-      resume_database_access();
-      resume_reads();
-      resume_session_reads();
+      release_barriers();
       if (participant_suspended && participant !== null) {
         try {
           await participant.resume(project_path);
@@ -933,18 +1089,14 @@ export class ProjectLifecycleService {
       throw error;
     }
     try {
-      return await publish();
+      return await publish(release_barriers);
     } catch (error) {
       // 发布失败恢复原工程快照前先解除屏障，避免恢复读取被自身拦截。
-      resume_database_access();
-      resume_reads();
-      resume_session_reads();
+      release_barriers();
       await on_publish_failure?.();
       throw error;
     } finally {
-      resume_database_access();
-      resume_reads();
-      resume_session_reads();
+      release_barriers();
     }
   }
 

@@ -30,13 +30,17 @@ describe("ProjectRenameDialog", () => {
     host.remove();
   });
 
-  async function render_dialog(name: string): Promise<void> {
+  async function render_dialog(
+    name: string,
+    options: { confirm_disabled?: boolean } = {},
+  ): Promise<void> {
     await act(async () => {
       root.render(
         <LocaleProvider locale="zh-CN">
           <ProjectRenameDialog
             name={name}
             submitting={false}
+            confirm_disabled={options.confirm_disabled}
             on_close={on_close}
             on_submit={on_submit}
           />
@@ -81,6 +85,17 @@ describe("ProjectRenameDialog", () => {
     await render_dialog("demo");
     await submit_name(bad);
     expect(toast).toHaveBeenCalledWith("warning", t("app.feedback.invalid_file_name"));
+    expect(on_submit).not.toHaveBeenCalled();
+    expect(on_close).not.toHaveBeenCalled();
+  });
+
+  it("confirm_disabled 为真时禁用确认按钮且不提交", async () => {
+    await render_dialog("demo", { confirm_disabled: true });
+    const confirm = [...document.querySelectorAll("button")].find((button) =>
+      button.textContent?.startsWith(t("app.action.confirm")),
+    );
+    expect(confirm?.disabled).toBe(true);
+    await submit_name("renamed");
     expect(on_submit).not.toHaveBeenCalled();
     expect(on_close).not.toHaveBeenCalled();
   });

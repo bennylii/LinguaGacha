@@ -37,6 +37,7 @@ import { createProjectChangeSignalStore } from "@frontend/app/state/project-chan
 import {
   type SettingsSnapshot,
   type ProjectSnapshot,
+  type ProjectSnapshotPayload,
   type SettingsSnapshotPayload,
   DesktopStateContext,
   type DesktopStateStores,
@@ -57,10 +58,6 @@ const EMPTY_PROJECT_STATE_IDENTITY: ProjectStateIdentity = {
   path: "",
   epoch: 0,
   phase: "idle",
-};
-
-type ProjectSnapshotPayload = {
-  project?: Partial<ProjectSnapshot>;
 };
 
 type TaskSnapshotPayload = {
@@ -322,15 +319,28 @@ export function DesktopStateProvider(props: { children: ReactNode }): JSX.Elemen
       const project_path = snapshot.loaded ? snapshot.path.trim() : "";
       if (project_path === "") {
         clear_project_state_identity();
+        set_project_session_status("idle");
         return;
       }
 
       const current_identity = project_state_identity_ref.current;
       if (current_identity.path !== project_path || current_identity.phase === "idle") {
         begin_project_state_session(project_path);
+        set_project_session_status("warming");
       }
     },
     [begin_project_state_session, clear_project_state_identity],
+  );
+
+  // 本地切换、创建或当前工程改名已拿到权威快照时直接应用，并屏蔽在途旧补读。
+  const apply_project_snapshot = useCallback(
+    (payload: ProjectSnapshotPayload): ProjectSnapshot => {
+      project_snapshot_request_ref.current += 1;
+      const next_snapshot = normalize_project_snapshot(payload);
+      sync_project_snapshot(next_snapshot);
+      return next_snapshot;
+    },
+    [sync_project_snapshot],
   );
 
   // HTTP 回流和 SSE 都可补读，按请求顺序与会话身份隔离迟到响应。
@@ -736,6 +746,7 @@ export function DesktopStateProvider(props: { children: ReactNode }): JSX.Elemen
       set_project_session_status,
       set_pending_target_route,
       apply_settings_snapshot,
+      apply_project_snapshot,
       refresh_project_snapshot,
       refresh_project_state,
       commit_project_write,
@@ -753,6 +764,7 @@ export function DesktopStateProvider(props: { children: ReactNode }): JSX.Elemen
     pending_target_route,
     is_app_language_updating,
     apply_settings_snapshot,
+    apply_project_snapshot,
     commit_project_write,
     refresh_project_snapshot,
     refresh_project_state,

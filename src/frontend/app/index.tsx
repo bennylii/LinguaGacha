@@ -150,7 +150,16 @@ function AppContent(): JSX.Element {
   const log_badge_project_path_ref = useRef<string | null>(null);
   // 新窗口启动是进程级副作用，重复点击只会产生空窗口，因此在宿主返回前阻止再次提交。
   const is_opening_project_home_window_ref = useRef(false);
-  const project_rename = useProjectRename();
+  const is_runtime_busy_now = runtime_snapshot.owner !== null;
+  const project_rename = useProjectRename({
+    before_rename_current: prepare_page_leave,
+    is_current_busy: is_runtime_busy_now,
+    keep_route: () => {
+      if (selected_route !== DEFAULT_ROUTE_ID) {
+        set_pending_target_route(selected_route);
+      }
+    },
+  });
   const [log_badge_visible, set_log_badge_visible] = useState<boolean>(false);
   const active_screen = SCREEN_REGISTRY[selected_route] ?? SCREEN_REGISTRY[DEFAULT_ROUTE_ID]!;
   const ScreenComponent = active_screen.component;
@@ -625,6 +634,7 @@ function AppContent(): JSX.Element {
             actions={
               <ProjectSwitcher
                 current_project_path={project_snapshot.loaded ? project_snapshot.path : ""}
+                current_project_busy={is_runtime_busy_now}
                 recent_projects={settings_snapshot.recent_projects}
                 on_open_in_current_window={handle_switch_project}
                 on_create_project={handle_create_project}
@@ -721,6 +731,7 @@ function AppContent(): JSX.Element {
           key={project_rename.target.path}
           name={project_rename.target.name}
           submitting={project_rename.submitting}
+          confirm_disabled={project_rename.confirm_disabled}
           on_close={project_rename.close_rename}
           on_submit={project_rename.submit_rename}
         />

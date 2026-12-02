@@ -115,16 +115,25 @@ export class AppSettingService {
       .some(({ path }) => path === project_path);
   }
 
-  /** 按最新设置替换最近工程路径。调用方在工程文件与设置均已落盘后广播。 */
+  /** 按提交时的设置替换最近记录，返回是否需要广播。 */
   public replace_recent_project_path(
     previous_path: string,
     next_path: string,
-  ): SettingsSnapshotResponse {
+    options: { require_existing?: boolean } = {},
+  ): boolean {
     const current = this.read_setting_entity();
     const setting = current.with_recent_project_path_changed(previous_path, next_path);
-    if (setting === null) throw new AppError("project.not_found");
-    if (setting !== current) this.save_setting(setting.to_json() as JsonRecord);
-    return { settings: setting.to_snapshot() };
+    if (setting === null && (options.require_existing ?? true)) {
+      throw new AppError("project.not_found");
+    }
+    if (setting === null || setting === current) return false;
+    this.save_setting(setting.to_json() as JsonRecord);
+    return true;
+  }
+
+  /** 读取持久设置的 UI 快照，原样提交或已更新时无需额外写盘。 */
+  public read_settings_snapshot(): SettingsSnapshotResponse {
+    return { settings: this.read_setting_entity().to_snapshot() };
   }
 
   /**

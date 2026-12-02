@@ -33,6 +33,7 @@ export type DesktopStateContextValue = {
   set_project_session_status: (status: ProjectSessionStatus) => void;
   set_pending_target_route: (route_id: RouteId | null) => void;
   apply_settings_snapshot: (payload: SettingsSnapshotPayload) => SettingsSnapshot;
+  apply_project_snapshot: (payload: ProjectSnapshotPayload) => ProjectSnapshot;
   refresh_project_snapshot: () => Promise<ProjectSnapshot>;
   refresh_project_state: () => Promise<void>;
   commit_project_write: ProjectWriteCommitter;
@@ -40,6 +41,10 @@ export type DesktopStateContextValue = {
   refresh_settings: () => Promise<SettingsSnapshot>;
   refresh_batch_translation: () => Promise<BatchTranslationSnapshot>;
   refresh_runtime: () => Promise<RuntimeActivitySnapshot>;
+};
+
+export type ProjectSnapshotPayload = {
+  project?: Partial<ProjectSnapshot>;
 };
 
 export type SettingsSnapshotPayload = {
