@@ -358,10 +358,11 @@ describe("ProofreadingCache", () => {
     try {
       await entered.promise;
       revisions.items++;
-      const records = [create_cache_item({ dst: "生命值" })];
-      items[0] = records[0]!;
+      items[0] = create_cache_item({ dst: "生命值" });
       service.applyChange({
-        ...create_delta_change({ items: { mode: "delta", records } }),
+        projectPath: "/project/a.lg",
+        items: { mode: "full", itemCount: items.length },
+        updatedSections: ["items"],
         sectionRevisions: revisions,
       });
       const current = service.sync();
@@ -1150,74 +1151,145 @@ it("撤销同步后，迟到计算结果不能恢复旧工程索引", async () =
   expect(reader.read_items_by_row_ids({ row_ids: ["1"] })).toEqual([]);
 });
 
-it.each(["files", "items"] as const)(
-  "评估进行中发生 %s 变化，按文本依赖决定是否接受结果",
-  async (section) => {
-    let release!: () => void;
-    const pending = new Promise<void>((resolve) => {
-      release = resolve;
+it("首刷合并同一行的多次译文提交，并读取最新文件顺序", async () => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const revisions = { files: 1, items: 1, quality: 1, proofreading: 0 };
+  const items = [
+    create_cache_item({ item_id: 1, file_path: "a.txt" }),
+    create_cache_item({ item_id: 2, file_path: "b.txt" }),
+  ];
+  const cache = create_cache_read_port({ revisions, items });
+  cache.files.readFileEntries = () => [
+    { rel_path: "a.txt", file_type: "TXT", sort_index: 0 },
+    { rel_path: "b.txt", file_type: "TXT", sort_index: 1 },
+  ];
+  const entered = Promise.withResolvers<void>();
+  const worker = create_worker(async () => {
+    entered.resolve();
+    await pending;
+  });
+  const service = new ProofreadingCache({
+    cache,
+    workerClient: worker,
+    queryPort: create_test_reader(cache),
+    readPages: async () => [],
+  });
+  const first = service.sync();
+  await entered.promise;
+  for (const dst of ["中间译文", "生命值"]) {
+    const item = create_cache_item({ file_path: "a.txt", dst });
+    items[0] = item;
+    revisions.items++;
+    service.applyChange(
+      create_delta_change({
+        items: { mode: "delta", records: [item] },
+        sectionRevisions: revisions,
+      }),
+    );
+  }
+  const second = service.sync();
+  revisions.files++;
+  cache.files.readFileEntries = () => [
+    { rel_path: "b.txt", file_type: "TXT", sort_index: 0 },
+    { rel_path: "a.txt", file_type: "TXT", sort_index: 1 },
+  ];
+  service.applyChange(
+    create_delta_change({ updatedSections: ["files"], sectionRevisions: revisions }),
+  );
+  release();
+  const [result, concurrent] = await Promise.all([first, second]);
+  expect(concurrent).toEqual(result);
+  expect(result.data.revisions).toEqual({ ...revisions, pdf: 0 });
+  expect(result.data.files.map((file) => file.file_path)).toEqual(["b.txt", "a.txt"]);
+  const { data: rows } = await service.itemsByRowIds({ row_ids: ["1", "2"] });
+  expect(rows[0]).toMatchObject({ dst: "生命值" });
+  expect(rows[0]?.warnings.map((warning) => warning.code)).not.toContain("GLOSSARY");
+  expect(rows[1]?.warnings.map((warning) => warning.code)).toContain("GLOSSARY");
+  expect(worker.runProofreading).toHaveBeenCalledTimes(1);
+});
+
+it("生产 SQLite 冷构建期间合并行级 delta，提交后一次性追平评估结果", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const revisions = { files: 1, items: 1, quality: 1, proofreading: 0 };
+  const items = [
+    create_cache_item({ item_id: 1, file_path: "a.txt" }),
+    create_cache_item({ item_id: 2, file_path: "b.txt" }),
+  ];
+  const cache = create_cache_read_port({ revisions, items });
+  cache.files.readFileEntries = () => [
+    { rel_path: "a.txt", file_type: "TXT", sort_index: 0 },
+    { rel_path: "b.txt", file_type: "TXT", sort_index: 1 },
+  ];
+  const worker = create_worker(async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  const service = new ProofreadingCache({
+    cache,
+    workerClient: worker,
+    createQueryPort: () =>
+      ProofreadingQuerySession.create({
+        root_dir: null,
+        native_fs: default_native_fs,
+        read_files: () => cache.files.readFileEntries(),
+        text_source: {
+          readItemText: (item_id) => {
+            const item = cache.read_item_sync(item_id);
+            return item === null
+              ? null
+              : {
+                  src: item.src,
+                  dst: item.dst,
+                  name_src: normalize_item_name_field(item.name_src),
+                  name_dst: normalize_item_name_field(item.name_dst),
+                };
+          },
+        },
+      }),
+    readPages: async () => [],
+  });
+  try {
+    const cold_list = service.list({
+      filters: {
+        outcomes: PROOFREADING_OUTCOME_GROUPS.flatMap((group) => [...group.outcome_codes]),
+        files: { mode: "default" },
+        glossary_entry_ids: [],
+        include_without_glossary_miss: true,
+      },
+      keyword: "",
+      scope: "all",
+      is_regex: false,
+      sort_state: null,
     });
-    const revisions = { files: 1, items: 1, quality: 1, proofreading: 0 };
-    const cache = create_cache_read_port({
-      revisions,
-      items: [
-        create_cache_item({ item_id: 1, file_path: "a.txt" }),
-        create_cache_item({ item_id: 2, file_path: "b.txt" }),
-      ],
-    });
-    const files = vi.fn(() => [
-      { rel_path: "a.txt", file_type: "TXT", sort_index: 0 },
-      { rel_path: "b.txt", file_type: "TXT", sort_index: 1 },
-    ]);
-    cache.files.readFileEntries = files;
-    const entered = Promise.withResolvers<void>();
-    const worker = create_worker(async () => {
-      entered.resolve();
-      await pending;
-    });
-    const reader = create_test_reader(cache);
-    const service = new ProofreadingCache({
-      cache,
-      workerClient: worker,
-      queryPort: reader,
-      readPages: async () => [],
-    });
-    const sync = service.sync();
-    const rejected = section === "items" ? expect(sync).rejects.toThrow() : null;
     await entered.promise;
-    revisions[section]++;
-    files.mockReturnValue([
-      { rel_path: "b.txt", file_type: "TXT", sort_index: 0 },
-      { rel_path: "a.txt", file_type: "TXT", sort_index: 1 },
-    ]);
-    await service.applyChange({
-      ...(section === "items"
-        ? create_delta_change()
-        : create_delta_change({
-            updatedSections: ["files"],
-          })),
-      sectionRevisions: revisions,
-    });
-    release();
-    if (rejected !== null) {
-      await rejected;
-      expect(reader.read_items_by_row_ids({ row_ids: ["1", "2"] })).toEqual([]);
-    } else {
-      const result = await sync;
-      expect(result.sectionRevisions.files).toBe(2);
-      expect(result.data.files.map((file) => file.file_path)).toEqual(["b.txt", "a.txt"]);
-      const view = await service.list({
-        filters: result.data.defaultFilters,
-        keyword: "",
-        scope: "all",
-        is_regex: false,
-        sort_state: null,
-      });
-      expect(view.data.window_rows.map((row) => row.row_id)).toEqual(["2", "1"]);
+    for (const dst of ["中间译文", "生命值"]) {
+      const updated = create_cache_item({ item_id: 1, file_path: "a.txt", dst });
+      items[0] = updated;
+      revisions.items++;
+      service.applyChange(
+        create_delta_change({
+          items: { mode: "delta", records: [updated] },
+          sectionRevisions: revisions,
+        }),
+      );
     }
+    release.resolve();
+    const list_result = await cold_list;
+    expect(list_result.sectionRevisions.items).toBe(3);
+    const { data: rows } = await service.itemsByRowIds({ row_ids: ["1", "2"] });
+    expect(rows[0]).toMatchObject({ dst: "生命值" });
+    expect(rows[0]?.warnings.map((warning) => warning.code)).not.toContain("GLOSSARY");
+    expect(rows[1]?.warnings.map((warning) => warning.code)).toContain("GLOSSARY");
     expect(worker.runProofreading).toHaveBeenCalledTimes(1);
-  },
-);
+  } finally {
+    release.resolve();
+    await service.dispose();
+  }
+});
 
 it("生产会话创建遇到存储错误时每个身份只自动重建一次", async () => {
   const cache = create_cache_read_port({});

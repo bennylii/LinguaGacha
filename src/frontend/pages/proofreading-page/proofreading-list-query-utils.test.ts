@@ -264,21 +264,20 @@ describe("proofreading-list-query-utils", () => {
     ).toBe("full");
   });
 
-  it("规范行通知生成去重的 delta", () => {
+  it("条目变更带行 ID 时增量刷新，缺少范围时完整刷新", () => {
     expect(
       resolve_proofreading_refresh_signal({
         seq: 1,
         updated_sections: ["items"],
         results: [
           {
-            items: { mode: "delta", changedIds: [2, 2] },
+            items: { mode: "delta", changedIds: [2] },
           },
         ],
       }),
     ).toEqual({
       seq: 1,
       mode: "delta",
-      itemIds: [2],
     });
     expect(
       resolve_proofreading_refresh_signal({
@@ -289,7 +288,6 @@ describe("proofreading-list-query-utils", () => {
     ).toEqual({
       seq: 2,
       mode: "full",
-      itemIds: [],
     });
   });
 
@@ -300,7 +298,7 @@ describe("proofreading-list-query-utils", () => {
         updated_sections: ["files", "pdf"],
         results: [],
       }),
-    ).toEqual({ seq: 1, mode: "delta", itemIds: [] });
+    ).toEqual({ seq: 1, mode: "delta" });
   });
 
   it("仅校对状态变化为 noop，质量变化为 full，无关 section 不刷新", () => {
@@ -313,7 +311,6 @@ describe("proofreading-list-query-utils", () => {
     ).toEqual({
       seq: 1,
       mode: "noop",
-      itemIds: [],
     });
     expect(
       resolve_proofreading_refresh_signal({

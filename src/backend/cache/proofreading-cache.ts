@@ -53,7 +53,18 @@ type ProofreadingCacheKey = {
 type ProofreadingCacheIdentity = {
   key: ProofreadingCacheKey;
   keyString: string;
+  baseKeyString: string; // 不含 items/proofreading 修订，冷构建期间可合并行级增量。
   sectionRevisions: ProjectDataSectionRevisions;
+};
+
+type ProofreadingSyncJob = {
+  key: ProofreadingCacheKey;
+  keyString: string;
+  baseKeyString: string;
+  controller: AbortController;
+  promise: Promise<ProofreadingSyncState>;
+  latest_revisions: ProofreadingCacheKey["revisions"];
+  pending_delta_records: Map<number, ProjectItemPublicRecord>; // 同行多次提交只保留最新值。
 };
 
 export type ProofreadingCacheResult<TData> = {
@@ -86,12 +97,7 @@ export class ProofreadingCache {
   private pages_revision: number | null = null; // 页面正文只随独立修订补读。
   private synced_key: ProofreadingCacheKey | null = null; // 已同步文本评估的身份，文件和页面独立推进。
   private synced_state: ProofreadingSyncState | null = null; // 最近一次成功同步的公开摘要
-  private sync_job: {
-    key: ProofreadingCacheKey;
-    keyString: string;
-    controller: AbortController;
-    promise: Promise<ProofreadingSyncState>;
-  } | null = null;
+  private sync_job: ProofreadingSyncJob | null = null;
   private sync_settled: Promise<void> = Promise.resolve(); // 失效作业也必须先释放游标、builder 与 worker 上下文。
 
   /**
@@ -466,14 +472,38 @@ export class ProofreadingCache {
     const item_change = change.items;
     const current_key = this.synced_key;
     if (current_key === null || this.synced_state === null) {
-      this.cancel_sync();
+      const job = this.sync_job;
+      if (job === null || job.key.projectPath !== change.projectPath) {
+        return;
+      }
+      const next_revisions = this.to_proofreading_revisions(
+        change.sectionRevisions,
+        job.latest_revisions,
+      );
+      if (
+        change.updatedSections.includes("project") ||
+        this.should_clear_delta_revisions(job.latest_revisions, next_revisions)
+      ) {
+        this.cancel_sync();
+        return;
+      }
+      for (const item of item_change.records) {
+        job.pending_delta_records.set(item.item_id, item);
+      }
+      job.latest_revisions = next_revisions;
       return;
     }
     if (current_key.projectPath !== change.projectPath) {
       return;
     }
-    const next_revisions = this.to_proofreading_revisions(change.sectionRevisions, current_key);
-    if (this.should_clear_delta_identity(current_key, next_revisions)) {
+    const next_revisions = this.to_proofreading_revisions(
+      change.sectionRevisions,
+      current_key.revisions,
+    );
+    if (
+      change.updatedSections.includes("project") ||
+      this.should_clear_delta_revisions(current_key.revisions, next_revisions)
+    ) {
       this.invalidate_evaluation();
       return;
     }
@@ -504,6 +534,12 @@ export class ProofreadingCache {
     const sync_state = await this.ensure_synced(identity);
     // 等待期间源事实可能前进；查询只组装与已发布评估同一修订的正文。
     this.assert_query_identity(identity, sync_state);
+    const synced_key_string = this.synced_key === null ? null : JSON.stringify(this.synced_key);
+    if (synced_key_string === null) {
+      throw new AppErrors.AppError("runtime.cancelled", {
+        diagnostic_context: { reason: "stale_proofreading_sync" },
+      });
+    }
     const port = this.require_query_port_for_read();
     try {
       const data = await read(port);
@@ -511,7 +547,7 @@ export class ProofreadingCache {
       const latest = this.synced_state;
       if (
         latest === null ||
-        JSON.stringify(this.synced_key) !== identity.keyString ||
+        JSON.stringify(this.synced_key) !== synced_key_string ||
         (this.create_query_port !== null && this.query_port !== port)
       ) {
         throw new AppErrors.AppError("runtime.cancelled", {
@@ -579,12 +615,28 @@ export class ProofreadingCache {
         }
       }
     }
-    if (this.sync_job?.keyString === identity.keyString) return this.sync_job.promise;
+    if (
+      this.sync_job !== null &&
+      this.sync_job.baseKeyString === identity.baseKeyString &&
+      this.sync_job.latest_revisions.items === identity.key.revisions.items &&
+      this.sync_job.latest_revisions.proofreading === identity.key.revisions.proofreading
+    ) {
+      return this.sync_job.promise;
+    }
     this.cancel_sync();
     const controller = new AbortController();
     const previous = this.sync_settled;
-    const promise = previous.then(() => this.build_full(identity, controller.signal));
-    const job = { key: identity.key, keyString: identity.keyString, controller, promise };
+    let job!: ProofreadingSyncJob;
+    const promise = previous.then(() => this.build_full(identity, job));
+    job = {
+      key: identity.key,
+      keyString: identity.keyString,
+      baseKeyString: identity.baseKeyString,
+      controller,
+      promise,
+      latest_revisions: { ...identity.key.revisions },
+      pending_delta_records: new Map(),
+    };
     this.sync_job = job;
     // 结算屏障只负责资源顺序；业务错误仍由原始 Promise 交给查询拥有者。
     this.sync_settled = promise.then(
@@ -605,13 +657,22 @@ export class ProofreadingCache {
     }
   }
 
-  private assert_sync_current(identity: ProofreadingCacheIdentity, signal: AbortSignal): void {
+  private assert_sync_current(job: ProofreadingSyncJob): void {
     const current = this.cache.snapshot();
     if (
-      signal.aborted ||
-      current.projectPath !== identity.key.projectPath ||
-      current.epoch !== identity.key.sessionEpoch ||
-      this.build_identity().keyString !== identity.keyString
+      job.controller.signal.aborted ||
+      current.projectPath !== job.key.projectPath ||
+      current.epoch !== job.key.sessionEpoch
+    ) {
+      throw new AppErrors.AppError("runtime.cancelled", {
+        diagnostic_context: { reason: "stale_proofreading_sync" },
+      });
+    }
+    const latest = this.build_identity();
+    if (
+      latest.baseKeyString !== job.baseKeyString ||
+      latest.key.revisions.items !== job.latest_revisions.items ||
+      latest.key.revisions.proofreading !== job.latest_revisions.proofreading
     ) {
       throw new AppErrors.AppError("runtime.cancelled", {
         diagnostic_context: { reason: "stale_proofreading_sync" },
@@ -621,9 +682,10 @@ export class ProofreadingCache {
 
   private async build_full(
     identity: ProofreadingCacheIdentity,
-    signal: AbortSignal,
+    job: ProofreadingSyncJob,
   ): Promise<ProofreadingSyncState> {
-    this.assert_sync_current(identity, signal);
+    const signal = job.controller.signal;
+    this.assert_sync_current(job);
     let port: ProofreadingQueryPort | null = null;
     let builder: ReturnType<ProofreadingQueryPort["begin_evaluated_full"]> | null = null;
     let cursor: AsyncIterableIterator<ProofreadingItemRecord[]> | null = null;
@@ -636,7 +698,7 @@ export class ProofreadingCache {
         }
         this.handle_port_failure(identity.keyString, cause, null, creation);
       });
-      this.assert_sync_current(identity, signal);
+      this.assert_sync_current(job);
       const header = this.build_sync_header(identity);
       const active_builder = port.begin_evaluated_full(header);
       builder = active_builder;
@@ -645,16 +707,33 @@ export class ProofreadingCache {
       );
       await this.worker_client.runProofreading({
         header,
-        batches: this.read_sync_batches(identity, signal, cursor),
+        batches: this.read_sync_batches(job, cursor),
         signal,
         accept: (items, result) => {
-          this.assert_sync_current(identity, signal);
+          this.assert_sync_current(job);
           active_builder.append(items, result);
         },
       });
-      this.assert_sync_current(identity, signal);
-      this.synced_state = active_builder.commit();
-      this.synced_key = identity.key;
+      this.assert_sync_current(job);
+      let state = active_builder.commit();
+      let final_revisions = identity.key.revisions;
+      if (
+        job.pending_delta_records.size > 0 ||
+        job.latest_revisions.items !== final_revisions.items ||
+        job.latest_revisions.proofreading !== final_revisions.proofreading
+      ) {
+        // 冷构建期间的条目增量按行只保留最后一次提交值，提交后一次性重评追平。
+        state = port.apply_item_delta({
+          projectId: identity.key.projectPath,
+          revisions: { ...job.latest_revisions, files: state.revisions.files },
+          upsertItems: Array.from(job.pending_delta_records.values(), (item) =>
+            this.to_runtime_item(item),
+          ),
+        });
+        final_revisions = job.latest_revisions;
+      }
+      this.synced_state = state;
+      this.synced_key = { ...identity.key, revisions: final_revisions };
       return await this.sync_content();
     } catch (cause) {
       if (stale_creation_failure) {
@@ -686,13 +765,12 @@ export class ProofreadingCache {
   }
 
   private async *read_sync_batches(
-    identity: ProofreadingCacheIdentity,
-    signal: AbortSignal,
+    job: ProofreadingSyncJob,
     cursor: AsyncIterableIterator<ProofreadingItemRecord[]>,
   ): AsyncIterableIterator<ProofreadingItemRecord[]> {
     try {
       while (true) {
-        this.assert_sync_current(identity, signal);
+        this.assert_sync_current(job);
         const next = await cursor.next();
         if (next.done) return;
         yield next.value;
@@ -714,12 +792,17 @@ export class ProofreadingCache {
     }
     if (this.pages_revision !== pages_revision) {
       const before = this.cache.snapshot();
-      const key = this.synced_key;
+      const base_key =
+        this.synced_key === null ? null : this.build_base_key_string(this.synced_key);
       const pages = await this.read_pages(before.projectPath);
       const after = this.cache.snapshot();
-      // 数据库排队期间工程或修订可能变化，迟到页面不能写回旧索引。
+      // 数据库排队期间工程或修订可能变化，迟到页面不能写回旧索引；条目热增量不改变基础身份。
       if (
-        key !== this.synced_key ||
+        base_key === null ||
+        this.synced_key === null ||
+        this.synced_state === null ||
+        this.build_base_key_string(this.synced_key) !== base_key ||
+        (this.create_query_port !== null && this.query_port !== port) ||
         before.epoch !== after.epoch ||
         before.projectPath !== after.projectPath ||
         Number(after.sectionRevisions.pdf ?? 0) !== pages_revision ||
@@ -773,8 +856,18 @@ export class ProofreadingCache {
     return {
       key,
       keyString: JSON.stringify(key),
+      baseKeyString: this.build_base_key_string(key),
       sectionRevisions,
     };
+  }
+
+  private build_base_key_string(key: ProofreadingCacheKey): string {
+    return JSON.stringify({
+      projectPath: key.projectPath,
+      sessionEpoch: key.sessionEpoch,
+      quality: key.revisions.quality,
+      processingConfig: key.processingConfig,
+    });
   }
 
   /** 作业头只包含固定身份与规则；正文从批次游标读取，热查询也不生成全量输入。 */
@@ -848,14 +941,14 @@ export class ProofreadingCache {
   /**
    * 质量或倒退 revision 变化需要丢弃当前增量身份。
    */
-  private should_clear_delta_identity(
-    current_key: ProofreadingCacheKey,
+  private should_clear_delta_revisions(
+    current_revisions: ProofreadingCacheKey["revisions"],
     next_revisions: ProofreadingCacheKey["revisions"],
   ): boolean {
     return (
-      next_revisions.quality !== current_key.revisions.quality ||
-      next_revisions.items < current_key.revisions.items ||
-      next_revisions.proofreading < current_key.revisions.proofreading
+      next_revisions.quality !== current_revisions.quality ||
+      next_revisions.items < current_revisions.items ||
+      next_revisions.proofreading < current_revisions.proofreading
     );
   }
 
@@ -864,15 +957,12 @@ export class ProofreadingCache {
    */
   private to_proofreading_revisions(
     sectionRevisions: ProjectDataSectionRevisions,
-    current_key: ProofreadingCacheKey,
+    current_revisions: ProofreadingCacheKey["revisions"],
   ): ProofreadingCacheKey["revisions"] {
     return {
-      items: this.read_number(sectionRevisions.items, current_key.revisions.items),
-      quality: this.read_number(sectionRevisions.quality, current_key.revisions.quality),
-      proofreading: this.read_number(
-        sectionRevisions.proofreading,
-        current_key.revisions.proofreading,
-      ),
+      items: this.read_number(sectionRevisions.items, current_revisions.items),
+      quality: this.read_number(sectionRevisions.quality, current_revisions.quality),
+      proofreading: this.read_number(sectionRevisions.proofreading, current_revisions.proofreading),
     };
   }
 
