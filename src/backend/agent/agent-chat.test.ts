@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
@@ -21,23 +22,25 @@ import {
   type FauxResponseFactory,
 } from "@earendil-works/pi-ai";
 import { ProjectDatabase } from "../database/database-operations";
+import type { LogAppendPayload } from "../../shared/log";
 import type { AgentChatStorage } from "../database/agent-chat-storage";
 import { AgentChat, type AgentExecution } from "./agent-chat";
-import { AgentChatDoc } from "./agent-chat-data";
-import { AgentRuntimeLog } from "./agent-runtime-log";
+import { AgentChatDoc, AGENT_INPUT_ENTRY_KIND } from "./agent-chat-data";
+import { AgentRuntimeLog, type AgentLogContent } from "./agent-runtime-log";
 import { define_agent_tool, agent_tool_result, AgentToolError } from "./tool-definition";
 import { AgentChatView } from "./agent-chat-view";
 
 /** 隔离远程流，事务、提交订阅与历史投影使用真实 Harness。 */
 async function create_chat(
   onChange: () => void = () => {},
-  options: { tools?: ToolRegistration[]; storage?: Storage } = {},
+  options: { tools?: ToolRegistration[]; storage?: Storage; systemPrompt?: () => string } = {},
 ) {
   // 预留窗口，避免 fake 缓存计量差异提前触发自动压缩。
   const provider = fauxProvider({ models: [{ id: "chat-model", contextWindow: 256_000 }] });
   const models = createModels();
   models.setProvider(provider.provider);
-  const append = vi.fn();
+  const append = vi.fn<(payload: LogAppendPayload) => void>();
+  const onModelEvent = vi.fn();
   const chat = await AgentChat.open({
     chatId: "chat-test",
     storage: options.storage ?? new MemoryStorage(),
@@ -48,17 +51,16 @@ async function create_chat(
       { role: "assistant", content: "种子回答" },
     ],
     tools: options.tools ?? [],
-    systemPrompt: () => "测试系统指令",
+    systemPrompt: options.systemPrompt ?? (() => "测试系统指令"),
     skillsPrompt: () => "",
     continueText: () => "继续",
     log: new AgentRuntimeLog({ append }, "chat-test"),
     onChange,
-    onModelEvent: vi.fn(),
-    onReport: vi.fn(),
+    onModelEvent,
   });
   onTestFinished(() => chat.close());
   await chat.configure(provider.getModel(), "off");
-  return { chat, provider, append };
+  return { chat, provider, append, onModelEvent };
 }
 
 it.each(["text", "error", "image"] as const)(
@@ -124,6 +126,111 @@ it("异步投影失败保留错误并拒绝陈旧成功回执", async () => {
   await expect(chat.flush()).rejects.toBe(fault);
 });
 
+it("SDK 扩展报错记录错误身份和原始异常", async () => {
+  const { chat, provider, append } = await create_chat(undefined, {
+    systemPrompt: () => {
+      throw new Error("指令扩展异常");
+    },
+  });
+  provider.setResponses([fauxAssistantMessage("完成")]);
+  await talk(chat, "问题");
+  const failure = append.mock.calls.find(([payload]) => {
+    const content = payload.content as AgentLogContent;
+    return content.event === "operation_end" && content.operation === "sdk";
+  });
+  expect(failure?.[0].error).toMatchObject({
+    context: {
+      kind: "extension_error",
+      extension: "linguagacha",
+      task: { id: expect.any(Number), kind: "pi.generation", conversationId: expect.any(Number) },
+    },
+    cause_chain: [{ message: "指令扩展异常" }],
+  });
+});
+
+it.each(["success", "stopped"] as const)(
+  "串行工具按实际启动出现并记录日志（%s）",
+  async (status) => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const tool = define_agent_tool({
+      name: "sequential_fixture",
+      description: "测试串行调用",
+      parameters: Type.Object({}),
+      executionMode: "sequential",
+      execute: async (_params, api, context) => {
+        if (api.callId === "first") {
+          const signal = context.abortSignal!;
+          using _listener = addAbortListener(signal, () => release.reject(signal.reason));
+          started.resolve();
+          await release.promise;
+        }
+        return agent_tool_result({});
+      },
+    });
+    const { chat, provider, append } = await create_chat(undefined, { tools: [tool] });
+    const tool_entries = () => chat.entries.filter((entry) => entry.kind === "tool_call");
+    const tool_logs = () =>
+      append.mock.calls
+        .map(([payload]) => payload.content as AgentLogContent)
+        .filter((record) => record.event === "tool_start" || record.event === "tool_end");
+    provider.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxToolCall(tool.name, {}, { id: "first" }),
+          fauxToolCall(tool.name, {}, { id: "second" }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("完成"),
+    ]);
+    const running = talk(chat, "依次调用");
+    try {
+      await Promise.race([started.promise, running]);
+      expect(tool_entries()).toMatchObject([{ status: "running" }]);
+      expect(tool_logs()).toMatchObject([
+        {
+          event: "tool_start",
+          tool_call_id: "first",
+          started_at: new Date(tool_entries()[0]!.createdAt).toISOString(),
+        },
+      ]);
+      if (status === "stopped") {
+        chat.execution!.stop_reason = "user";
+        chat.execution!.controller.abort();
+        await chat.stop(chat.execution!, null);
+      }
+    } finally {
+      release.resolve();
+      await running;
+    }
+
+    const logs = tool_logs();
+    const first_end = {
+      event: "tool_end",
+      tool_call_id: "first",
+      status,
+      duration_ms: expect.any(Number),
+    };
+    expect(logs).toMatchObject(
+      status === "success"
+        ? [
+            { event: "tool_start", tool_call_id: "first" },
+            first_end,
+            { event: "tool_start", tool_call_id: "second" },
+            { event: "tool_end", tool_call_id: "second", status },
+          ]
+        : [{ event: "tool_start", tool_call_id: "first" }, first_end],
+    );
+    const first_result = logs.find((record) => record.event === "tool_end")!;
+    const ended_at = Date.parse(first_result.ended_at);
+    expect(tool_entries()).toMatchObject([
+      { status, createdAt: ended_at - first_result.duration_ms! },
+      { status },
+    ]);
+  },
+);
+
 it("工具执行结束后等待 SDK 提交，日志不能提前结算", async () => {
   const storage = new MemoryStorage();
   const committing = Promise.withResolvers<void>(); // SDK 已进入工具回执提交。
@@ -138,13 +245,19 @@ it("工具执行结束后等待 SDK 提交，日志不能提前结算", async ()
   });
   const { chat, provider, append } = await create_chat(() => {}, { tools: [tool], storage });
   const commit = storage.commit.bind(storage);
-  const waiting = vi.spyOn(storage, "commit").mockImplementation(async (writes, context) => {
-    if (writes.some((write) => write.type === "entry" && write.value.kind === "pi.tool-result")) {
-      committing.resolve();
-      await release.promise;
-    }
-    return commit(writes, context);
-  });
+  const waiting = vi
+    .spyOn(storage, "commit")
+    .mockImplementation(async (batches, receive, context) => {
+      if (
+        batches
+          .flat()
+          .some((write) => write.type === "entry" && write.value.kind === "pi.tool-result")
+      ) {
+        committing.resolve();
+        await release.promise;
+      }
+      return commit(batches, receive, context);
+    });
   provider.setResponses([
     fauxAssistantMessage([fauxToolCall("fixture_tool", {})], { stopReason: "toolUse" }),
     fauxAssistantMessage("完成"),
@@ -154,7 +267,11 @@ it("工具执行结束后等待 SDK 提交，日志不能提前结算", async ()
   try {
     await Promise.race([committing.promise, running]);
     chat.log.flush();
-    expect(append.mock.calls.some(([payload]) => payload.content.event === "tool_end")).toBe(false);
+    expect(
+      append.mock.calls.some(
+        ([payload]) => (payload.content as AgentLogContent).event === "tool_end",
+      ),
+    ).toBe(false);
     release.resolve();
     await running;
     chat.log.finish_run("success");
@@ -162,7 +279,7 @@ it("工具执行结束后等待 SDK 提交，日志不能提前结算", async ()
     expect(
       append.mock.calls
         .map(([payload]) => payload)
-        .filter((payload) => payload.content.event === "tool_end"),
+        .filter((payload) => (payload.content as AgentLogContent).event === "tool_end"),
     ).toMatchObject([
       { level: "error", error: { message: "工具原始异常" }, content: { status: "error" } },
     ]);
@@ -205,13 +322,13 @@ it("队列事务失败完整回滚，读出的副本无法修改已提交事实"
       throw new Error("提交失败");
     }),
   ).rejects.toThrow("提交失败");
-  chat.queue.delete(queued.id);
+  chat.queue.read_snapshot(false).items.pop();
   queued.text = "外部改写";
   expect(chat.queue.read_snapshot(false)).toEqual(before);
 });
 
 it("供应商身份在修订后改变，同一分支的生成和压缩共用身份", async () => {
-  const { chat, provider } = await create_chat();
+  const { chat, provider, append, onModelEvent } = await create_chat();
   const respond = vi.fn<FauxResponseFactory>(() => fauxAssistantMessage("完成"));
   provider.setResponses([respond, respond, respond]);
   // 两轮历史超过近期保留预算，使手动压缩实际请求模型。
@@ -219,7 +336,13 @@ it("供应商身份在修订后改变，同一分支的生成和压缩共用身�
   await talk(chat, history);
   await chat.revise_assistant(chat.entries.at(-1)!, "修订回答");
   const execution = await talk(chat, history);
+  onModelEvent.mockClear();
+  append.mockClear();
   expect(await chat.compact("manual", execution)).toEqual({ status: "success" });
+  expect(onModelEvent).not.toHaveBeenCalled();
+  expect(
+    append.mock.calls.map(([payload]) => (payload.content as AgentLogContent).event),
+  ).not.toContain("message");
   expect(respond).toHaveBeenCalledTimes(3);
   const ids = respond.mock.calls.map(([, options]) => options?.sessionId);
   expect(ids[0]).toEqual(expect.any(String));
@@ -233,7 +356,7 @@ it("同一执行取得正常工具进展后可以再次截断恢复，结束时�
     name: "progress_fixture",
     description: "提供正常进展",
     parameters: Type.Object({}),
-    execute: async () => agent_tool_result({ text: "新的工具资料 ".repeat(16_000) }),
+    execute: async () => agent_tool_result({ text: "新的工具资料 ".repeat(32_000) }),
   });
   const { chat, provider } = await create_chat(() => {}, { tools: [tool] });
   const history = "history ".repeat(16_000);
@@ -311,9 +434,6 @@ async function open(store: AgentChatStorage) {
     log: new AgentRuntimeLog({ append }, "chat-test"),
     onChange: vi.fn(),
     onModelEvent: vi.fn(),
-    onReport: (error) => {
-      throw error;
-    },
   });
   return { chat, provider, models, append };
 }
@@ -351,7 +471,12 @@ async function start_round(
 /** 经产品轮次入口提交并结算，供内存与磁盘场景共用。 */
 async function talk(chat: AgentChat, text: string) {
   const execution = await start_round(chat, text);
-  await chat.finish_round(execution, "success", null, null);
+  await chat.finish_round(
+    execution,
+    execution.controller.signal.aborted ? "stopped" : "success",
+    null,
+    null,
+  );
   chat.execution = null;
   return execution;
 }
@@ -665,7 +790,7 @@ it("自动继续提交新建轮次并记录 continue 运行日志", async () => 
   expect(execution.roundId).toBe(rounds[1]!.id);
   expect(chat.state.rounds[execution.roundId!]).toMatchObject({ status: "success" });
   const run_start = append.mock.calls
-    .map(([payload]) => payload.content)
+    .map(([payload]) => payload.content as AgentLogContent)
     .findLast((content) => content.event === "run_start");
   expect(run_start).toMatchObject({ mode: "continue" });
 });
@@ -691,9 +816,9 @@ it("自动继续轮次允许编辑并作为分叉前缀", async () => {
     };
   });
   const active = chat.state.activeConversationId;
-  await chat.revise_user(auto_round, provider.getModel(), "off", "revision");
+  const candidate = await chat.fork_user_revision(auto_round, provider.getModel(), "off");
   expect(chat.state.activeConversationId).toBe(active);
-  expect(chat.state.commands.revision!.conversationId).not.toBeNull();
+  expect(candidate.id).not.toBe(active);
 
   // 自动继续轮次属于可保留的完整前缀，分叉普通轮次会一并截断它之后的历史。
   await chat.fork_round(chat.entries[0]!.id);
@@ -731,7 +856,7 @@ it("压缩后修订早期输入在受理时切换历史与旧意图，并采用�
   chat.models.setProvider(replacement.provider);
   const respond = vi.fn<FauxResponseFactory>(() => fauxAssistantMessage("新答"));
   replacement.setResponses([respond]);
-  await chat.revise_user(before[0]!, replacement.getModel(), "high", "revision");
+  const conversation = await chat.fork_user_revision(before[0]!, replacement.getModel(), "high");
   expect(chat.state.activeConversationId).toBe(active);
   expect(chat.entries).toEqual(before);
   expect(chat.state.doing).toBe("旧任务");
@@ -756,6 +881,7 @@ it("压缩后修订早期输入在受理时切换历史与旧意图，并采用�
     { text: "新问", images: [] },
     execution,
     "round",
+    { conversation },
   );
   expect(chat.state.commands.revision!.status).toBe("accepted");
   expect(chat.state.activeConversationId).not.toBe(active);
@@ -776,65 +902,115 @@ it("压缩后修订早期输入在受理时切换历史与旧意图，并采用�
   expect(chat.entries).toMatchObject([{ text: "新问" }, { parts: [{ text: "新答" }] }]);
 });
 
-it.each([false, true])("SQLite 重开按修订输入回执恢复分支：已受理=%s", async (admitted) => {
-  const { database, file } = await project();
-  let store = database.open_agent_store(file);
-  await store.create("revision-recovery");
-  const first = await open(store);
-  first.models.setProvider(first.provider.provider);
-  await first.chat.configure(first.provider.getModel(), "off");
-  first.provider.setResponses([fauxAssistantMessage("原答"), fauxAssistantMessage("新答")]);
-  const execution = await talk(first.chat, "原问");
-  const original = structuredClone(first.chat.entries);
-  await first.chat.change((state) => {
-    state.commands.revision = {
-      kind: "revise",
-      request: {},
-      status: "pending",
-      conversationId: null,
-      requestId: null,
-    };
-    state.doing = "旧任务";
-  });
-  await first.chat.change_queue((queue) => queue.enqueue({ text: "旧队列", attachments: [] }));
-  await first.chat.revise_user(original[0]!, first.provider.getModel(), "off", "revision");
-  if (admitted) {
+it.each(["rollback", "accepted", "legacy"] as const)(
+  "SQLite 重开只激活已受理修订的分支：%s",
+  async (mode) => {
+    const admitted = mode !== "rollback";
+    const { database, file } = await project();
+    let store = database.open_agent_store(file);
+    await store.create("revision-recovery");
+    const first = await open(store);
+    first.models.setProvider(first.provider.provider);
+    await first.chat.configure(first.provider.getModel(), "off");
+    first.provider.setResponses([fauxAssistantMessage("原答"), fauxAssistantMessage("新答")]);
+    const execution = await talk(first.chat, "原问");
+    const original = structuredClone(first.chat.entries);
+    await first.chat.change((state) => {
+      state.commands.revision = {
+        kind: "revise",
+        request: {},
+        status: "pending",
+        conversationId: null,
+        requestId: null,
+      };
+      state.doing = "旧任务";
+    });
+    await first.chat.change_queue((queue) => queue.enqueue({ text: "旧队列", attachments: [] }));
+    const conversation = await first.chat.fork_user_revision(
+      original[0]!,
+      first.provider.getModel(),
+      "off",
+    );
     execution.commandId = "revision";
     execution.roundId = null;
     first.chat.execution = execution;
-    const change = first.chat.change.bind(first.chat);
-    let calls = 0;
-    const fault = vi.spyOn(first.chat, "change").mockImplementation(async (callback) => {
-      if (++calls === 2) throw new Error("模拟受理后切换前中断");
-      await change(callback);
-    });
-    await expect(
-      first.chat.submit(
+    if (mode === "legacy") {
+      // 1.3.0 中 SDK 输入和切换产品分支的后续提交尚未合并。
+      await first.chat.change((state) => {
+        state.commands.revision!.conversationId = conversation.id;
+        state.commands.revision!.requestId = "old-attempt";
+      });
+      const message = { text: "新问", attachments: [] };
+      const submission = await conversation.submit(
+        {
+          type: "input",
+          content: message.text,
+          requestId: "old-attempt",
+          entry: {
+            kind: AGENT_INPUT_ENTRY_KIND,
+            data: { message, delivery: "round", roundId: "old-attempt", queuedId: null },
+          },
+        },
+        BACKGROUND_CONTEXT,
+      );
+      await submission.wait(BACKGROUND_CONTEXT);
+    } else {
+      const input = first.chat.submit(
         { text: "新问", attachments: [] },
         { text: "新问", images: [] },
         execution,
         "round",
-      ),
-    ).rejects.toThrow("模拟受理后切换前中断");
-    fault.mockRestore();
-  }
-  await first.chat.close();
-  await store.close();
-  store = database.open_agent_store(file);
-  const restored = await open(store);
-  try {
-    expect(restored.chat.state.commands.revision!.status).toBe(admitted ? "accepted" : "cancelled");
-    expect(restored.chat.entries[0]).toMatchObject({ text: admitted ? "新问" : "原问" });
-    expect(restored.chat.state.doing).toBe(admitted ? null : "旧任务");
-    expect(restored.chat.queue.read_snapshot(false).items.map((item) => item.text)).toEqual(
-      admitted ? [] : ["旧队列"],
-    );
-    expect(restored.provider.state.callCount).toBe(0);
-  } finally {
-    await restored.chat.close();
+        {
+          conversation,
+          change: () => {
+            if (!admitted) throw new Error("事务内回滚");
+          },
+        },
+      );
+      if (admitted) await input;
+      else {
+        await expect(input).rejects.toThrow("事务内回滚");
+        expect(first.provider.state.callCount).toBe(1);
+      }
+    }
+    await first.chat.close();
     await store.close();
-    await database.close();
-  }
+    store = database.open_agent_store(file);
+    const restored = await open(store);
+    try {
+      expect(restored.chat.state.commands.revision!.status).toBe(
+        admitted ? "accepted" : "cancelled",
+      );
+      expect(restored.chat.entries[0]).toMatchObject({ text: admitted ? "新问" : "原问" });
+      expect(restored.chat.state.doing).toBe(admitted ? null : "旧任务");
+      expect(restored.chat.queue.read_snapshot(false).items.map((item) => item.text)).toEqual(
+        admitted ? [] : ["旧队列"],
+      );
+      expect(restored.provider.state.callCount).toBe(0);
+    } finally {
+      await restored.chat.close();
+      await store.close();
+      await database.close();
+    }
+  },
+);
+
+it("插话准备完成时 SDK 已空闲，拒绝插话且不产生新请求", async () => {
+  const { chat, provider } = await create_chat();
+  provider.setResponses([fauxAssistantMessage("完成")]);
+  const execution = await talk(chat, "原问题");
+  const entries = chat.entries;
+  const count = provider.state.callCount;
+  await expect(
+    chat.submit(
+      { text: "迟到", attachments: [] },
+      { text: "迟到", images: [] },
+      execution,
+      "steer",
+    ),
+  ).rejects.toMatchObject({ name: "ConversationIdle" });
+  expect(provider.state.callCount).toBe(count);
+  expect(chat.entries).toEqual(entries);
 });
 
 it("正常响应立即校准预算，使低字符量历史可以手动压缩", async () => {
@@ -845,7 +1021,8 @@ it("正常响应立即校准预算，使低字符量历史可以手动压缩", a
     fauxAssistantMessage("摘要"),
   ]);
   await talk(chat, "x".repeat(20_000));
-  const execution = await talk(chat, "x".repeat(80_000));
+  expect(chat.context.compactable).toBe(false);
+  const execution = await talk(chat, "x".repeat(148_000));
   expect(chat.context.compactable).toBe(true);
   expect(await chat.compact("manual", execution)).toEqual({ status: "success" });
   expect(chat.entries.at(-1)).toMatchObject({ kind: "context_compaction", status: "success" });

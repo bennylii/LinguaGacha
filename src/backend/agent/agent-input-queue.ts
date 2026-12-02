@@ -1,5 +1,5 @@
 import type { JsonValue } from "../../domain/json";
-import { copyJson } from "@earendil-works/chord";
+import { copyJson } from "@earendil-works/chord/json";
 import { uuidv7 } from "@earendil-works/pi-ai";
 
 import {
@@ -95,8 +95,11 @@ export class AgentInputQueue {
   }
 
   /** 读取等待队首但不提交，准备完成后统一通过 commit_send 消费。 */
-  public read_next(): AgentQueuedInput | null {
-    if (this.state.paused || this.state.items.some((item) => item.status === "sending"))
+  public read_next(ignorePaused = false): AgentQueuedInput | null {
+    if (
+      (!ignorePaused && this.state.paused) ||
+      this.state.items.some((item) => item.status === "sending")
+    )
       return null;
     const item = this.state.items.find((candidate) => candidate.status === "queued");
     return item === undefined ? null : copy_queue_value(item);

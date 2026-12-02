@@ -1,4 +1,4 @@
-import type { Static } from "@earendil-works/pi-ai";
+import type { Static } from "typebox";
 import type { WorkspaceHostRequest, WorkspaceHostResult } from "../../tools/host";
 import type { WORKSPACE_IMAGE_REQUEST_SCHEMA } from "../../tools/emit-image";
 import type { WORKSPACE_DOING_REQUEST_SCHEMA } from "../../tools/doing";

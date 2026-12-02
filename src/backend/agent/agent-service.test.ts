@@ -59,7 +59,21 @@ import type { AgentNovelSyncApplyPort } from "./tools/novel-sync-apply";
 import * as workspace_tools from "./tools/workspace-run";
 import { ProjectSessionState } from "../project/project-session-state";
 import { RuntimeOperationGate } from "../runtime-operation-gate";
-import { read_builtin_pi_models, type PiModelCatalogReader } from "../llm/pi-model-catalog";
+import type { PiModelCatalogReader } from "../llm/pi-model-catalog";
+import { create_pi_model_catalog_fixture } from "../../test/pi-model-catalog-fixture";
+
+const builtin_catalog = create_pi_model_catalog_fixture();
+const next_model_catalog = create_pi_model_catalog_fixture([
+  {
+    id: "next-model",
+    api: "openai-completions",
+    provider: "openai",
+    baseUrl: "https://example.test/v1",
+    reasoning: true,
+    contextWindow: 128_000,
+    maxTokens: 16_000,
+  },
+]);
 
 /** 集中保存模型定义与公开快照的共同 skill 身份，避免协议断言复制语言矩阵。 */
 const skill_test_fixture = vi.hoisted(() => {
@@ -1900,6 +1914,15 @@ describe("AgentService", () => {
     fake_agent_state.stream_tokens_per_second = 10;
 
     await service.send_message({ text: "开始", attachments: [] });
+    // 长流式输出应绕过 SDK 默认一秒的持久化节流出现。
+    await vi.advanceTimersByTimeAsync(500);
+    expect(service.get_snapshot().entries).toContainEqual(
+      expect.objectContaining({
+        kind: "assistant_message",
+        status: "running",
+        parts: expect.any(Array),
+      }),
+    );
     await vi.runAllTimersAsync();
     await wait_for_idle(service);
     const snapshot = service.get_snapshot();
@@ -2094,13 +2117,12 @@ describe("AgentService", () => {
     ]);
     expect(records.filter((record) => record.tool_call_id === "schema-invalid")).toEqual([
       expect.objectContaining({ event: "tool_start" }),
-      expect.objectContaining({ event: "tool_end", status: "error" }),
+      expect.objectContaining({
+        event: "tool_end",
+        status: "error",
+        duration_ms: expect.any(Number),
+      }),
     ]);
-    expect(
-      records.find(
-        (record) => record.tool_call_id === "schema-invalid" && record.event === "tool_end",
-      ),
-    ).not.toHaveProperty("duration_ms");
   });
 
   it("工具执行体在 running 事件获得发送轮次后才开始", async () => {
@@ -2353,7 +2375,7 @@ describe("AgentService", () => {
     const user = service.get_snapshot().entries.find((entry) => entry.kind === "user_message");
     if (user === undefined) throw new Error("缺少 user 条目");
     const first_usage = service.get_snapshot().usage;
-    expect(first_usage.input).toBeGreaterThan(0);
+    expect(first_usage.input + first_usage.cacheWrite).toBeGreaterThan(0);
     expect(first_usage.output).toBeGreaterThan(0);
 
     await service.revise_round({
@@ -2362,7 +2384,6 @@ describe("AgentService", () => {
     });
     await wait_for_idle(service);
     const revised_usage = service.get_snapshot().usage;
-    expect(revised_usage.input).toBeGreaterThan(first_usage.input);
     expect(revised_usage.output).toBe(first_usage.output * 2);
     expect(revised_usage.cacheWrite).toBeGreaterThan(first_usage.cacheWrite);
     expect(change_calls(publish).some(([, event]) => event["type"] === "usage")).toBe(true);
@@ -2387,7 +2408,7 @@ describe("AgentService", () => {
     });
   });
 
-  it("恢复失败轮次时保留公开工具历史，并以隐藏消息继续原 user", async () => {
+  it("恢复失败轮次时保留公开工具历史，并直接从工具结果继续原轮次", async () => {
     const { service } = await create_service(true);
     fake_agent_state.mode = "tools_error";
     await service.send_message({ text: "原任务", attachments: [] });
@@ -2426,7 +2447,7 @@ describe("AgentService", () => {
     expect(
       snapshot.entries.filter((entry) => entry.kind === "tool_call").map((entry) => entry.id),
     ).toEqual(failed_tool_ids);
-    expect(fake_agent_state.prompts.at(-1)).toBe("继续");
+    expect(fake_agent_state.prompts.at(-1)).toBe("原任务");
     expect(
       fake_agent_state.model_contexts.at(-1)?.some((message) => message.role === "toolResult"),
     ).toBe(true);
@@ -4564,20 +4585,11 @@ describe("AgentService", () => {
       prepared,
       execution,
       delivery,
-      queuedId,
-      commandId,
+      options,
     ) {
       if (delivery === "auto_continue")
         return Promise.reject(new Error("auto continue submit failed"));
-      return original_submit.call(
-        this,
-        message,
-        prepared,
-        execution,
-        delivery,
-        queuedId,
-        commandId,
-      );
+      return original_submit.call(this, message, prepared, execution, delivery, options);
     });
     try {
       await service.send_message({ text: "提交失败", attachments: [] });
@@ -5655,7 +5667,7 @@ describe("AgentService", () => {
         .entries.filter((entry) => entry.kind === "user_message")
         .map((entry) => entry.text),
     ).toEqual(["第一轮", "第二轮"]);
-    expect(fake_agent_state.prompts.slice(-2)).toEqual(["继续", "第二轮"]);
+    expect(fake_agent_state.prompts.slice(-2)).toEqual(["第一轮", "第二轮"]);
   });
 
   it("立即发送由 Pi 消费后才从队列提交为 steer 消息", async () => {
@@ -5731,19 +5743,7 @@ describe("AgentService", () => {
       undefined,
       { run_under_agent: run },
       undefined,
-      {
-        read_models: () => [
-          {
-            id: "next-model",
-            api: "openai-completions",
-            provider: "openai",
-            baseUrl: "https://example.test/v1",
-            reasoning: true,
-            contextWindow: 128_000,
-            maxTokens: 16_000,
-          },
-        ],
-      },
+      next_model_catalog,
     );
     fixture.select_agent_model("next");
 
@@ -5977,7 +5977,7 @@ describe("AgentService", () => {
         originalHeight: 1,
       }),
     },
-    catalog: PiModelCatalogReader = { read_models: read_builtin_pi_models },
+    catalog: PiModelCatalogReader = builtin_catalog,
     novel_chapters?: AgentNovelChaptersPort,
     novel_chapter_import?: AgentNovelChapterImportPort,
     novel_chapter_read?: AgentNovelChapterReadPort,

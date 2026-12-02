@@ -49,7 +49,7 @@ import {
   type ProviderStreams,
 } from "@earendil-works/pi-ai";
 import { LLMClient } from "../../llm/llm-client";
-import { read_builtin_pi_models } from "../../llm/pi-model-catalog";
+import { create_pi_model_catalog_fixture } from "../../../test/pi-model-catalog-fixture";
 
 const api_mocks = vi.hoisted(() => ({ stream: vi.fn<ProviderStreams["stream"]>() }));
 vi.mock("@earendil-works/pi-ai/api/openai-completions.lazy", () => ({
@@ -691,7 +691,7 @@ describe("BatchTranslationRunner", () => {
       logManager: create_log_manager(),
       llmClient: new LLMClient({
         userAgent: "LinguaGacha/test",
-        catalog: { read_models: read_builtin_pi_models },
+        catalog: create_pi_model_catalog_fixture([]),
       }),
       taskStore: create_task_store({
         get_translation_items: async () => [

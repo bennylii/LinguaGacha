@@ -1,4 +1,4 @@
-import type { TSchema } from "@earendil-works/pi-ai";
+import type { TSchema } from "typebox";
 
 /** 工具说明和工作区参考共用声明生成器，约束只从原 Schema 读取。 */
 export function create_schema_renderer(named_schemas: ReadonlyMap<TSchema, string>) {

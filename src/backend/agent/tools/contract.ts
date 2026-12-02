@@ -9,7 +9,7 @@ import {
 } from "../workspace/paths";
 import type { AgentWorkspaceQualityChangeOperation } from "../workspace/paths";
 import { create_schema_renderer } from "../workspace/schema-description";
-import { Type, type Static, type TSchema } from "@earendil-works/pi-ai";
+import { Type, type Static, type TSchema } from "typebox";
 
 import { PROMPT_KINDS } from "../../../domain/prompt";
 import { QUALITY_RULE_KINDS, type QualityRuleKind } from "../../../domain/quality";

@@ -1,15 +1,18 @@
-import { Type, normalizeContext, type ProviderStreams } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
+import { normalizeContext, type ProviderStreams } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai/compat";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { JsonRecord } from "../../domain/json";
 import { Model, type ModelApiFormat } from "../../domain/model";
-import { resolve_model_capability, type PiCatalogModel } from "../llm/model-capability";
-import { read_builtin_pi_models } from "../llm/pi-model-catalog";
+import { resolve_model_capability } from "../llm/model-capability";
+import { create_pi_model_index, type PiCatalogModel } from "../llm/pi-model-index";
+import { create_pi_model_catalog_fixture } from "../../test/pi-model-catalog-fixture";
 import { register_agent_model, resolve_agent_batch_translation_model } from "./agent-model";
 
-const catalog = { read_models: read_builtin_pi_models };
+const catalog = create_pi_model_catalog_fixture();
+const empty_catalog = create_pi_model_catalog_fixture([]);
 
 const api_mocks = vi.hoisted(() => ({
   streamSimple: vi.fn<ProviderStreams["streamSimple"]>(() => ({}) as never),
@@ -37,7 +40,7 @@ describe("Agent 批量翻译模型", () => {
         api_key: "first-key\nsecond-key",
       }),
       TEST_REQUEST_IDENTITY,
-      { read_models: () => [] },
+      empty_catalog,
     );
     const resource = "projects/demo/locations/global/publishers/google/models/gemini-fixture";
     expect(resolved.model).toMatchObject({
@@ -111,7 +114,7 @@ describe("Agent 批量翻译模型", () => {
       const result = resolve_agent_batch_translation_model(
         config,
         agent_model,
-        [catalog_model(off)],
+        create_pi_model_index([catalog_model(off)]),
         downgrade,
       );
 
@@ -133,7 +136,7 @@ describe("Agent 批量翻译模型", () => {
       model_selection: { agent: "b", agent_batch_translation: null as string | null },
       models: [{ ...agent_model.to_json(), thinking: { level: "HIGH" } }],
     };
-    const models: PiCatalogModel[] = [
+    const models = create_pi_model_index([
       {
         id: "fixture-model",
         api: "openai-completions",
@@ -143,10 +146,10 @@ describe("Agent 批量翻译模型", () => {
         contextWindow: 128_000,
         maxTokens: 16_000,
       },
-    ];
-    expect(resolve_agent_batch_translation_model(config, agent_model, [], true)).toEqual(
-      agent_model,
-    );
+    ]);
+    expect(
+      resolve_agent_batch_translation_model(config, agent_model, empty_catalog.read(), true),
+    ).toEqual(agent_model);
     config.model_selection.agent_batch_translation = "a";
     const fixed = resolve_agent_batch_translation_model(config, agent_model, models, true);
     expect(fixed.thinking.level).toBe("OFF");
@@ -154,9 +157,9 @@ describe("Agent 批量翻译模型", () => {
       resolve_agent_batch_translation_model(config, agent_model, models, false).thinking.level,
     ).toBe("HIGH");
     config.model_selection.agent_batch_translation = "missing";
-    expect(() => resolve_agent_batch_translation_model(config, agent_model, [], true)).toThrow(
-      expect.objectContaining({ code: "model.not_found" }),
-    );
+    expect(() =>
+      resolve_agent_batch_translation_model(config, agent_model, empty_catalog.read(), true),
+    ).toThrow(expect.objectContaining({ code: "model.not_found" }));
   });
 });
 
@@ -532,7 +535,7 @@ describe("Agent 模型注册", () => {
     const config = { api_format: "OpenAIResponses", model_id: "deepseek-flash" };
     const { agent_limits } = resolve_model_capability(
       Model.from_json(config, "active"),
-      catalog.read_models(),
+      catalog.read(),
     );
     const resolved = register_agent_model(
       runtime,

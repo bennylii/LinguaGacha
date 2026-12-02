@@ -9,7 +9,6 @@ import {
   Headers as UndiciHeaders,
   FormData as UndiciFormData,
 } from "undici";
-import { record_http_response_info } from "./http-response-info";
 
 type FetchGlobals = Pick<
   typeof globalThis,
@@ -77,13 +76,11 @@ export class ProxyHttpClient {
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     signal?.throwIfAborted();
     let route: ProxyRoute | null = null;
-    let response: Response;
-    // 只有路由解析与派发属于传输层；响应事实的采集失败不应记成传输失败。
     try {
       route = await resolve_proxy_route(this.resolver, url.href, signal);
       const dispatcher = this.resolve_dispatcher(route);
       signal?.throwIfAborted();
-      response = (await undici_fetch(input as Parameters<typeof undici_fetch>[0], {
+      return (await undici_fetch(input as Parameters<typeof undici_fetch>[0], {
         ...(init as Parameters<typeof undici_fetch>[1]),
         dispatcher,
         ...(this.redirects === "error" ? { redirect: "error" as const } : {}),
@@ -92,8 +89,6 @@ export class ProxyHttpClient {
       this.report_transport_failure({ url: url.href, route, error }, signal);
       throw error;
     }
-    record_http_response_info(response);
-    return response;
   };
 
   /** 主动取消是调用方的正常控制流，只有真正的传输失败才上报。 */

@@ -119,7 +119,6 @@ export async function judge_agent_task_completion(
     onModelEvent: (event) => {
       if (event.type === "done") messages.push(event.message);
     },
-    onReport: () => {},
   });
   const execution = chat.begin_execution(options.lease);
   // 判定线程持有主执行的租约，超时必须自行收口，避免挂起的判定阻塞后续轮次。

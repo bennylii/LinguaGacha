@@ -173,7 +173,7 @@ type AgentToolEntryBase = JsonRecord & {
   roundId: string; // 所属轮次，窗口外更新和分页前插据此归属
   toolName: string;
   input: string;
-  createdAt: number;
+  createdAt: number; // 工具实际开始执行的时间，终态由回执时间和耗时推回。
 };
 
 /**

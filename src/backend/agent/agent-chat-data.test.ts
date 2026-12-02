@@ -77,6 +77,7 @@ it("旧版轮次记录读取时补齐失败摘要", async () => {
     version: 2,
     scope: "session",
     family: true,
+    checkpointWhen: () => false,
     initial: () => AgentChatDoc.definition.initial(null),
   });
   const harness = await Harness.open(
@@ -112,6 +113,7 @@ it("旧版产品文档读取时保留对话事实，压缩时间索引从空记�
     version: 1,
     scope: "session",
     family: true,
+    checkpointWhen: () => false,
     initial: () => {
       const { compactionStartedAt: _times, ...state } = AgentChatDoc.definition.initial(null);
       return state;

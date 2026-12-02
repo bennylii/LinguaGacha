@@ -1,4 +1,4 @@
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import type { ToolRegistration } from "@earendil-works/pi-durable";
 
 import type { RemoteChapterReadResult } from "../../remote/remote-chapter-service";
@@ -56,7 +56,7 @@ export function create_agent_novel_chapter_read_tool(
       "- `total_paragraphs` 是本章完整段数；`paragraphs[].n` 是从 1 开始的原始段号。",
       "- `next_offset` 是继续读取时应使用的段落偏移；已读完时为 `null`。",
       "- 截断后按 `next_offset` 继续调用，不要根据返回段数自行推算位置。",
-      '- 网页小说 `total_paragraphs` 为 0 时会返回 `sync_available: true`，需要原文可调用 `novel_chapter_sync` 触发站点抓取。',
+      "- 网页小说 `total_paragraphs` 为 0 时会返回 `sync_available: true`，需要原文可调用 `novel_chapter_sync` 触发站点抓取。",
     ].join("\n"),
     executionMode: "sequential",
     parameters: Type.Object(

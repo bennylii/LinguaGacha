@@ -6,7 +6,7 @@ import { Check } from "typebox/value";
 import { AGENT_WORKSPACE_WORK_ROOT } from "../workspace/runtime/policy";
 import { create_schema_renderer } from "../workspace/schema-description";
 import type { AgentWorkspaceRequestChannel } from "../workspace/runtime/request-channel";
-import { Type, type Static } from "@earendil-works/pi-ai";
+import { Type, type Static } from "typebox";
 /** 宿主提供 Node 缺少的基础能力。技能模块组合领域流程。 */
 export const WORKSPACE_HOST_REQUEST_SCHEMA = Type.Object(
   {

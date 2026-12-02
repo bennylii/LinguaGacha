@@ -1,5 +1,5 @@
 import { define_agent_tool } from "../tool-definition";
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import type { ToolRegistration } from "@earendil-works/pi-durable";
 
 const WEB_SEARCH_MAX_TEXT_CHARS = 50_000; // 避免供应商正文无界占用模型上下文

@@ -59,7 +59,6 @@ vi.mock("undici", () => {
 });
 
 import { ProxyHttpClient, parse_proxy_route } from "./proxy-http-client";
-import { with_http_response_info } from "./http-response-info";
 
 beforeEach(() => {
   mocks.fetch.mockReset().mockResolvedValue(new Response("ok"));
@@ -86,21 +85,15 @@ describe("proxy route", () => {
 });
 
 describe("ProxyHttpClient", () => {
-  it("共享 HTTP 入口把响应状态与重试时间交给调用上下文", async () => {
+  it("共享 HTTP 入口保留响应状态和响应头", async () => {
     mocks.fetch.mockResolvedValue(
       new Response(null, { status: 429, headers: { "Retry-After": "90" } }),
     );
     const client = new ProxyHttpClient({ resolveProxy: vi.fn(async () => "DIRECT") });
     try {
-      const result = await with_http_response_info(async () => {
-        await client.fetch("https://api.example/v1/chat");
-        return {};
-      });
-      expect(result).toMatchObject({
-        http_status: 429,
-        retry_after_ms: 90_000,
-        http_received_at: expect.any(Number),
-      });
+      const response = await client.fetch("https://api.example/v1/chat");
+      expect(response.status).toBe(429);
+      expect(response.headers.get("retry-after")).toBe("90");
     } finally {
       await client.dispose();
     }

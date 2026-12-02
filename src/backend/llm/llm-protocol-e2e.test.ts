@@ -42,7 +42,7 @@ import { LogManager } from "../log/log-manager";
 import { ProjectSessionState } from "../project/project-session-state";
 import { RuntimeOperationGate } from "../runtime-operation-gate";
 import { LLMClient } from "./llm-client";
-import { read_builtin_pi_models } from "./pi-model-catalog";
+import { create_pi_model_catalog_fixture } from "../../test/pi-model-catalog-fixture";
 
 describe("LLM 协议与调用链本地 HTTP 端到端", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
@@ -171,7 +171,7 @@ describe("LLM 协议与调用链本地 HTTP 端到端", () => {
         logManager: { append: () => null },
         llmClient: new LLMClient({
           userAgent: "LinguaGacha/e2e",
-          catalog: { read_models: read_builtin_pi_models },
+          catalog: create_pi_model_catalog_fixture(),
         }),
         taskStore: {
           build_quality_snapshot: () => read_text_quality_snapshot({}),
@@ -311,7 +311,7 @@ describe("LLM 协议与调用链本地 HTTP 端到端", () => {
         model_selection: { agent: "responses-e2e" },
       },
       { user_agent: "LinguaGacha/e2e" },
-      { read_models: read_builtin_pi_models },
+      create_pi_model_catalog_fixture(),
     );
 
     const log_append = vi.fn();
@@ -328,7 +328,6 @@ describe("LLM 协议与调用链本地 HTTP 端到端", () => {
       log: new AgentRuntimeLog({ append: log_append }, "e2e-chat"),
       onChange: () => undefined,
       onModelEvent: vi.fn(),
-      onReport: vi.fn(),
     });
     cleanups.push(() => chat.close());
     await chat.configure(resolved.model, resolved.thinkingLevel);

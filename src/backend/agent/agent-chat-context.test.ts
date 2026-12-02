@@ -111,16 +111,14 @@ it("动态保留预算让高 usage、低字符估算的历史由真实 SDK 自�
     {
       models,
       registry: createRegistry(),
-      settings: {
+      settings: () => ({
         compaction: {
           enabled: true,
           reserveTokens: 32_000,
           backgroundTokens: 0,
-          get keepRecentTokens() {
-            return budget.keepRecentTokens;
-          },
+          keepRecentTokens: budget.keepRecentTokens,
         },
-      },
+      }),
     },
     context,
   );
