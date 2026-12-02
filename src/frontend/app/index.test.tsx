@@ -121,8 +121,8 @@ vi.mock("./navigation/screen-registry", () => {
 vi.mock("./session/agent/agent-chat-provider", () => ({
   AgentChatProvider: ({ children }: PropsWithChildren) => children,
 }));
-vi.mock("./feedback/agent-completion-attention", () => ({
-  AgentCompletionAttention: () => null,
+vi.mock("./feedback/agent-attention", () => ({
+  AgentAttention: () => null,
 }));
 vi.mock("./session/project-session-ui-state-provider", () => ({
   ProjectSessionUiStateProvider: ({ children }: PropsWithChildren) => children,

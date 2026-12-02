@@ -113,8 +113,9 @@
   - 精简 `src/frontend/app/project/project-language-preference.ts` 复用领域解析，并接入 `useFunctionSettingsState` 语言更新成功回写，使新建工程、临时工程与项目语言修改共用同一本机记忆。
 - [ ] **翻译重置与提示词预设改进（`#1117` / `31a09566`）**
   - 涉及 `workbench-command-bar`、提示词预设管理及 `project-knowledge-service`，建议在“工程知识页”落地后再评估是否同步。
-- [ ] **统一提问审批与决策卡片快捷键（`#1102` / `b2ee6fd7`、`4ba9585a`）**
-  - `4ba9585a` 中的 `CountdownRing` 与 `agent-decision.tsx` 快捷键可脱离 `#1127` 单独提取（跳过其中针对 `project-sidebar.tsx` 的多工程倒计时部分）。
+- [x] **统一提问审批与决策卡片快捷键（`#1102` / `b2ee6fd7`、`4ba9585a`）**
+  - 已完成窗口注意力与提示音统一（`b2ee6fd7`）：`requestUserAttention` 升级为返回焦点判定布尔值的 `invoke` IPC，引入 `public/sounds/attention.ogg`、`desktop-attention.ts` 与 `AgentAttention`，跨路由统一覆盖待决提问、写入审批与轮次终态提醒。
+  - 已完成 `CountdownRing`、单调时钟与决策卡片快捷键（`4ba9585a`）：`AgentDecisionCountdown` 切换 `performance.now()` 并移除冗余 `paused` 字段，抽取自包含脉冲动画的 `CountdownRing`，统一 `AgentDecision` 的取消按钮与前台捕获期 `Esc` 快捷键并清理对应国际化冗余键（跳过多工程 `project-sidebar` 部分）。
 - [ ] **RP / 写作提示词优化（`f52a990a`、`2eb41bfa`、`b2bbd398`）**
   - 纯 `builtin/` 提示词与技能文本（`roleplay`、`writing-guide`、`personality`、`system`），按实际翻译/写作体感挑选吸收。
 - [ ] **前后端模块按需加载（`fb43d671`）与 Electron 46 / Node 26 升级（`2df6d820`、`83d928fb`）**
