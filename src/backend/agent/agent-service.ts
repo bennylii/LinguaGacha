@@ -38,7 +38,14 @@ import {
   is_agent_auto_continue_exhausted,
   read_agent_auto_continue_policy,
 } from "./agent-auto-continue";
-import { judge_agent_task_completion, type AgentCompletionVerdict } from "./agent-completion-judge";
+import {
+  build_agent_completion_judge_input,
+  detect_agent_completion_user_abort,
+  format_auto_continue_model_text,
+  judge_agent_task_completion,
+  type AgentCompletionJudgeInput,
+  type AgentCompletionVerdict,
+} from "./agent-completion-judge";
 
 import { resolve_app_locale } from "../../domain/app-language";
 import { is_json_record, type JsonRecord, type JsonSnapshot } from "../../domain/json";
@@ -1538,21 +1545,44 @@ export class AgentService {
       this.cancel_auto_continue();
       return null;
     }
-    const task = this.read_agent_round_task(chat, root_id);
-    const answer = this.read_agent_last_answer(chat);
-    if (task === "" && answer === "") {
+    const attempt = used + 1;
+    // 用户在当前轮次明确拒绝审批、取消提问或手动停止批量翻译时直接收口，不额外发起判定请求。
+    const user_abort = detect_agent_completion_user_abort(chat.entries, round_id);
+    if (user_abort !== null) {
+      this.log_auto_continue_judge(round_id, attempt, user_abort, { shortCircuited: true });
       this.cancel_auto_continue();
       return null;
     }
-    const attempt = used + 1;
+    const input = build_agent_completion_judge_input({
+      entries: chat.entries,
+      rootId: root_id,
+      roundId: round_id,
+      attempt,
+      maxContinues: policy.maxContinues,
+    });
+    if (
+      input.task === "" &&
+      input.attachments.length === 0 &&
+      input.steerInputs.length === 0 &&
+      input.answer === ""
+    ) {
+      this.cancel_auto_continue();
+      return null;
+    }
     this.auto_continue_snapshot = { roundId: round_id, attempt, phase: "judging" };
     this.publish_snapshot();
-    const verdict = await this.run_completion_judge(execution, judge_prompt, task, answer);
+    const verdict = await this.run_completion_judge(
+      execution,
+      round_id,
+      attempt,
+      judge_prompt,
+      input,
+    );
     if (verdict.completed || execution.controller.signal.aborted || this.chat !== chat) {
       this.cancel_auto_continue();
       return null;
     }
-    // 判定为未完成：新建一个可见的自动继续轮次，显示为用户发送“继续”。
+    // 判定为未完成：公开时间线保持简洁的“继续”，模型输入附带判定依据避免丢失断点或重复汇报。
     const following = chat.begin_execution(execution.lease);
     following.phase = "running";
     run.execution = following;
@@ -1560,10 +1590,11 @@ export class AgentService {
     this.token_speed_updated_at = null;
     this.token_speed_snapshot = null;
     try {
-      const text = this.read_continue_text();
+      const visible_text = this.read_continue_text();
+      const model_text = format_auto_continue_model_text(visible_text, verdict.reason);
       const accepted = await chat.submit(
-        { text, attachments: [] },
-        { text, images: [] },
+        { text: visible_text, attachments: [] },
+        { text: model_text, images: [] },
         following,
         "auto_continue",
       );
@@ -1586,9 +1617,10 @@ export class AgentService {
   /** 判定线程独立于公开时间线：独立模型集合、内存存储与只读工具集。 */
   private async run_completion_judge(
     execution: AgentExecution,
+    round_id: string,
+    attempt: number,
     judge_prompt: string,
-    task: string,
-    answer: string,
+    input: AgentCompletionJudgeInput,
   ): Promise<AgentCompletionVerdict> {
     try {
       const models = createModels();
@@ -1599,7 +1631,7 @@ export class AgentService {
         this.catalog,
         this.auth,
       );
-      return await judge_agent_task_completion({
+      const verdict = await judge_agent_task_completion({
         models,
         model: resolved.model,
         thinkingLevel: resolved.thinkingLevel,
@@ -1609,20 +1641,49 @@ export class AgentService {
         skillsPrompt: format_agent_skills_for_system_prompt(this.skills.get_current()),
         log: new AgentRuntimeLog(this.log_manager, `${this.chat_id}:judge`),
         cwd: this.paths.get_app_root(),
-        task,
-        answer,
+        input,
         signal: execution.controller.signal,
       });
+      this.log_auto_continue_judge(round_id, attempt, verdict, { shortCircuited: false });
+      return verdict;
     } catch (error) {
       // 判定失败退化为已完成，判定不得让轮次停不下来。
-      this.log_manager.append({
-        level: "warning",
-        source: "agent",
-        content: "完成度判定失败，按已完成处理。",
-        error: error,
+      const fallback: AgentCompletionVerdict = {
+        completed: true,
+        reason: "判定线程失败，按已完成处理。",
+        parsed: false,
+      };
+      this.log_auto_continue_judge(round_id, attempt, fallback, {
+        shortCircuited: false,
+        error,
       });
-      return { completed: true, reason: "判定线程失败，按已完成处理。" };
+      return fallback;
     }
+  }
+
+  /** 记录每次自动继续判定的结论、依据与是否回退，便于复盘误判与漏判。 */
+  private log_auto_continue_judge(
+    round_id: string,
+    attempt: number,
+    verdict: AgentCompletionVerdict,
+    options: { shortCircuited: boolean; error?: unknown },
+  ): void {
+    this.log_manager.append({
+      level: verdict.parsed ? "info" : "warning",
+      source: "agent",
+      content: {
+        kind: "agent",
+        event: "auto_continue_judge",
+        chat_id: this.chat_id,
+        round_id,
+        attempt,
+        short_circuited: options.shortCircuited,
+        completed: verdict.completed,
+        parsed: verdict.parsed,
+        reason: verdict.reason,
+      },
+      ...(options.error === undefined ? {} : { error: options.error }),
+    });
   }
 
   /** 判定线程只读工程事实：不提供提交、提问与批量翻译工具。 */
@@ -1641,24 +1702,6 @@ export class AgentService {
     if (this.auto_continue_snapshot === null) return;
     this.auto_continue_snapshot = null;
     if (publish) this.publish_snapshot();
-  }
-
-  /** 判定输入取任务链根的用户任务原文，不取自动继续的“继续”。 */
-  private read_agent_round_task(chat: AgentChat, round_id: string): string {
-    const round = chat.entries.findLast(
-      (entry) => entry.kind === "user_message" && is_round_header(entry) && entry.id === round_id,
-    );
-    return round?.kind === "user_message" ? round.text : "";
-  }
-
-  /** 判定输入取最后一条助手答复正文，思考过程不进入判定。 */
-  private read_agent_last_answer(chat: AgentChat): string {
-    const answer = chat.entries.findLast((entry) => entry.kind === "assistant_message");
-    if (answer?.kind !== "assistant_message") return "";
-    return answer.parts
-      .filter((part) => part.kind === "text")
-      .map((part) => part.text)
-      .join("\n");
   }
 
   /** 已存在的会话在配置前检查认证，失败保留原有历史。 */

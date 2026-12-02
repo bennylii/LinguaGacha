@@ -161,12 +161,10 @@ const agent_model_registrar = vi.hoisted(() => vi.fn());
 // 判定线程的结论由测试直接给定，避免真的再发起一次模型请求。
 const agent_completion_judge_fixture = vi.hoisted(() => ({
   judge: vi.fn(
-    async (_options: {
-      task: string;
-      answer: string;
-    }): Promise<{ completed: boolean; reason: string }> => ({
+    async (_options: { input: AgentCompletionJudgeInput }): Promise<AgentCompletionVerdict> => ({
       completed: true,
       reason: "fixture",
+      parsed: true,
     }),
   ),
 }));
@@ -252,6 +250,10 @@ vi.mock("./agent-model", async (original) => ({
 }));
 
 import { AgentService } from "./agent-service";
+import type {
+  AgentCompletionJudgeInput,
+  AgentCompletionVerdict,
+} from "./agent-completion-judge";
 import { AgentSkillsService } from "./agent-skills-service";
 import type { AgentWorkspacePort } from "./workspace/service";
 
@@ -852,7 +854,11 @@ describe("AgentService", () => {
     agent_model_registrar.mockReset();
     agent_model_registrar.mockImplementation(register_fake_agent_model);
     agent_completion_judge_fixture.judge.mockReset();
-    agent_completion_judge_fixture.judge.mockResolvedValue({ completed: true, reason: "fixture" });
+    agent_completion_judge_fixture.judge.mockResolvedValue({
+      completed: true,
+      reason: "fixture",
+      parsed: true,
+    });
     skill_test_fixture.loader.mockReset().mockReturnValue(skill_test_fixture.skills);
     agent_resource_fixture.system_prompt_loader.mockClear();
     agent_resource_fixture.chat_seed_loader.mockClear();
@@ -4381,6 +4387,7 @@ describe("AgentService", () => {
     agent_completion_judge_fixture.judge.mockResolvedValueOnce({
       completed: true,
       reason: "账本显示 remaining_count 为 0。",
+      parsed: true,
     });
 
     await service.send_message({ text: "已经做完", attachments: [] });
@@ -4392,12 +4399,13 @@ describe("AgentService", () => {
     expect(service.get_snapshot().entries[0]).toMatchObject({ status: "success" });
   });
 
-  it("判定为未完成时发出自动继续并开始新轮次", async () => {
+  it("判定为未完成时发出自动继续并开始新轮次，界面显继续且向模型透传依据", async () => {
     const { service, set_auto_continue_settings } = await create_service();
     set_auto_continue_settings({ agent_auto_continue_enabled: true });
     agent_completion_judge_fixture.judge.mockResolvedValueOnce({
       completed: false,
       reason: "remaining_count 仍是 12。",
+      parsed: true,
     });
 
     await service.send_message({ text: "还有尾巴", attachments: [] });
@@ -4415,24 +4423,40 @@ describe("AgentService", () => {
       );
     expect(rounds).toHaveLength(2);
     expect(rounds[0]).toMatchObject({ text: "还有尾巴", delivery: "round", status: "success" });
-    expect(rounds[1]).toMatchObject({ delivery: "auto_continue", status: "success" });
+    expect(rounds[1]).toMatchObject({ text: "继续", delivery: "auto_continue", status: "success" });
+    // 发给主模型的实际文本附带判定依据，界面可见消息保持简洁“继续”。
+    expect(fake_agent_state.prompts[1]).toContain("继续");
+    expect(fake_agent_state.prompts[1]).toContain("remaining_count 仍是 12。");
     expect(service.get_snapshot()).toMatchObject({ state: "idle", autoContinue: null });
   });
 
-  it("判定输入带上本轮任务与上一轮答复", async () => {
+  it("判定输入带上近期背景、本轮任务、执行摘要与上一轮答复", async () => {
     const { service, set_auto_continue_settings } = await create_service();
     set_auto_continue_settings({ agent_auto_continue_enabled: true });
-    agent_completion_judge_fixture.judge.mockResolvedValueOnce({
-      completed: false,
-      reason: "remaining_count 仍是 1。",
-    });
+    agent_completion_judge_fixture.judge
+      .mockResolvedValueOnce({
+        completed: true,
+        reason: "第一轮问答已完成。",
+        parsed: true,
+      })
+      .mockResolvedValueOnce({
+        completed: false,
+        reason: "remaining_count 仍是 1。",
+        parsed: true,
+      });
 
+    await service.send_message({ text: "先查看第三章统计", attachments: [] });
+    await wait_for_idle(service);
     await service.send_message({ text: "校对第三章", attachments: [] });
     await wait_for_idle(service);
 
-    const options = agent_completion_judge_fixture.judge.mock.calls[0]![0];
-    expect(options.task).toContain("校对第三章");
-    expect(options.answer.length).toBeGreaterThan(0);
+    const options = agent_completion_judge_fixture.judge.mock.calls[1]![0];
+    expect(options.input.task).toContain("校对第三章");
+    expect(options.input.answer.length).toBeGreaterThan(0);
+    expect(options.input.recentTurns).toHaveLength(1);
+    expect(options.input.recentTurns[0]!.task).toContain("先查看第三章统计");
+    expect(options.input.execution.attempt).toBe(1);
+    expect(options.input.execution.taskStartedAt).not.toBeNull();
   });
 
   it("达到连续自动继续上限后不再判定", async () => {
@@ -4444,6 +4468,7 @@ describe("AgentService", () => {
     agent_completion_judge_fixture.judge.mockResolvedValue({
       completed: false,
       reason: "remaining_count 仍是 3。",
+      parsed: true,
     });
 
     await service.send_message({ text: "一次就好", attachments: [] });
@@ -4462,7 +4487,7 @@ describe("AgentService", () => {
       await new Promise<void>((resolve) => {
         judge_gate.release = resolve;
       });
-      return { completed: false, reason: "remaining_count 仍是 5。" };
+      return { completed: false, reason: "remaining_count 仍是 5。", parsed: true };
     });
 
     await service.send_message({ text: "判定中停止", attachments: [] });
@@ -4481,7 +4506,7 @@ describe("AgentService", () => {
     const phases: string[] = [];
     agent_completion_judge_fixture.judge.mockImplementationOnce(async () => {
       phases.push(service.get_snapshot().autoContinue?.phase ?? "none");
-      return { completed: false, reason: "remaining_count 仍是 2。" };
+      return { completed: false, reason: "remaining_count 仍是 2。", parsed: true };
     });
 
     await service.send_message({ text: "状态可见", attachments: [] });
@@ -4489,6 +4514,140 @@ describe("AgentService", () => {
 
     expect(phases).toEqual(["judging"]);
     expect(service.get_snapshot()).toMatchObject({ state: "idle", autoContinue: null });
+  });
+
+  it("每次完成度判定与解析回退均写入结构化日志", async () => {
+    const { service, set_auto_continue_settings, log_append } = await create_service();
+    set_auto_continue_settings({ agent_auto_continue_enabled: true });
+    agent_completion_judge_fixture.judge.mockResolvedValueOnce({
+      completed: true,
+      reason: "判定结论无法解析，按已完成处理。",
+      parsed: false,
+    });
+
+    await service.send_message({ text: "格式异常回退", attachments: [] });
+    await wait_for_idle(service);
+
+    const judge_logs = log_append.mock.calls
+      .map(([payload]) => payload)
+      .filter(
+        (payload) =>
+          typeof payload.content === "object" &&
+          payload.content !== null &&
+          "event" in payload.content &&
+          payload.content["event"] === "auto_continue_judge",
+      );
+    expect(judge_logs).toEqual([
+      expect.objectContaining({
+        level: "warning",
+        source: "agent",
+        content: expect.objectContaining({
+          kind: "agent",
+          event: "auto_continue_judge",
+          attempt: 1,
+          short_circuited: false,
+          completed: true,
+          parsed: false,
+        }),
+      }),
+    ]);
+  });
+
+  it("用户拒绝写入审批时短路收口，不请求完成度判定模型", async () => {
+    const { service, set_auto_continue_settings, log_append } = await create_service();
+    set_auto_continue_settings({ agent_auto_continue_enabled: true });
+    fake_agent_state.mode = "write";
+
+    await service.send_message({ text: "尝试写入", attachments: [] });
+    await vi.waitFor(() => expect(service.get_snapshot().pendingDecision).not.toBeNull());
+    const pending = service.get_snapshot().pendingDecision;
+    if (pending?.kind !== "write_approval") throw new Error("缺少待审批写入");
+
+    await service.resolve_write_approval({ id: pending.id, decision: "reject" });
+    await wait_for_idle(service);
+
+    expect(agent_completion_judge_fixture.judge).not.toHaveBeenCalled();
+    expect(log_append).toHaveBeenCalledWith(
+      expect.objectContaining({
+        level: "info",
+        source: "agent",
+        content: expect.objectContaining({
+          event: "auto_continue_judge",
+          short_circuited: true,
+          completed: true,
+          parsed: true,
+        }),
+      }),
+    );
+  });
+
+  it("用户取消 ask_user 时短路收口，不请求完成度判定模型", async () => {
+    const { service, set_auto_continue_settings, log_append } = await create_service();
+    set_auto_continue_settings({ agent_auto_continue_enabled: true });
+    fake_agent_state.mode = "question";
+
+    await service.send_message({ text: "先问用户", attachments: [] });
+    await vi.waitFor(() => expect(service.get_snapshot().pendingDecision).not.toBeNull());
+    const pending = service.get_snapshot().pendingDecision;
+    if (pending?.kind !== "question") throw new Error("缺少待回答问题");
+
+    await service.resolve_question({ id: pending.id, response: { kind: "cancel" } });
+    await wait_for_idle(service);
+
+    expect(agent_completion_judge_fixture.judge).not.toHaveBeenCalled();
+    expect(log_append).toHaveBeenCalledWith(
+      expect.objectContaining({
+        level: "info",
+        source: "agent",
+        content: expect.objectContaining({
+          event: "auto_continue_judge",
+          short_circuited: true,
+          completed: true,
+          parsed: true,
+        }),
+      }),
+    );
+  });
+
+  it("用户手动停止批量翻译时短路收口，不请求完成度判定模型", async () => {
+    fake_agent_state.batch_mode = true;
+    const progress = normalize_batch_translation_progress({
+      total_line: 10,
+      line: 3,
+      processed_line: 3,
+      error_line: 0,
+      time: 1,
+    });
+    const run = vi.fn(async () => ({
+      status: "stopped" as const,
+      stop_source: "user" as const,
+      progress,
+      run_progress: progress,
+    }));
+    const { service, set_auto_continue_settings, log_append } = await create_service(
+      true,
+      undefined,
+      undefined,
+      { run_under_agent: run },
+    );
+    set_auto_continue_settings({ agent_auto_continue_enabled: true });
+
+    await service.send_message({ text: "批量翻译工程", attachments: [] });
+    await wait_for_idle(service);
+
+    expect(agent_completion_judge_fixture.judge).not.toHaveBeenCalled();
+    expect(log_append).toHaveBeenCalledWith(
+      expect.objectContaining({
+        level: "info",
+        source: "agent",
+        content: expect.objectContaining({
+          event: "auto_continue_judge",
+          short_circuited: true,
+          completed: true,
+          parsed: true,
+        }),
+      }),
+    );
   });
 
   it("新用户轮次开始时重置自动继续计数", async () => {
@@ -4500,6 +4659,7 @@ describe("AgentService", () => {
     agent_completion_judge_fixture.judge.mockResolvedValue({
       completed: false,
       reason: "remaining_count 仍是 3。",
+      parsed: true,
     });
 
     await service.send_message({ text: "第一轮", attachments: [] });
@@ -4523,17 +4683,17 @@ describe("AgentService", () => {
     agent_completion_judge_fixture.judge
       .mockImplementationOnce(async () => {
         attempts.push(service.get_snapshot().autoContinue?.attempt);
-        return { completed: false, reason: "第 1 次未完成" };
+        return { completed: false, reason: "第 1 次未完成", parsed: true };
       })
       .mockImplementationOnce(async () => {
         attempts.push(service.get_snapshot().autoContinue?.attempt);
         // 让自动继续轮次失败，验证重启后手动继续仍沿用同一任务链计数。
         fake_agent_state.mode = "error";
-        return { completed: false, reason: "第 2 次未完成" };
+        return { completed: false, reason: "第 2 次未完成", parsed: true };
       })
       .mockImplementation(async () => {
         attempts.push(service.get_snapshot().autoContinue?.attempt);
-        return { completed: false, reason: "仍未完成" };
+        return { completed: false, reason: "仍未完成", parsed: true };
       });
 
     await service.send_message({ text: "整章校对", attachments: [] });
@@ -4574,6 +4734,7 @@ describe("AgentService", () => {
     agent_completion_judge_fixture.judge.mockResolvedValueOnce({
       completed: false,
       reason: "remaining_count 仍是 4。",
+      parsed: true,
     });
     const original_submit = AgentChat.prototype.submit;
     // 原型 spy 不会被用例级 mockReset 恢复，显式还原避免后续用例命中这里的抛错实现。
@@ -4618,9 +4779,9 @@ describe("AgentService", () => {
     agent_completion_judge_fixture.judge
       .mockImplementationOnce(async () => {
         fake_agent_state.mode = "retry_exhausted";
-        return { completed: false, reason: "remaining_count 仍是 2。" };
+        return { completed: false, reason: "remaining_count 仍是 2。", parsed: true };
       })
-      .mockResolvedValue({ completed: true, reason: "已完成" });
+      .mockResolvedValue({ completed: true, reason: "已完成", parsed: true });
 
     await service.send_message({ text: "继续后失败", attachments: [] });
     await advance_to_auto_resume(service);
@@ -4655,9 +4816,9 @@ describe("AgentService", () => {
     agent_completion_judge_fixture.judge
       .mockImplementationOnce(async () => {
         fake_agent_state.mode = "retry_exhausted";
-        return { completed: false, reason: "未完成" };
+        return { completed: false, reason: "未完成", parsed: true };
       })
-      .mockResolvedValue({ completed: true, reason: "已完成" });
+      .mockResolvedValue({ completed: true, reason: "已完成", parsed: true });
 
     await service.send_message({ text: "手动接续", attachments: [] });
     await advance_to_auto_resume(service);
@@ -5740,9 +5901,9 @@ describe("AgentService", () => {
     agent_completion_judge_fixture.judge
       .mockImplementationOnce(async () => {
         fake_agent_state.mode = "pending";
-        return { completed: false, reason: "未完成" };
+        return { completed: false, reason: "未完成", parsed: true };
       })
-      .mockResolvedValue({ completed: true, reason: "已完成" });
+      .mockResolvedValue({ completed: true, reason: "已完成", parsed: true });
 
     await service.send_message({ text: "初始任务", attachments: [] });
     await vi.waitFor(() => {
