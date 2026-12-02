@@ -30,18 +30,18 @@
   - **本地入口**：在 `src/backend/agent/agent-message.ts` 新增 `read_agent_tool_calls(message)`，由 `agent-chat-view.ts` 与 `agent-chat.ts` 共用（6 文件，+70/-18）。
   - **备注**：上游后续 `ae084555`（按实际启动投影工具条目与计时）依赖新版 `@earendil-works/pi-durable` 的 `ToolTask`，若后续升级 Pi 再一并跟进。
 
-- [ ] **修复 Agent 正文复制与链接右键菜单（`#1119` / `a254dbfe`）**
+- [x] **修复 Agent 正文复制与链接右键菜单（`#1119` / `a254dbfe`）**
   - **探索结论**：**本地 100% 复现且无依赖阻塞**。`src/frontend/pages/agent-page/agent-response-annotation-selection.tsx:130-140` 在右键点击时也会走 `else close()` 清掉原生选区导致无法复制；本地 `streamdown@2.7.1` 已支持 `disableAutolinkProtocols`。
   - **本地入口**：
     - `agent-response-annotation-selection.tsx`：非左键跳过选区清理，保留右键原生选区。
     - 新增 `src/frontend/pages/agent-page/agent-link-menu.tsx`，统一外链/锚点/文件链接的右键菜单（打开、复制链接、复制选中文字、跳转锚点）。
     - 同步调整 `agent-file-trigger.tsx`、`agent-markdown-link.tsx`、`agent-markdown.tsx`、`agent-message-attachments.tsx`、`src/shared/agent-workspace-file.ts`、`src/backend/agent/workspace/service.ts` 与多语言文案。
 
-- [ ] **对话页回合快速定位导航（`#1134` / `96331ebf`）**
+- [x] **对话页回合快速定位导航（`#1134` / `96331ebf`）**
   - **探索结论**：**高度独立，极易移植**（5 文件，+846/-2）。
   - **本地入口**：新增 `src/frontend/pages/agent-page/agent-round-navigator.tsx`，仅在 `agent-conversation.tsx`、`agent-timeline.tsx`、`agent-page.css` 接入 `data-agent-round-id` 与跳转回调（跳转前退出自动跟随态）。
 
-- [ ] **修复批量翻译期间校对页首屏持续加载（`202d08e7`）**
+- [x] **修复批量翻译期间校对页首屏持续加载（`202d08e7`）**
   - **探索结论**：**本地 100% 复现，后端需按本分叉 SQLite 派生查询库改写**（不可直接照搬上游内存版 patch）。
   - **根因定位**：
     1. 后端 `src/backend/cache/proofreading-cache.ts:468-471` 在 `this.synced_state === null` 时收到 `delta` 直接调用 `this.cancel_sync()`，且 `assert_sync_current` 严格比对 `items` 修订，导致大工程批量翻译期间冷构建不断被取消重来。
