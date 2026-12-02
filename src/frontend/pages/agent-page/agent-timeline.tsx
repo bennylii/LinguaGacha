@@ -59,7 +59,7 @@ type AgentTimelineProps = {
   on_compact: () => void;
 
   follow_reset_revision: number;
-  on_continue: () => void;
+  on_continue: (() => void) | undefined;
   auto_resume: AgentAutoResumeSnapshot | null;
   on_cancel_auto_resume: () => void;
   auto_continue: AgentAutoContinueSnapshot | null;
@@ -174,7 +174,7 @@ type AgentRoundProps = {
   follow_reset_revision: number;
   t: Translate;
   is_latest_round: boolean;
-  on_continue: () => void;
+  on_continue: (() => void) | undefined;
   auto_resume: AgentAutoResumeSnapshot | null;
   on_cancel_auto_resume: () => void;
   auto_continue: AgentAutoContinueSnapshot | null;
@@ -204,7 +204,8 @@ const AgentRound = memo(function AgentRound(props: AgentRoundProps): ReactNode {
   const ended = user.status !== "running";
   // 任意已结束轮次可编辑起始输入，助手修订与失败继续只属于最新轮次。
   const latest_ended = props.is_latest_round && ended;
-  const show_failure_continue = latest_ended && user.status === "error";
+  const continue_action =
+    props.is_latest_round && user.status === "error" ? props.on_continue : undefined;
   const auto_resume = props.auto_resume?.roundId === user.id ? props.auto_resume : null;
   const auto_continue = props.auto_continue?.roundId === user.id ? props.auto_continue : null;
   const user_editor = props.render_entry_editor?.(user) ?? null;
@@ -264,13 +265,13 @@ const AgentRound = memo(function AgentRound(props: AgentRoundProps): ReactNode {
           revisionAvailable={latest_ended}
         />
       ))}
-      {show_failure_continue ? (
+      {continue_action !== undefined ? (
         <AgentContinueEntry
           label={props.t("app.feedback.model_request_failed")}
           detail={read_run_failure_detail(user.failure)}
           action_label={props.t("agent_page.action.continue")}
           disabled={props.continue_disabled}
-          on_continue={props.on_continue}
+          on_continue={continue_action}
         />
       ) : null}
       {auto_resume !== null ? (

@@ -285,6 +285,8 @@ Windows 启动器或更新器变化时，在对应的 `win-cli` 或 `win-berserk
 |应用入口与合并后的 SDK|[index.test.ts](../src/index.test.ts) 的仓库外 ASAR 集成测试|
 |部署后的工作区执行|仓库外 Electron bootstrap 集成测试|
 
+升级到 Pi Durable `1.6` 前备份 `.lg`。回退到 `1.5` 或更早版本时使用备份，因为旧版本无法恢复 `pi.tool` v4 和 `pi.generation` v3 任务记录。
+
 ### 发行包运行验证
 
 先执行 `npm run build`，再用环境变量把真实 Electron 集成测试指向发行产物：

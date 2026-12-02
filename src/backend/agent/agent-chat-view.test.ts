@@ -34,7 +34,6 @@ it("瘦化记录裁短工具正文并保留输入结构，提交订阅也只存�
       roundId: "round-1",
       message: { text: "任务", attachments: [] },
       delivery: "round",
-      queuedId: null,
     },
   };
   const result: EntryRecord = {
@@ -107,13 +106,11 @@ it("已提交历史按用户、助手、工具和后续回答投影，隐藏继�
       roundId: "round",
       message: { text: "查询", attachments: [] },
       delivery: "round",
-      queuedId: null,
     },
     hidden: {
       roundId: "round",
       message: { text: "继续", attachments: [] },
       delivery: "hidden",
-      queuedId: null,
     },
   };
   state.rounds.round = {
@@ -236,7 +233,6 @@ it("工具仅在任务启动后显示运行态，且仅对所属分支可见", (
       roundId: "round",
       message: { text: "执行", attachments: [] },
       delivery: "round",
-      queuedId: null,
     },
     model: [{ role: "user", content: "执行", timestamp: 1 }],
   };
@@ -357,7 +353,6 @@ it.each([
           roundId: "round",
           message: { text: "查询", attachments: [] },
           delivery: "round",
-          queuedId: null,
         },
         model: [{ role: "user", content: "查询", timestamp: 1 }],
       },
@@ -407,7 +402,6 @@ it("失败轮次把原因摘要投影到公开的用户消息", () => {
       roundId: "round",
       message: { text: "问题", attachments: [] },
       delivery: "round",
-      queuedId: null,
     },
   });
   view.refresh(conversationId, state);
@@ -430,7 +424,6 @@ it("流式变化只返回当前条目，终帧与提交变化顺序不影响恢�
     roundId: "round",
     message: { text: "问题", attachments: [] },
     delivery: "round",
-    queuedId: null,
   };
   state.rounds.round = {
     status: "running",
@@ -478,6 +471,9 @@ it("流式变化只返回当前条目，终帧与提交变化顺序不影响恢�
     replace: false,
     entries: [{ id: "assistant:5000", status: "running" }],
   });
+  view.update_live(live);
+  view.refresh(conversationId, state);
+  expect(view.take_change().entries).toEqual([]);
   const failed: EntryRecord = {
     id: 5001 as EntryId,
     conversationId,
@@ -504,6 +500,9 @@ it("流式变化只返回当前条目，终帧与提交变化顺序不影响恢�
   expect(view.take_change().entries).toMatchObject([
     { id: "assistant:5000", status: "running", parts: [{ text: "重试正文" }] },
   ]);
+  view.update_live(live);
+  view.refresh(conversationId, state, "stopping");
+  expect(view.take_change().entries).toEqual([]);
   const completed: EntryRecord = {
     id: 5002 as EntryId,
     conversationId,
@@ -513,7 +512,7 @@ it("流式变化只返回当前条目，终帧与提交变化顺序不影响恢�
   };
   view.update_live({});
   view.observe({ seq: 4 as Seq, changes: [{ type: "entry", value: completed }] });
-  view.refresh(conversationId, state);
+  view.refresh(conversationId, state, "stopping");
   expect(view.take_change()).toMatchObject({
     replace: false,
     entries: [{ id: "assistant:5000", status: "success", parts: [{ text: "完整回答" }] }],
@@ -726,7 +725,6 @@ it("压缩任务晚于后续轮次完成时仍归属创建时的轮次", () => {
       roundId,
       message: { text: roundId, attachments: [] },
       delivery: "round",
-      queuedId: null,
     },
   });
   const answer = (id: number): EntryRecord => ({
@@ -798,7 +796,6 @@ it("常驻记录与投影都只保留工具输出预览，完整输出按条目�
         roundId: "round",
         message: { text: "查询", attachments: [] },
         delivery: "round",
-        queuedId: null,
       },
     },
     {
@@ -871,7 +868,6 @@ function timeline_fixture(rounds: Array<{ id: string; content: number; compactio
         roundId: round.id,
         message: { text: round.id, attachments: [] },
         delivery: "round",
-        queuedId: null,
       },
     });
     state.rounds[round.id] = {

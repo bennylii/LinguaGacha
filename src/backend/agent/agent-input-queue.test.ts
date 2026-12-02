@@ -36,20 +36,20 @@ describe("AgentInputQueue", () => {
     expect(queue.read_snapshot(true).items[1]?.status).toBe("queued");
     queue.begin_send(second.id);
     queue.cancel_send();
-    expect(queue.commit_send(second.id)?.id).toBe(second.id);
-    expect(queue.commit_send(second.id)).toBeNull();
+    queue.commit_send(second.id);
+    queue.commit_send(second.id);
+    expect(queue.read_snapshot(true).items).toMatchObject([{ id: first.id, status: "queued" }]);
   });
 
   it("暂停保留队列，恢复后继续按 FIFO 取出", () => {
     const queue = new AgentInputQueue();
     queue.enqueue(message("一"));
     queue.pause();
-    expect(queue.read_next()).toBeNull();
+    expect(queue.begin_next()).toBeNull();
     expect(queue.read_snapshot(true)).toMatchObject({ paused: true, canSendNow: true });
     queue.resume();
-    const next = queue.read_next()!;
+    const next = queue.begin_next()!;
     expect(next.text).toBe("一");
-    queue.begin_send(next.id);
     queue.commit_send(next.id);
     expect(queue.read_snapshot(true).paused).toBe(false);
   });

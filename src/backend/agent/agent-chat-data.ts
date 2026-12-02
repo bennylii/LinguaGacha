@@ -26,7 +26,7 @@ export function read_agent_input(
   const data = entry.data;
   if (typeof data !== "object" || data === null || Array.isArray(data))
     throw new AppError("file.invalid_structure");
-  const { roundId, message, delivery, queuedId } = data;
+  const { roundId, message, delivery } = data;
   if (
     typeof roundId !== "string" ||
     roundId === "" ||
@@ -36,7 +36,6 @@ export function read_agent_input(
       delivery !== "auto_resume" &&
       delivery !== "manual_continue" &&
       delivery !== "hidden") ||
-    (queuedId !== null && (typeof queuedId !== "string" || queuedId === "")) ||
     normalize_agent_message_input(message) === null
   )
     throw new AppError("file.invalid_structure");
@@ -57,7 +56,6 @@ export type AgentInputRecord = {
   roundId: string;
   message: AgentMessageInput;
   delivery: AgentInputDelivery;
-  queuedId: string | null;
 };
 /** 一轮用户意图可跨多次 SDK 生成，统一保存终态与修订切点。 */
 export type AgentRoundRecord = {

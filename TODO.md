@@ -69,13 +69,11 @@
     - 运行时提示词：`builtin/system.md`、`builtin/skills/skill-creator/`、`docs/AGENT_RUNTIME.md`、`docs/BACKEND.md`。
     - 前端：`src/frontend/pages/skills-page/` -> `knowledge-page/`（含 `project-knowledge.tsx`、`personality-editor.tsx`、`use-autosave-document.ts`）。
 
-- [ ] **插队中断当前轮次并接续队列（`#1112` / `98211cca`）**
+- [x] **插队中断当前轮次并接续队列（`#1112` / `98211cca`，含 Pi `1.6.1` 与 `ae084555`）**
   - **目标**：Agent 运行中发送插队消息时，先占用所选草稿、取消当前轮次并等待旧工具与回执结算，再用所选草稿开启新轮次，同时保留其余队列顺序；活动队列在轮次失败后自动接续队首（再次失败或主动停止则暂停）。
-  - **探索结论与前置决策**：
-    - 上游 `98211cca` 基于 `0a878a61`（升级 `@earendil-works/{chord,pi-ai,pi-durable}` 至 `1.5.2`，后续升 `1.6.1`）后的会话受理模型重构了 `AgentService`（引入 `AgentRun` 持有运行租约、每轮独立 `AbortController`、移除 `steer` 与 `onYield` 复杂分支）。
-    - **实施前二选一**：
-      - 方案 A（推荐）：先评估将 Pi SDK 升级至 `1.5.2`/`1.6.1`（顺手可解决 `ae084555` 工具实测计时与会话受理恢复），再完整移植 `#1112`。
-      - 方案 B：维持 Pi `1.3.0`，按 `AgentRun` + `QueuedInterrupt` + `AgentInputQueue.begin_next` 思路在当前 `src/backend/agent/{agent-service,agent-chat,agent-input-queue,agent-chat-view}.ts` 上等价实现。
+  - **已实施方案（方案 A）**：
+    - 已将 `@earendil-works/{chord,pi-ai,pi-durable,pi-mcp}` 升级至 `1.6.1`，同步移植模型索引、请求观测、`ToolTask` 工具实测计时（`ae084555`）与 `ff2145bb` 会话清理。
+    - 已完整移植 `#1112`（`AgentRun` + `QueuedInterrupt` + `AgentInputQueue.begin_next` + 前端即时应用停止事件与隐藏运行期失败继续入口），并与本分叉的 `auto_resume` / `auto_continue`、历史 `.lg` 兼容和 SQLite/时间线窗口机制协同保留。
 
 - [ ] **移除“重复原文预过滤”，让同文条目独立翻译（`#1155` / `7cf11558`）**
   - **目标**：移除 `skip_duplicate_source_text_enable` 开关与 `DUPLICATED` 预过滤状态，允许“はい”“大丈夫”等短句按各自上下文独立翻译；新增数据库迁移将旧工程中的 `DUPLICATED` 条目恢复为 `NONE`。

@@ -1288,11 +1288,14 @@ describe("AgentConversation", () => {
   it("失败轮次通过继续入口续跑并保留当前草稿", async () => {
     const send = vi.fn(async () => undefined);
     const continue_session = vi.fn(async () => undefined);
-    const view = await render_page({
+    const scenario = {
       entries: [user_entry("user-error", "重新检查术语", "error", 1, 2)],
       send,
       continue: continue_session,
-    });
+    };
+    const view = await render_page({ ...scenario, state: "running" });
+    expect(view.querySelector(".agent-continue-entry")).toBeNull();
+    await render_page(scenario);
     const editor = get_editor(view);
     await act(async () => {
       editor.dispatch({ changes: { from: 0, insert: "正在编辑的新任务" } });

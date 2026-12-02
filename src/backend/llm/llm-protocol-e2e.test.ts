@@ -18,7 +18,7 @@ import {
 import { NativeFs } from "../../native/native-fs";
 import { read_text_quality_snapshot } from "../../shared/text/text-processing";
 import type { AgentService } from "../agent/agent-service";
-import { AgentChat, type AgentExecution } from "../agent/agent-chat";
+import { AgentChat } from "../agent/agent-chat";
 import { register_agent_model } from "../agent/agent-model";
 import { AgentRuntimeLog } from "../agent/agent-runtime-log";
 import { agent_tool_result, define_agent_tool } from "../agent/tool-definition";
@@ -332,21 +332,8 @@ describe("LLM 协议与调用链本地 HTTP 端到端", () => {
     cleanups.push(() => chat.close());
     await chat.configure(resolved.model, resolved.thinkingLevel);
 
-    const execution: AgentExecution = {
-      controller: new AbortController(),
-      stop_reason: null,
-      lease: { owner: "agent" },
-      roundId: null,
-      phase: "running",
-      acceptance: null,
-      settlement: null,
-      recoveryUsed: false,
-      recoveryTask: null,
-      steer: null,
-      retrySteer: null,
-      translationStopped: false,
-    };
-    chat.execution = execution;
+    const execution = chat.begin_execution({ owner: "agent" });
+    execution.phase = "running";
     chat.log.begin_run("round", "prompt");
     const accepted = await chat.submit(
       { text: "查资料", attachments: [] },
