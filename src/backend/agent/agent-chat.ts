@@ -189,6 +189,8 @@ export class AgentChat {
   private compactionReason: "manual" | "length" = "manual"; // 产品主动压缩补充触发原因，SDK 自动压缩沿用原原因
   private contextRevision = 0; // 正文进度和队列变化不能使在途上下文查询失效
   private contextDirty = true; // 模型历史或配置变化使上下文查询失效
+  private history_boundary = Symbol(); // 历史头跳转或编辑后重置本机 ACP 增量会话。
+  public readonly read_history_boundary = (): symbol => this.history_boundary;
   private refreshWork: Promise<void> | null = null; // 合并提交后的刷新，命令回执等待同一次处理
   private refreshFailure: unknown; // 投影失败时命令不能用旧修订号确认成功
   private dirty = false; // 提交后仍有投影工作，与上下文查询独立
@@ -1074,6 +1076,8 @@ export class AgentChat {
     }
     for (const change of publication.changes) {
       if (change.type === "entry") {
+        if (change.value.head !== undefined || change.value.edits?.length)
+          this.history_boundary = Symbol();
         for (const message of change.value.model ?? []) {
           // 工具结果是日志终态的唯一入口，校验失败和取消也由 SDK 回执封口。
           if (message.role === "toolResult")

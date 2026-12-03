@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { JsonRecord } from "../../domain/json";
 import { Model, type ModelApiFormat } from "../../domain/model";
+import type { AcpService } from "../acp/acp-service";
 import { resolve_model_capability } from "../llm/model-capability";
 import { create_pi_model_index, type PiCatalogModel } from "../llm/pi-model-index";
 import { create_pi_model_catalog_fixture } from "../../test/pi-model-catalog-fixture";
@@ -827,6 +828,65 @@ describe("Agent 模型注册", () => {
     expect(
       await options.onPayload({ messages: [], reasoning: { effort: "high" } }, resolved.model),
     ).toEqual({ messages: [] });
+  });
+
+  it("AntigravityACP 注册本机 ACP provider 并透传思考等级与历史边界", async () => {
+    const runtime = createModels();
+    const stream_fn = vi.fn();
+    const stream_factory = vi.fn(() => stream_fn);
+    const read_history_boundary = () => Symbol("boundary");
+    const fake_acp = {
+      get_cached_model_capability: vi.fn(() => ({
+        levels: ["DEFAULT", "LOW", "HIGH"] as const,
+        window: 500_000,
+      })),
+      streams: { stream: stream_factory },
+    } as unknown as AcpService;
+
+    expect(() =>
+      register_agent_model(
+        runtime,
+        build_config("AntigravityACP", {
+          api_url: "",
+          api_key: "",
+          model_id: "gemini-4-hydrogen",
+          thinking: { level: "HIGH" },
+        }),
+        TEST_REQUEST_IDENTITY,
+        catalog,
+      ),
+    ).toThrow(expect.objectContaining({ code: "runtime.internal_invariant" }));
+
+    const resolved = register_agent_model(
+      runtime,
+      build_config("AntigravityACP", {
+        api_url: "",
+        api_key: "",
+        model_id: "gemini-4-hydrogen",
+        thinking: { level: "HIGH" },
+      }),
+      TEST_REQUEST_IDENTITY,
+      catalog,
+      undefined,
+      { service: fake_acp, chat_id: "chat-acp", read_history_boundary },
+    );
+
+    expect(resolved.model).toMatchObject({
+      id: "gemini-4-hydrogen",
+      api: "antigravity-acp",
+      provider: "antigravity-acp",
+      reasoning: true,
+    });
+    expect(resolved.thinkingLevel).toBe("high");
+    expect(stream_factory).toHaveBeenCalledWith("HIGH", "chat-acp", read_history_boundary);
+    const provider = runtime.getProvider("antigravity-acp");
+    if (provider?.streamSimple === undefined) throw new Error("Agent 缺少 antigravity-acp stream");
+    void provider.streamSimple(resolved.model, normalizeContext({ messages: [] }));
+    expect(stream_fn).toHaveBeenCalledOnce();
+    expect(await runtime.getAuth(resolved.model)).toMatchObject({
+      auth: { apiKey: "local" },
+      source: "Antigravity CLI",
+    });
   });
 });
 

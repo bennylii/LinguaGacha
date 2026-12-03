@@ -328,7 +328,7 @@ export function ModelAdvancedSettingsDialog(
             />
           ))}
 
-          {model.auth_type === "oauth"
+          {model.auth_type === "oauth" || model.api_format === "AntigravityACP"
             ? null
             : GENERATION_FIELD_CONFIGS.map((field_config) => {
                 const current_value = generation_values[field_config.field_name];
@@ -426,7 +426,9 @@ export function ModelAdvancedSettingsDialog(
                 );
               })}
 
-          {REQUEST_JSON_FIELD_CONFIGS.map((field_config) => {
+          {model.api_format === "AntigravityACP"
+            ? null
+            : REQUEST_JSON_FIELD_CONFIGS.map((field_config) => {
             const draft = request_json_drafts[field_config.field_name];
             const enabled = model.request[field_config.enabled_field_name];
             const read_only = props.readonly || !enabled;

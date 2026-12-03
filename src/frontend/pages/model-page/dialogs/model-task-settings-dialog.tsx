@@ -54,7 +54,9 @@ export function ModelTaskSettingsDialog(props: ModelTaskSettingsDialogProps): JS
       <div className="model-page__dialog-scroll">
         <div className="model-page__setting-list">
           {THRESHOLD_FIELDS.filter(
-            (field) => field !== "output_token_limit" || model.auth_type !== "oauth",
+            (field) =>
+              field !== "output_token_limit" ||
+              (model.auth_type !== "oauth" && model.api_format !== "AntigravityACP"),
           ).map((field) => (
             <SettingCardRow
               key={field}

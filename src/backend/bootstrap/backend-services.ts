@@ -33,6 +33,7 @@ import { LLMClient } from "../llm/llm-client";
 import { PiModelCatalog } from "../llm/pi-model-catalog";
 import { ModelService } from "../model/model-service";
 import { ChatGPTAuthService } from "../auth/chatgpt-auth-service";
+import { AcpService } from "../acp/acp-service";
 import { ProjectContentService } from "../project/project-content-service";
 import { ProjectKnowledgeService } from "../project/project-knowledge-service";
 import { adapt_project_change } from "../project/project-write-event-adapter";
@@ -156,6 +157,7 @@ export interface BackendRemoteServices {
  * GUI 与 CLI 共用此组合根装配业务服务及其状态拥有者。
  */
 export class BackendServices {
+  public readonly acp: AcpService; // GUI、CLI 和 Agent 共用的本机 Antigravity ACP 生命周期。
   public readonly modelAuth: ChatGPTAuthService; // GUI、CLI 和 Agent 共用账户生命周期。
   public readonly modelCatalog: PiModelCatalog; // GUI 与 CLI 共用的模型能力事实。
   private catalog_check: Promise<void> | null = null; // 唯一启动守卫，关闭时等待已取消的检查收束。
@@ -210,7 +212,14 @@ export class BackendServices {
     this.game_directory_operations = new GameDirectoryOperations(undefined, this.logManager);
     this.modelCatalog = new PiModelCatalog(paths, this.logManager);
     this.modelAuth = new ChatGPTAuthService(paths, this.runtime_gate, options.publishEvent);
+    this.acp = new AcpService(
+      () => paths.get_acp_dir(),
+      () => metadata.read_version_or_default(),
+      (error) => this.logManager.warning("Antigravity ACP 运行异常。", { error }),
+      options.publishEvent,
+    );
     const llm_client = new LLMClient({
+      acp: this.acp,
       userAgent: user_agent,
       catalog: this.modelCatalog,
       auth: this.modelAuth,
@@ -511,6 +520,7 @@ export class BackendServices {
       this.modelCatalog,
       this.logManager,
       this.modelAuth,
+      this.acp,
     );
     this.batchTranslation = new BatchTranslationService(
       task_engine,
@@ -648,10 +658,13 @@ export class BackendServices {
     } catch (error) {
       errors.push(error);
     }
-    try {
-      await this.modelAuth.dispose();
-    } catch (error) {
-      errors.push(error);
+    for (const result of await Promise.allSettled([
+      this.acp.dispose(),
+      this.modelAuth.dispose(),
+    ])) {
+      if (result.status === "rejected") {
+        errors.push(result.reason);
+      }
     }
     if (errors.length > 0) {
       throw new AggregateError(errors, "Failed to close BackendServices resources.");

@@ -217,4 +217,35 @@ describe("ModelAdvancedSettingsDialog", () => {
     expect(context_window.getAttribute("aria-invalid")).toBeNull();
     expect(max_output_tokens.getAttribute("aria-invalid")).toBeNull();
   });
+
+  it("AntigravityACP 隐藏采样与扩展请求配置，保留 Agent 容量设置", async () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        <ModelAdvancedSettingsDialog
+          open
+          model={create_model_snapshot({ api_format: "AntigravityACP" })}
+          readonly={false}
+          onPatch={async () => true}
+          onAgentLimitsAdjusted={() => {}}
+          onJsonFormatError={() => {}}
+          onClose={() => {}}
+        />,
+      );
+    });
+
+    expect(
+      document.querySelector('input[aria-label="model_page.fields.context_window.title"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector('input[aria-label="model_page.fields.max_output_tokens.title"]'),
+    ).not.toBeNull();
+    expect(document.body.textContent).not.toContain("model_page.fields.temperature.title");
+    expect(document.body.textContent).not.toContain("model_page.fields.top_p.title");
+    expect(document.body.textContent).not.toContain("model_page.fields.extra_headers.title");
+    expect(document.body.textContent).not.toContain("model_page.fields.extra_body.title");
+  });
 });

@@ -20,6 +20,7 @@ const GET_PATHS = new Set([
 ]);
 
 const POST_PATHS = new Set([
+  "/api/models/antigravity/check",
   "/api/models/auth/snapshot",
   "/api/models/auth/login",
   "/api/models/auth/cancel",
@@ -371,6 +372,22 @@ describe("register_api_routes", () => {
     ).resolves.toBe(save_response);
     expect(fixture.save_knowledge).toHaveBeenCalledExactlyOnceWith(save_request);
   });
+
+  it("Antigravity 状态检查路由透传 force 参数并返回快照", async () => {
+    const fixture = create_route_fixture();
+    const snapshot = { instance_id: "acp", revision: 1, status: "connected" };
+    fixture.check_antigravity.mockResolvedValue(snapshot);
+
+    await expect(
+      read_post_handler(fixture.post_json, "/api/models/antigravity/check")({}),
+    ).resolves.toEqual({ snapshot });
+    expect(fixture.check_antigravity).toHaveBeenLastCalledWith(false);
+
+    await expect(
+      read_post_handler(fixture.post_json, "/api/models/antigravity/check")({ force: true }),
+    ).resolves.toEqual({ snapshot });
+    expect(fixture.check_antigravity).toHaveBeenLastCalledWith(true);
+  });
 });
 
 /** 每个行为独立注册一次，避免跨测试共享 mock 调用历史。 */
@@ -412,6 +429,7 @@ function create_route_fixture() {
   const generate_files = vi.fn();
   const select_model = vi.fn((request: JsonRecord) => ({ selected: request }));
   const copy_model = vi.fn();
+  const check_antigravity = vi.fn();
   const read_knowledge = vi.fn();
   const save_knowledge = vi.fn();
   const source_file_summary = { source_file_count: 1, format_hit_counts: { txt: 1 } };
@@ -447,6 +465,7 @@ function create_route_fixture() {
     get_timeline_entry,
   } as unknown as AgentService;
   const services = {
+    acp: { check_status: check_antigravity },
     modelCatalog: { get_snapshot: () => catalog_snapshot },
     app: { metadata: {}, settings: {}, updateSettings: update_settings },
     instances: { open_project_home_window },
@@ -529,6 +548,7 @@ function create_route_fixture() {
     generate_files,
     select_model,
     copy_model,
+    check_antigravity,
     read_knowledge,
     save_knowledge,
   };

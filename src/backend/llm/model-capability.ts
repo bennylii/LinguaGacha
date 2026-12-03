@@ -30,6 +30,7 @@ import {
 } from "../../domain/model-endpoint";
 import { MODEL_CAPABILITY_OVERRIDES, type ModelRequestPolicy } from "./llm-overrides";
 import { match_model_id, type PiCatalogModel, type PiModelIndex } from "./pi-model-index";
+import type { AcpCapabilityReader } from "../acp/acp-client";
 
 const MODEL_OVERRIDES_BY_ID = new Map(
   MODEL_CAPABILITY_OVERRIDES.map((override) => [override.model_id.toLowerCase(), override]),
@@ -125,9 +126,28 @@ const MODEL_COMPAT_FIELDS = [
 export function resolve_model_capability(
   model: ModelCapabilityInput,
   catalog: PiModelIndex,
+  acp?: AcpCapabilityReader,
 ): ResolvedModelCapability {
+  const local = model.api_format === "AntigravityACP";
+  const cached = local ? acp?.get_cached_model_capability(model.model_id) : undefined;
   const endpoint = resolve_model_endpoint(model.api_url, model.api_format, model.model_id);
   const model_id = endpoint.model_id;
+  if (local) {
+    const context_window = cached?.window ?? 1_048_576;
+    const automatic_agent_limits = resolve_automatic_agent_limits(
+      context_window,
+      LARGE_AUTOMATIC_OUTPUT_LIMIT,
+    );
+    const agent = resolve_agent_limits(model.agent, automatic_agent_limits);
+    return {
+      agent_config: agent.config,
+      agent_limits: agent.limits,
+      available_thinking_levels: cached?.levels ?? ["DEFAULT", "LOW", "MEDIUM", "HIGH", "XHIGH"],
+      context_window,
+      max_tokens: null,
+      reasoning: true,
+    };
+  }
   const matches = catalog.match_models(model_id);
   const api_order = resolve_pi_api_order(endpoint.api);
   const selection = select_pi_thinking_template(model.api_format, endpoint, matches, api_order);

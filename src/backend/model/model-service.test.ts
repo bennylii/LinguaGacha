@@ -1423,6 +1423,68 @@ describe("ModelService 远端模型能力", () => {
 
     expect(result).toMatchObject({ success: false, success_count: 0, failure_count: 1 });
   });
+
+  it("AntigravityACP 通过 ACP 拉取模型目录、解析思考能力并无 Key 测试", async () => {
+    const fake_acp = {
+      list_models: vi.fn(async () => [
+        { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+        { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+      ]),
+      get_cached_model_capability: vi.fn((model_id: string) =>
+        model_id === "gemini-4-hydrogen"
+          ? { levels: ["DEFAULT", "LOW", "HIGH"] as const }
+          : undefined,
+      ),
+    } as unknown as ConstructorParameters<typeof ModelService>[7];
+    const { service, llm_request, process_fetch } = await create_model_service(
+      [
+        create_model({
+          id: "preset-antigravity",
+          type: "PRESET",
+          api_format: "AntigravityACP",
+          api_url: "",
+          api_key: "",
+          model_id: "gemini-4-hydrogen",
+          thinking: { level: "DEFAULT" },
+        }),
+      ],
+      {},
+      undefined,
+      fake_acp,
+    );
+
+    const snapshot = read_request_model_snapshot(service.get_snapshot());
+    expect(snapshot.models.find((item) => item["id"] === "preset-antigravity")).toMatchObject({
+      available_thinking_levels: ["DEFAULT", "LOW", "HIGH"],
+    });
+
+    await expect(service.list_available_models({ model_id: "preset-antigravity" })).resolves.toEqual(
+      {
+        models: [
+          { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+          { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+        ],
+      },
+    );
+    expect(process_fetch).not.toHaveBeenCalled();
+
+    llm_request.mockResolvedValueOnce({
+      cancelled: false,
+      input_tokens: 4,
+      reasoning_tokens: 0,
+      output_tokens: 6,
+      response_result: '{"0":"成功"}',
+      response_think: "",
+      timeout: false,
+    });
+    const test_result = await service.test_model({ model_id: "preset-antigravity" });
+    expect(llm_request).toHaveBeenCalledTimes(1);
+    expect(llm_request.mock.calls[0]?.[0].model).toMatchObject({
+      api_format: "AntigravityACP",
+      api_key: "",
+    });
+    expect(test_result).toMatchObject({ success: true, success_count: 1, total_count: 1 });
+  });
 });
 
 /** 每个 fixture 自带隔离的 LLM 与进程 Fetch fake。 */
@@ -1430,6 +1492,7 @@ async function create_model_service(
   models: Array<JsonRecord>,
   presets: ModelPresetFiles = {},
   log_entries?: LogEntry[],
+  acp?: ConstructorParameters<typeof ModelService>[7],
 ) {
   const app_root = await mkdtemp(path.join(tmpdir(), "linguagacha-model-service-"));
   cleanup_roots.push(app_root);
@@ -1477,6 +1540,8 @@ async function create_model_service(
       runtime_gate,
       catalog,
       log_manager,
+      undefined,
+      acp,
     ),
     app_setting_service,
     runtime_gate,

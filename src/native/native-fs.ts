@@ -134,6 +134,11 @@ export class NativeFs {
     return fs.lstatSync(this.to_native_path(target_path));
   }
 
+  /** 异步读取条目元数据，不跟随符号链接，供后台清理判断修改时间。 */
+  public async lstat_async(target_path: string): Promise<node_fs.Stats> {
+    return await fs.promises.lstat(this.to_native_path(target_path));
+  }
+
   /** 读取链接保存的目标文本，调用方按原入口位置解释相对目标。 */
   public read_link(link_path: string): string {
     return fs.readlinkSync(this.to_native_path(link_path));
@@ -158,6 +163,11 @@ export class NativeFs {
    */
   public read_dirents(directory: string): node_fs.Dirent[] {
     return fs.readdirSync(this.to_native_path(directory), { withFileTypes: true });
+  }
+
+  /** 异步读取目录项和类型信息，供后台扫描避免阻塞事件循环。 */
+  public async read_dirents_async(directory: string): Promise<node_fs.Dirent[]> {
+    return await fs.promises.readdir(this.to_native_path(directory), { withFileTypes: true });
   }
 
   /** CLI 临时工程使用原生排他目录分配，避免自行管理随机名称。 */

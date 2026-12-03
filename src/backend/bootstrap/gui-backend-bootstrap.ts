@@ -182,6 +182,7 @@ export class GuiBackendBootstrap {
       const agent = new AgentService({
         database: resources.database,
         auth: services.modelAuth,
+        acp: services.acp,
         skills,
         catalog: services.modelCatalog,
         images,

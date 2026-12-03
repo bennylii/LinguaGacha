@@ -5,11 +5,13 @@ import {
   GraduationCap,
   ListTodo,
   SlidersHorizontal,
+  Terminal,
   Trash2,
 } from "lucide-react";
 
 import { Model } from "@domain/model";
 import { useI18n } from "@frontend/app/locale/locale-context";
+import { useAntigravityAuthSnapshot } from "@frontend/app/state/model-auth-store";
 import type { ModelDialogState, ModelEntrySnapshot } from "@frontend/pages/model-page/types";
 import { ChatGPTAccountMenu } from "./chatgpt-account-menu";
 import {
@@ -28,12 +30,15 @@ type ModelItemMenuProps = {
   on_reset: () => void;
   on_delete: () => void;
   on_logout: () => void;
+  on_configure?: () => void;
   on_login: () => void;
 };
 
 /** 菜单拥有操作可见性；运行忙碌时仍允许查看只读设置。 */
 export function ModelItemMenu(props: ModelItemMenuProps): JSX.Element {
   const { t } = useI18n();
+  const antigravity = props.model.api_format === "AntigravityACP";
+  const acp_status = useAntigravityAuthSnapshot(antigravity)?.status ?? "checking";
   const model_actions = (
     <AppDropdownMenuGroup>
       <AppDropdownMenuItem onClick={() => props.on_open_settings("basic")}>
@@ -90,6 +95,20 @@ export function ModelItemMenu(props: ModelItemMenuProps): JSX.Element {
         >
           {model_actions}
         </ChatGPTAccountMenu>
+      ) : antigravity && acp_status !== "connected" ? (
+        <AppDropdownMenuGroup>
+          <AppDropdownMenuItem
+            disabled={props.readonly || acp_status === "checking"}
+            onClick={props.on_configure}
+          >
+            <Terminal />
+            {t(
+              acp_status === "checking"
+                ? "model_page.antigravity.checking"
+                : "model_page.antigravity.configure",
+            )}
+          </AppDropdownMenuItem>
+        </AppDropdownMenuGroup>
       ) : (
         model_actions
       )}

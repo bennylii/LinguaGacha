@@ -29,6 +29,10 @@ const MODEL_ENDPOINTS: Readonly<Record<ModelApiFormat, ModelEndpoint>> = Object.
     default_base_url: "https://generativelanguage.googleapis.com/v1beta", // `@google/genai/dist/node/index.mjs`
     request_path: "/{model}:streamGenerateContent?alt=sse", // 同文件的 `generateContentStreamInternal`
   }),
+  AntigravityACP: Object.freeze({
+    default_base_url: "", // 本机 ACP stdio 传输不使用远端 HTTP 地址
+    request_path: "",
+  }),
 });
 const GOOGLE_API_VERSION_SEGMENT_PATTERN = /\/v1(?:beta|alpha)?\d*$/iu; // 用户显式填写的版本段原样保留
 const GOOGLE_DEFAULT_API_VERSION = "/v1beta"; // Pi 关闭 SDK 版本拼接，缺省版本由这里补齐
@@ -59,6 +63,14 @@ export function resolve_model_endpoint(
   api_format: ModelApiFormat,
   model_id: string,
 ): ResolvedModelEndpoint {
+  if (api_format === "AntigravityACP") {
+    return Object.freeze({
+      api: "AntigravityACP",
+      base_url: "",
+      model_id,
+      error: null,
+    });
+  }
   const normalized = api_url.trim().replace(/\/+$/u, "");
   const url = URL.parse(normalized);
   if (

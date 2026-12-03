@@ -3,11 +3,28 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { create_model_snapshot } from "@frontend/pages/model-page/model-test-fixture";
+import {
+  apply_antigravity_auth_snapshot,
+  reset_model_auth_for_tests,
+} from "@frontend/app/state/model-auth-store";
 import { ModelPage } from "./page";
 
-const { push_toast_mock, use_model_page_state_mock } = vi.hoisted(() => ({
-  push_toast_mock: vi.fn(),
-  use_model_page_state_mock: vi.fn(),
+const { push_toast_mock, use_model_page_state_mock, api_fetch_mock, open_link_mock } = vi.hoisted(
+  () => ({
+    push_toast_mock: vi.fn(),
+    use_model_page_state_mock: vi.fn(),
+    api_fetch_mock: vi.fn(),
+    open_link_mock: vi.fn(),
+  }),
+);
+
+vi.mock("@frontend/app/desktop/desktop-api", async (import_original) => ({
+  ...(await import_original<typeof import("@frontend/app/desktop/desktop-api")>()),
+  api_fetch: api_fetch_mock,
+}));
+
+vi.mock("@frontend/app/desktop/use-external-link", () => ({
+  useExternalLink: () => open_link_mock,
 }));
 
 vi.mock("@frontend/app/locale/locale-context", () => ({
@@ -37,7 +54,23 @@ vi.mock("@frontend/pages/model-page/dialogs/model-task-settings-dialog", () => (
 
 vi.mock("@frontend/widgets/app-alert-dialog", () => ({
   AppConfirmDialog: () => null,
-  AppActionDialog: () => null,
+  AppActionDialog: (props: {
+    open: boolean;
+    description: string;
+    primaryAction: { label: string; onSelect: () => void };
+    secondaryAction: { label: string; onSelect: () => void };
+  }) =>
+    props.open ? (
+      <div role="alertdialog">
+        <p>{props.description}</p>
+        <button type="button" onClick={() => void props.primaryAction.onSelect()}>
+          {props.primaryAction.label}
+        </button>
+        <button type="button" onClick={() => void props.secondaryAction.onSelect()}>
+          {props.secondaryAction.label}
+        </button>
+      </div>
+    ) : null,
 }));
 
 /** 隔离页面动作分发，交互效果由对应 Hook 测试负责。 */
@@ -64,7 +97,7 @@ function create_model_page_state() {
         },
       ],
       dialog_state: { kind: null, model_id: null },
-      active_dialog_model: null,
+      active_dialog_model: null as ReturnType<typeof create_model_snapshot> | null,
       confirm_state: { kind: null, model_id: null },
       open_dialog,
       close_dialog: vi.fn(),
@@ -95,6 +128,9 @@ describe("ModelPage", () => {
     root = null;
     use_model_page_state_mock.mockReset();
     push_toast_mock.mockReset();
+    api_fetch_mock.mockReset();
+    open_link_mock.mockReset();
+    reset_model_auth_for_tests();
   });
 
   it("已有模型在读取和失败期间保留，分类节点持续挂载", async () => {
@@ -153,5 +189,76 @@ describe("ModelPage", () => {
     expect(state.request_delete_model).toHaveBeenCalledExactlyOnceWith("other");
     expect(state.request_copy_model).toHaveBeenCalledExactlyOnceWith("other");
     expect(open_dialog).toHaveBeenCalledExactlyOnceWith("basic", "other");
+  });
+
+  it("Antigravity 配置弹窗支持打开下载页、强制重检并随状态自动关闭", async () => {
+    const { state } = create_model_page_state();
+    const antigravity = create_model_snapshot({
+      id: "preset-antigravity",
+      name: "Antigravity",
+      api_format: "AntigravityACP",
+      can_reset: true,
+    });
+    state.snapshot.models.push(antigravity);
+    state.grouped_categories[0]!.models.push(antigravity);
+    use_model_page_state_mock.mockReturnValue(state);
+    apply_antigravity_auth_snapshot({
+      instance_id: "page-acp",
+      revision: 1,
+      status: "disconnected",
+    });
+    api_fetch_mock.mockResolvedValueOnce({
+      snapshot: {
+        instance_id: "page-acp",
+        revision: 2,
+        status: "connected",
+      },
+    });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(<ModelPage is_sidebar_collapsed={false} />);
+    });
+
+    const trigger = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Antigravity",
+    )!;
+    await act(async () => trigger.click());
+    const menu = document.querySelector('[role="menu"][data-open]')!;
+    const configure_item = [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (item) => item.textContent === "model_page.antigravity.configure",
+    )!;
+    await act(async () => configure_item.click());
+
+    const dialog = container.querySelector('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    const download_button = [...dialog!.querySelectorAll("button")].find(
+      (button) => button.textContent === "model_page.action.open_download_page",
+    )!;
+    const recheck_button = [...dialog!.querySelectorAll("button")].find(
+      (button) => button.textContent === "model_page.antigravity.recheck",
+    )!;
+
+    await act(async () => download_button.click());
+    expect(open_link_mock).toHaveBeenCalledWith("https://antigravity.google/download");
+
+    await act(async () => recheck_button.click());
+    expect(api_fetch_mock).toHaveBeenCalledWith("/api/models/antigravity/check", { force: true });
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+
+    state.active_dialog_model = antigravity;
+    await act(async () => {
+      root?.render(<ModelPage is_sidebar_collapsed={false} />);
+    });
+    await act(async () => {
+      apply_antigravity_auth_snapshot({
+        instance_id: "page-acp",
+        revision: 3,
+        status: "disconnected",
+      });
+    });
+    expect(state.close_dialog).toHaveBeenCalledOnce();
   });
 });

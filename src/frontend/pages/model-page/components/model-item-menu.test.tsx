@@ -7,7 +7,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { create_model_snapshot } from "@frontend/pages/model-page/model-test-fixture";
 import { ModelItemMenu } from "./model-item-menu";
-import { apply_model_auth_snapshot } from "@frontend/app/state/model-auth-store";
+import {
+  apply_antigravity_auth_snapshot,
+  apply_model_auth_snapshot,
+  reset_model_auth_for_tests,
+} from "@frontend/app/state/model-auth-store";
 
 const { api_fetch_mock } = vi.hoisted(() => ({ api_fetch_mock: vi.fn() }));
 vi.mock("@frontend/app/desktop/desktop-api", () => ({
@@ -24,6 +28,7 @@ describe("ModelItemMenu", () => {
     container = null;
     root = null;
     api_fetch_mock.mockReset();
+    reset_model_auth_for_tests();
   });
 
   /** 挂载菜单并暴露页面回调，测试只观察可用操作。 */
@@ -115,5 +120,48 @@ describe("ModelItemMenu", () => {
     expect(props.on_copy).not.toHaveBeenCalled();
     expect(props.on_reset).not.toHaveBeenCalled();
     expect(props.on_delete).not.toHaveBeenCalled();
+  });
+
+  it("Antigravity 菜单按检查/未连接/已连接切换配置与设置入口", async () => {
+    const on_configure = vi.fn();
+    const props = await render_menu({
+      model: create_model_snapshot({
+        id: "preset-antigravity",
+        api_format: "AntigravityACP",
+        can_reset: true,
+      }),
+      on_configure,
+    });
+    const checking_item = menu_item("model_page.antigravity.checking");
+    expect(checking_item?.getAttribute("aria-disabled")).toBe("true");
+    expect(menu_item("model_page.action.basic_settings")).toBeUndefined();
+
+    await act(async () => {
+      apply_antigravity_auth_snapshot({
+        instance_id: "menu-acp",
+        revision: 1,
+        status: "disconnected",
+      });
+    });
+    const configure_item = menu_item("model_page.antigravity.configure")!;
+    expect(configure_item.getAttribute("aria-disabled")).toBeNull();
+    await act(async () => {
+      configure_item.click();
+    });
+    expect(on_configure).toHaveBeenCalledOnce();
+
+    await act(async () => {
+      apply_antigravity_auth_snapshot({
+        instance_id: "menu-acp",
+        revision: 2,
+        status: "connected",
+      });
+    });
+    expect(menu_item("model_page.antigravity.configure")).toBeUndefined();
+    expect(menu_item("model_page.action.copy")).toBeUndefined();
+    await act(async () => {
+      menu_item("model_page.action.basic_settings")!.click();
+    });
+    expect(props.on_open_settings).toHaveBeenCalledWith("basic");
   });
 });

@@ -116,7 +116,7 @@ export function ModelBasicSettingsDialog(props: ModelBasicSettingsDialogProps): 
               }
             />
 
-            {model.auth_type !== "oauth" ? (
+            {model.auth_type !== "oauth" && model.api_format !== "AntigravityACP" ? (
               <>
                 <SettingCardRow
                   variant="group"

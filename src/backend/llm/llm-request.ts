@@ -41,6 +41,7 @@ export type ModelRequestSnapshot = Readonly<{
 }>;
 
 const DEFAULT_OUTPUT_TOKEN_LIMIT = 4096; // 缺少旧配置字段时的单次输出上限。
+export const LLM_REQUEST_MAX_BYTES = 64_000_000; // 单次请求与本地 MCP 桥接共用的字节上限。
 const ENDPOINT_ERRORS = Object.freeze({
   vertex_path:
     "Invalid Vertex api_url. Use a host, version root, or projects/{project}/locations/{location}/publishers/google path.",
@@ -80,7 +81,10 @@ export function read_model_request_snapshot(
     throw create_provider_error(ENDPOINT_ERRORS[endpoint.error], undefined, { retryable: false });
   const base_url = endpoint.base_url;
   const auth_type = record["auth_type"] === "oauth" ? "oauth" : "api_key";
-  const api_keys = auth_type === "oauth" ? [] : collect_api_keys(String(record["api_key"] ?? ""));
+  const api_keys =
+    auth_type === "oauth" || api_format === "AntigravityACP"
+      ? []
+      : collect_api_keys(String(record["api_key"] ?? ""));
   // Vertex 要求显式 Key，并拒绝 Pi 会转入 ADC 的标记。
   if (
     endpoint.api === "google-vertex" &&
@@ -171,7 +175,7 @@ export function resolve_one_shot_generation_options(
   snapshot: ModelRequestSnapshot,
 ): Pick<StreamOptions, "temperature" | "maxTokens" | "samplingParams"> {
   const result: Pick<StreamOptions, "temperature" | "maxTokens" | "samplingParams"> = {};
-  if (snapshot.auth_type === "oauth") return result;
+  if (snapshot.auth_type === "oauth" || snapshot.api_format === "AntigravityACP") return result;
   const temperature = read_custom_number(snapshot.generation, "temperature");
   if (
     temperature !== null &&

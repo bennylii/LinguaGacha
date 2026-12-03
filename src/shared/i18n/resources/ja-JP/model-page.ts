@@ -1,6 +1,13 @@
 import type { zh_cn_model_page } from "../zh-CN/model-page";
 import type { LocaleMessageSchema } from "../../types";
 export const ja_jp_model_page = {
+  antigravity: {
+    configure: "クリックして設定",
+    checking: "確認中 …",
+    recheck: "再確認",
+    setup_instruction:
+      "アプリは ACP 経由でローカルの Antigravity CLI を直接呼び出します …\nAntigravity CLI をインストールしてログインした後、再確認するかアプリを再起動してください …",
+  },
   auth: {
     open_login_page: "既定のブラウザーでログインページを開く",
     copy_link: "リンクをコピー",
@@ -29,6 +36,7 @@ export const ja_jp_model_page = {
   },
   copy_name: "{NAME}_コピー",
   action: {
+    open_download_page: "ダウンロードページを開く",
     reset: "モデルをリセット",
     delete: "モデルを削除",
     copy: "複製",

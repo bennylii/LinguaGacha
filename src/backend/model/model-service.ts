@@ -6,6 +6,7 @@ import { AppPathService } from "../app/app-path-service";
 import { AppSettingService } from "../app/app-setting-service";
 import { list_available_models } from "../llm/provider-model-list";
 import type { ChatGPTAuthService } from "../auth/chatgpt-auth-service";
+import type { AcpService } from "../acp/acp-service";
 import { adjust_model_thinking_level, resolve_model_capability } from "../llm/model-capability";
 import type { PiModelCatalogReader } from "../llm/pi-model-catalog";
 import type { PiModelIndex } from "../llm/pi-model-index";
@@ -89,6 +90,7 @@ export class ModelService {
     catalog: PiModelCatalogReader,
     log_manager?: Pick<LogManager, "info" | "warning">,
     private readonly auth?: ChatGPTAuthService,
+    private readonly acp?: AcpService,
   ) {
     this.paths = paths;
     this.app_setting_service = app_setting_service;
@@ -204,6 +206,7 @@ export class ModelService {
         const capability = resolve_model_capability(
           Model.from_json(model, model_id),
           this.catalog.read(),
+          this.acp,
         );
         if (!capability.available_thinking_levels.includes(level)) {
           throw new AppErrors.AppError("request.validation_failed", {
@@ -368,20 +371,25 @@ export class ModelService {
       String(model["model_id"] ?? ""),
     );
     const models =
-      endpoint.api === "google-vertex"
-        ? [
-            ...new Map(
-              this.catalog
-                .read()
-                .models.filter(
-                  (entry) =>
-                    entry.api === "google-vertex" &&
-                    (entry.input === undefined || entry.input.includes("text")),
-                )
-                .map((entry) => [entry.id, { id: entry.id, name: entry.name ?? entry.id }]),
-            ).values(),
-          ].sort((left, right) => left.id.localeCompare(right.id))
-        : await list_available_models(model, endpoint.base_url, this.auth);
+      endpoint.api === "AntigravityACP"
+        ? await (async () => {
+            if (this.acp === undefined) throw new AppErrors.AppError("runtime.internal_invariant");
+            return await this.acp.list_models();
+          })()
+        : endpoint.api === "google-vertex"
+          ? [
+              ...new Map(
+                this.catalog
+                  .read()
+                  .models.filter(
+                    (entry) =>
+                      entry.api === "google-vertex" &&
+                      (entry.input === undefined || entry.input.includes("text")),
+                  )
+                  .map((entry) => [entry.id, { id: entry.id, name: entry.name ?? entry.id }]),
+              ).values(),
+            ].sort((left, right) => left.id.localeCompare(right.id))
+          : await list_available_models(model, endpoint.base_url, this.auth);
     return { models: models as unknown as JsonValue };
   }
 
@@ -422,15 +430,16 @@ export class ModelService {
     signal: AbortSignal,
   ): Promise<JsonRecord> {
     const oauth = model["auth_type"] === "oauth";
+    const antigravity = model["api_format"] === "AntigravityACP";
     const auth_session = oauth ? this.auth?.bind() : undefined;
-    const keys = oauth ? [""] : collect_api_keys(String(model["api_key"] ?? ""));
+    const keys = oauth || antigravity ? [""] : collect_api_keys(String(model["api_key"] ?? ""));
     const key_results: Array<JsonRecord> = [];
     const app_language = config["app_language"];
     const messages = this.build_model_test_messages(String(model["api_format"] ?? "OpenAI"));
     for (const api_key of keys) {
       signal.throwIfAborted();
       const model_for_test = { ...model, api_key };
-      const masked_key = oauth ? "ChatGPT" : this.mask_api_key(api_key);
+      const masked_key = oauth ? "ChatGPT" : antigravity ? "Antigravity" : this.mask_api_key(api_key);
       this.log_model_test_key_start(app_language, masked_key, messages);
       const started_at = Date.now();
       const result = await this.llm_client.request(
@@ -785,7 +794,7 @@ export class ModelService {
     const existing_id = String(model["id"] ?? "").trim();
     const fallback_id = existing_id === "" ? crypto.randomUUID() : existing_id;
     const normalized = Model.from_json(model, fallback_id);
-    const capability = resolve_model_capability(normalized, catalog);
+    const capability = resolve_model_capability(normalized, catalog, this.acp);
     const thinking_level = adjust_model_thinking_level(
       normalized.thinking.level,
       capability.available_thinking_levels,
@@ -914,7 +923,7 @@ export class ModelService {
     const catalog = this.catalog.read();
     const models = read_config_model_records(config).map((model) => {
       const normalized = Model.from_json(model, String(model["id"] ?? ""));
-      const capability = resolve_model_capability(normalized, catalog);
+      const capability = resolve_model_capability(normalized, catalog, this.acp);
       return {
         ...normalized.to_json(),
         can_reset: this.find_preset_model(model, presets) !== undefined,
@@ -935,7 +944,7 @@ export class ModelService {
       model_selection: normalize_model_selection(config["model_selection"]),
       models: read_config_model_records(config).map((model) => {
         const normalized = Model.from_json(model, String(model["id"] ?? ""));
-        const capability = resolve_model_capability(normalized, catalog);
+        const capability = resolve_model_capability(normalized, catalog, this.acp);
         return {
           id: normalized.id,
           type: normalized.type,

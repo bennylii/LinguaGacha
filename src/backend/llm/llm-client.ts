@@ -13,10 +13,12 @@ import type { PiModelCatalogReader } from "./pi-model-catalog";
 import { DEFAULT_MODEL_AGENT_CONFIG } from "../../domain/model-agent";
 import type { LLMRequestBody, LLMClientPort, LLMRequestResult } from "./llm-types";
 import type { ChatGPTAuthService } from "../auth/chatgpt-auth-service";
+import type { AcpService } from "../acp/acp-service";
 import { AppError } from "../../shared/error";
 import { observe_chatgpt_request } from "./chatgpt-request";
 
 interface LLMClientOptions {
+  acp?: Pick<AcpService, "complete_one_shot">;
   auth?: Pick<ChatGPTAuthService, "bind" | "resolve">;
   userAgent: string; // 由应用元信息层注入，LLMClient 不读取 version.txt
   catalog: PiModelCatalogReader;
@@ -53,12 +55,14 @@ export class LLMClient implements LLMClientPort {
   private readonly user_agent: string; // 当前 Backend 实例的固定请求身份
   private readonly catalog: PiModelCatalogReader; // 请求开始时解析能力，运行占用期间目录保持稳定。
   private readonly auth: LLMClientOptions["auth"]; // 每次派发时解析本轮绑定的账户凭据。
+  private readonly acp: LLMClientOptions["acp"]; // 本机 Antigravity ACP 入口，按模型协议分流。
 
   /** User-Agent 由组合根注入，避免请求层读取应用资源。 */
   public constructor(options: LLMClientOptions) {
     this.user_agent = options.userAgent;
     this.catalog = options.catalog;
     this.auth = options.auth;
+    this.acp = options.acp;
   }
 
   /** 只捕获本次请求的 HTTP 事实，供调度器判断密钥冷却。 */
@@ -99,6 +103,10 @@ export class LLMClient implements LLMClientPort {
     try {
       if (signal.aborted) {
         return empty_llm_result({ cancelled: true });
+      }
+      if (snapshot.api_format === "AntigravityACP") {
+        if (this.acp === undefined) throw new AppError("runtime.internal_invariant");
+        return await this.acp.complete_one_shot(snapshot, body.messages, request_signal);
       }
       const request = resolve_one_shot_pi_request(
         snapshot,
@@ -155,6 +163,15 @@ export class LLMClient implements LLMClientPort {
       if (signal.aborted) return empty_llm_result({ cancelled: true });
       return empty_llm_result({
         request_error: build_llm_error(error, snapshot, body),
+        ...(error instanceof AppError && error.diagnostic_context["status"] === 429
+          ? {
+              http_status: 429,
+              http_received_at: Date.now(),
+              ...(typeof error.diagnostic_context["retry_after_ms"] === "number"
+                ? { retry_after_ms: error.diagnostic_context["retry_after_ms"] }
+                : {}),
+            }
+          : {}),
         ...(error instanceof AppError &&
         (error.code !== "model.provider_failed" || error.diagnostic_context["retryable"] === false)
           ? { retryable: false }

@@ -375,4 +375,39 @@ describe("ModelBasicSettingsDialog", () => {
       "app.model.thinking_level.default_description",
     );
   });
+
+  it("AntigravityACP 隐藏接口地址与密钥字段，保留模型标识与思考等级", async () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <ModelBasicSettingsDialog
+          open
+          test_disabled={false}
+          model={create_model_snapshot({
+            api_format: "AntigravityACP",
+            api_url: "",
+            api_key: "",
+            model_id: "gemini-4-hydrogen",
+            thinking: { level: "DEFAULT" },
+            available_thinking_levels: ["DEFAULT", "LOW", "HIGH"],
+          })}
+          readonly={false}
+          onPatch={async () => true}
+          onRequestTestModel={() => {}}
+          onClose={() => {}}
+        />,
+      );
+    });
+
+    expect(document.querySelector('input[aria-label="model_page.fields.api_url.title"]')).toBeNull();
+    expect(
+      document.querySelector('textarea[aria-label="model_page.fields.api_key.title"]'),
+    ).toBeNull();
+    expect(document.body.textContent).toContain("model_page.fields.model_id.title");
+    expect(document.body.textContent).toContain("model_page.action.fetch");
+    expect(document.body.textContent).toContain("model_page.action.test");
+    expect(document.querySelector('[data-slot="select-trigger"]')).not.toBeNull();
+  });
 });

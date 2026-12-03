@@ -1,3 +1,5 @@
+import type { AcpCapabilityReader } from "../acp/acp-client";
+import type { AcpService } from "../acp/acp-service";
 import type {
   ProviderStreams,
   Model as PiModel,
@@ -15,7 +17,7 @@ import {
   type ModelRequestIdentity,
 } from "../llm/llm-request";
 import { apply_request_overrides } from "../llm/llm-payload";
-import { resolve_model_capability } from "../llm/model-capability";
+import { resolve_model_capability, resolve_pi_thinking_level } from "../llm/model-capability";
 import type { PiModelIndex } from "../llm/pi-model-index";
 import type { PiModelCatalogReader } from "../llm/pi-model-catalog";
 import { resolve_pi_model, type PiApi } from "../llm/llm-pi";
@@ -29,6 +31,7 @@ export function resolve_agent_batch_translation_model(
   agent_model: Model,
   catalog: PiModelIndex,
   thinking_downgrade: boolean,
+  acp?: AcpCapabilityReader,
 ): Model {
   const model_id = normalize_model_selection(config["model_selection"]).agent_batch_translation;
   let model = agent_model;
@@ -39,7 +42,7 @@ export function resolve_agent_batch_translation_model(
   }
   if (!thinking_downgrade) return model;
   // 能力集合按等级升序排列；`DEFAULT` 表示平台默认，不参与最低等级选择。
-  const level = resolve_model_capability(model, catalog).available_thinking_levels.find(
+  const level = resolve_model_capability(model, catalog, acp).available_thinking_levels.find(
     (candidate) => candidate !== "DEFAULT",
   );
   if (level === undefined) return model;
@@ -53,6 +56,7 @@ export function register_agent_model(
   identity: Pick<ModelRequestIdentity, "user_agent">,
   catalog: PiModelCatalogReader,
   auth?: Pick<ChatGPTAuthService, "bind" | "resolve">,
+  acp?: { service: AcpService; chat_id: string; read_history_boundary: () => symbol },
 ): {
   model: PiModel<PiApi>;
   thinkingLevel: PiModelThinkingLevel;
@@ -61,10 +65,53 @@ export function register_agent_model(
   const raw_model = resolve_model_for_usage(config, "agent");
   if (raw_model === null) throw new AppErrors.AppError("model.not_found");
   const configured_model = Model.from_json(raw_model, String(raw_model["id"] ?? ""));
-  const capability = resolve_model_capability(configured_model, catalog.read());
+  const capability = resolve_model_capability(configured_model, catalog.read(), acp?.service);
   const snapshot = read_model_request_snapshot(raw_model, { user_agent: identity.user_agent });
   const api_key = snapshot.api_keys[0] ?? "no_key_required";
   const configured_name = String(raw_model["name"] ?? "").trim();
+  if (snapshot.api_format === "AntigravityACP") {
+    if (acp === undefined) throw new AppErrors.AppError("runtime.internal_invariant");
+    const model: PiModel<"antigravity-acp"> = {
+      id: snapshot.model_id,
+      name: configured_name || snapshot.model_id,
+      provider: "antigravity-acp",
+      api: "antigravity-acp",
+      baseUrl: "",
+      reasoning: capability.reasoning,
+      input: ["text", "image"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: capability.agent_limits.context_window,
+      maxTokens: capability.agent_limits.max_output_tokens,
+    };
+    const stream = acp.service.streams.stream(
+      snapshot.thinking_level,
+      acp.chat_id,
+      acp.read_history_boundary,
+    );
+    models.setProvider(
+      createProvider({
+        id: model.provider,
+        name: "Antigravity",
+        baseUrl: "",
+        models: [model],
+        api: { stream, streamSimple: stream },
+        auth: {
+          apiKey: {
+            name: "Antigravity CLI",
+            resolve: async () => ({ auth: { apiKey: "local" }, source: "Antigravity CLI" }),
+          },
+        },
+      }),
+    );
+    return {
+      model,
+      thinkingLevel: resolve_pi_thinking_level(
+        snapshot.thinking_level,
+        capability.available_thinking_levels,
+      ),
+      model_config: configured_model,
+    };
+  }
   const pi = resolve_pi_model(snapshot, capability, {
     name: configured_name || snapshot.model_id,
     contextWindow: capability.agent_limits.context_window,

@@ -1,10 +1,17 @@
-import type { JSX } from "react";
+import { type JSX, useEffect, useEffectEvent, useState } from "react";
 import { AppContentState } from "@frontend/widgets/app-content-state";
 import { Plus } from "lucide-react";
 
+import { api_fetch } from "@frontend/app/desktop/desktop-api";
+import { useExternalLink } from "@frontend/app/desktop/use-external-link";
 import { useI18n } from "@frontend/app/locale/locale-context";
 import "@frontend/pages/model-page/model-page.css";
-import { push_toast } from "@frontend/app/feedback/desktop-toast";
+import { push_error_toast, push_toast } from "@frontend/app/feedback/desktop-toast";
+import {
+  apply_antigravity_auth_snapshot,
+  useAntigravityAuthSnapshot,
+} from "@frontend/app/state/model-auth-store";
+import type { AntigravityAuthSnapshot } from "@shared/model-auth";
 import { ModelCategoryCard } from "@frontend/pages/model-page/components/model-category-card";
 import { ModelItemChip } from "@frontend/pages/model-page/components/model-item-chip";
 import { ModelItemMenu } from "@frontend/pages/model-page/components/model-item-menu";
@@ -13,7 +20,7 @@ import { ModelBasicSettingsDialog } from "@frontend/pages/model-page/dialogs/mod
 import { ModelTaskSettingsDialog } from "@frontend/pages/model-page/dialogs/model-task-settings-dialog";
 import { useModelPageState } from "@frontend/pages/model-page/use-model-page-state";
 import { AppButton } from "@frontend/widgets/app-button";
-import { AppConfirmDialog } from "@frontend/widgets/app-alert-dialog";
+import { AppActionDialog, AppConfirmDialog } from "@frontend/widgets/app-alert-dialog";
 import { useChatGPTLogin } from "./use-chatgpt-login";
 import { ChatGPTLoginDialog } from "./dialogs/chatgpt-login-dialog";
 
@@ -21,18 +28,65 @@ type ModelPageProps = {
   is_sidebar_collapsed: boolean;
 };
 
+const ANTIGRAVITY_DOWNLOAD_URL = "https://antigravity.google/download";
+
 /** 管理模型配置与排序；具体任务使用哪个模型由各任务入口选择。 */
 export function ModelPage(_props: ModelPageProps): JSX.Element {
   const { t } = useI18n();
+  const open_link = useExternalLink();
   const chatgpt_login = useChatGPTLogin();
 
   const model_page_state = useModelPageState();
+  const [antigravity_setup_open, set_antigravity_setup_open] = useState(false);
+  const [is_checking_antigravity, set_is_checking_antigravity] = useState(false);
+  const editing_antigravity =
+    model_page_state.active_dialog_model?.api_format === "AntigravityACP";
+  const acp = useAntigravityAuthSnapshot(antigravity_setup_open || editing_antigravity);
+  const close_antigravity_settings = useEffectEvent(() => {
+    if (editing_antigravity) model_page_state.close_dialog();
+  });
+  useEffect(() => {
+    if (acp?.status === "disconnected") close_antigravity_settings();
+    if (acp?.status === "connected") set_antigravity_setup_open(false);
+  }, [acp?.status]);
+
+  /** 手动重新检测本机 Antigravity CLI 状态，无需重启应用。 */
+  async function recheck_antigravity(): Promise<void> {
+    if (is_checking_antigravity) return;
+    set_is_checking_antigravity(true);
+    try {
+      const result = await api_fetch<{ snapshot: AntigravityAuthSnapshot }>(
+        "/api/models/antigravity/check",
+        { force: true },
+      );
+      apply_antigravity_auth_snapshot(result.snapshot);
+    } catch (error: unknown) {
+      push_error_toast(t("app.feedback.model_request_failed"), error);
+    } finally {
+      set_is_checking_antigravity(false);
+    }
+  }
 
   return (
     <div
       className="model-page page-shell page-shell--full"
       aria-busy={model_page_state.load_status === "loading"}
     >
+      <AppActionDialog
+        open={antigravity_setup_open}
+        onClose={() => set_antigravity_setup_open(false)}
+        description={t("model_page.antigravity.setup_instruction")}
+        submitting={is_checking_antigravity}
+        submittingAction="secondary"
+        primaryAction={{
+          label: t("model_page.action.open_download_page"),
+          onSelect: () => open_link(ANTIGRAVITY_DOWNLOAD_URL),
+        }}
+        secondaryAction={{
+          label: t("model_page.antigravity.recheck"),
+          onSelect: recheck_antigravity,
+        }}
+      />
       <ChatGPTLoginDialog login={chatgpt_login} />
       <AppConfirmDialog
         open={model_page_state.confirm_state.kind !== null}
@@ -131,6 +185,7 @@ export function ModelPage(_props: ModelPageProps): JSX.Element {
                     model={model}
                     readonly={model_page_state.readonly}
                     auth_disabled={model_page_state.test_disabled || chatgpt_login.busy}
+                    on_configure={() => set_antigravity_setup_open(true)}
                     on_login={() => {
                       void chatgpt_login.start();
                     }}

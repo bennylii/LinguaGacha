@@ -80,6 +80,7 @@ import type { RuntimeOperationGate } from "../runtime-operation-gate";
 import { AgentDecisionCoordinator } from "./agent-decision";
 import { register_agent_model, resolve_agent_batch_translation_model } from "./agent-model";
 import type { ChatGPTAuthService } from "../auth/chatgpt-auth-service";
+import type { AcpService } from "../acp/acp-service";
 import type { PiModelCatalogReader } from "../llm/pi-model-catalog";
 import { load_agent_chat_seed, type AgentChatSeed } from "./agent-chat-seed";
 import { create_agent_read_skill_tool } from "./tools/read-skill";
@@ -172,6 +173,7 @@ type AgentServicePaths = Pick<
 type AgentServiceOptions = {
   database: Pick<ProjectDatabase, "open_agent_store">;
   auth?: ChatGPTAuthService;
+  acp?: AcpService;
   skills: Pick<AgentSkillsService, "get_current" | "subscribe" | "refresh">;
   catalog: PiModelCatalogReader;
   batchTranslation: Pick<
@@ -253,6 +255,7 @@ type LoadedAgentResources = Readonly<{
 /** 产品命令协调唯一会话与运行租约。历史和公开条目来自 durable 提交。 */
 export class AgentService {
   private readonly auth: ChatGPTAuthService | undefined;
+  private readonly acp: AcpService | undefined;
   private readonly catalog: PiModelCatalogReader;
   private readonly batch_translation: AgentServiceOptions["batchTranslation"];
   private readonly paths: AgentServiceOptions["paths"];
@@ -321,6 +324,7 @@ export class AgentService {
   public constructor(options: AgentServiceOptions) {
     this.database = options.database;
     this.auth = options.auth;
+    this.acp = options.acp;
     this.catalog = options.catalog;
     this.batch_translation = options.batchTranslation;
     this.paths = options.paths;
@@ -1622,6 +1626,8 @@ export class AgentService {
     judge_prompt: string,
     input: AgentCompletionJudgeInput,
   ): Promise<AgentCompletionVerdict> {
+    const judge_chat_id = `${this.chat_id}:judge:${round_id}:${attempt}`;
+    const judge_boundary = Symbol();
     try {
       const models = createModels();
       const resolved = register_agent_model(
@@ -1630,6 +1636,13 @@ export class AgentService {
         { user_agent: this.user_agent },
         this.catalog,
         this.auth,
+        this.acp === undefined
+          ? undefined
+          : {
+              service: this.acp,
+              chat_id: judge_chat_id,
+              read_history_boundary: () => judge_boundary,
+            },
       );
       const verdict = await judge_agent_task_completion({
         models,
@@ -1658,6 +1671,9 @@ export class AgentService {
         error,
       });
       return fallback;
+    } finally {
+      // 判定使用独立工具会话；结束后立即释放本机 ACP 进程，不占用主对话暖槽。
+      await this.acp?.streams.close_session(judge_chat_id);
     }
   }
 
@@ -1721,6 +1737,13 @@ export class AgentService {
       { user_agent: this.user_agent },
       this.catalog,
       this.auth,
+      this.acp === undefined
+        ? undefined
+        : {
+            service: this.acp,
+            chat_id: this.chat_id,
+            read_history_boundary: chat.read_history_boundary,
+          },
     );
     if (chat.state.seeded) {
       const available = await chat.models.getAvailable(resolved.model.provider);
@@ -1779,6 +1802,7 @@ export class AgentService {
           this.model_config!,
           this.catalog.read(),
           thinking_downgrade,
+          this.acp,
         );
         try {
           const result = await this.batch_translation.run_under_agent(
@@ -2224,9 +2248,10 @@ export class AgentService {
     const run = this.run;
     const execution = run?.execution;
     const store = this.store;
+    const closing_chat_id = this.chat_id;
     const removed_chat_id =
-      options.remove_workspace === true && store !== null && this.chat_id !== "inactive"
-        ? this.chat_id
+      options.remove_workspace === true && store !== null && closing_chat_id !== "inactive"
+        ? closing_chat_id
         : null;
     if (execution !== undefined) this.cancel_execution(chat, execution, reason);
     this.chat = null;
@@ -2243,7 +2268,13 @@ export class AgentService {
         try {
           await chat?.close();
         } finally {
-          await this.workspace.close();
+          try {
+            if (closing_chat_id !== "inactive") {
+              await this.acp?.streams.close_session(closing_chat_id);
+            }
+          } finally {
+            await this.workspace.close();
+          }
         }
       }
     } finally {

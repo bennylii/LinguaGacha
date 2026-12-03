@@ -30,7 +30,8 @@ export type PiApi =
   | "anthropic-messages"
   | "mistral-conversations"
   | "google-generative-ai"
-  | "google-vertex";
+  | "google-vertex"
+  | "antigravity-acp";
 type PiProvider =
   | "openai"
   | "openai-compatible"
@@ -191,6 +192,9 @@ function resolve_pi_api(api: ModelRequestSnapshot["endpoint"]["api"]): {
   stream: ProviderStreams["stream"];
   streamSimple: ProviderStreams["streamSimple"];
 } {
+  if (api === "AntigravityACP") {
+    throw new AppError("runtime.internal_invariant");
+  }
   if (api === "google-vertex") {
     return { provider: "google-vertex", api: "google-vertex", ...googleVertexApi() };
   }

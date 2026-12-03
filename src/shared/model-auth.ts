@@ -21,3 +21,11 @@ export type ChatGPTLoginResponse = Readonly<{
 }>;
 
 export const MODEL_AUTH_CHANGED_EVENT_TOPIC = "model.auth_changed";
+
+export const ANTIGRAVITY_AUTH_CHANGED_EVENT_TOPIC = "model.antigravity_changed";
+/** 首次探活前为 checking，探活和真实请求共同更新连接结果，revision 随可见状态变化递增。 */
+export type AntigravityAuthSnapshot = Readonly<{
+  instance_id: string;
+  revision: number;
+  status: "checking" | "disconnected" | "connected";
+}>;

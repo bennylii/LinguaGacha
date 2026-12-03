@@ -478,6 +478,32 @@ describe("TranslationRequestScheduler", () => {
     await Promise.all([first, third]);
     expect(calls).toEqual(["1", "3"]);
   });
+
+  it("AntigravityACP 无需 API Key 即可按单槽调度并保持空密钥", async () => {
+    const request = vi.fn<LLMClientPort["request"]>().mockResolvedValue(response());
+    const model = {
+      api_format: "AntigravityACP",
+      api_key: "",
+      threshold: { concurrency_limit: 2, rpm_limit: 0 },
+    };
+    const scheduler = new TranslationRequestScheduler({
+      model,
+      client: { request },
+      rate: new RequestRatePool().resolve(model),
+      on_state: vi.fn(),
+      on_failure: vi.fn(),
+    });
+    const result = await scheduler.request(
+      { ...body("acp-unit"), model: { api_format: "AntigravityACP", api_key: "" } },
+      new AbortController().signal,
+    );
+    expect(result.response_result).toBe("ok");
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]?.[0].model).toMatchObject({
+      api_format: "AntigravityACP",
+      api_key: "",
+    });
+  });
 });
 
 /** 构造真实调度器，只替换网络与观察回调。 */

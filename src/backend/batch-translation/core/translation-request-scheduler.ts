@@ -66,7 +66,9 @@ export class TranslationRequestScheduler implements TranslationRequestPort {
     options.rate.set_rps_limit(this.concurrency_limit);
     this.keys = [
       ...new Set(
-        model["auth_type"] === "oauth" ? [""] : collect_api_keys(String(model["api_key"] ?? "")),
+        model["auth_type"] === "oauth" || model["api_format"] === "AntigravityACP"
+          ? [""]
+          : collect_api_keys(String(model["api_key"] ?? "")),
       ),
     ].map((value) => ({
       value,

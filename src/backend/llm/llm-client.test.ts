@@ -2,6 +2,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, expect, it, vi } from "vitest";
 import type { JsonRecord } from "../../domain/json";
+import { AppError } from "../../shared/error";
 import { create_pi_model_catalog_fixture } from "../../test/pi-model-catalog-fixture";
 import { ProxyHttpClient } from "../network/proxy-http-client";
 import { LLMClient } from "./llm-client";
@@ -274,6 +275,89 @@ it.each([
   expect(result).toMatchObject({ timeout, cancelled: !timeout, response_result: "" });
   expect(result.request_error).toBeUndefined();
   expect(result.response_error).toBeUndefined();
+});
+
+it("AntigravityACP 通过 ACP 完成 OneShot 并透传限流状态与重试等待", async () => {
+  const complete_one_shot = vi.fn().mockResolvedValueOnce({
+    response_result: '{"0":"译文"}',
+    response_think: "思考片段",
+    input_tokens: 12,
+    reasoning_tokens: 0,
+    output_tokens: 8,
+    timeout: false,
+    cancelled: false,
+  });
+  const acp_client = new LLMClient({
+    userAgent,
+    catalog,
+    acp: { complete_one_shot },
+  });
+  const ok = await acp_client.request(
+    request_body({
+      api_format: "AntigravityACP",
+      api_url: "",
+      api_key: "",
+      model_id: "gemini-4-hydrogen",
+      thinking: { level: "HIGH" },
+    }),
+    new AbortController().signal,
+  );
+  expect(complete_one_shot).toHaveBeenCalledWith(
+    expect.objectContaining({
+      api_format: "AntigravityACP",
+      model_id: "gemini-4-hydrogen",
+      thinking_level: "HIGH",
+    }),
+    [{ role: "user", content: "测试" }],
+    expect.any(AbortSignal),
+  );
+  expect(ok).toMatchObject({
+    response_result: '{"0":"译文"}',
+    response_think: "思考片段",
+    input_tokens: 12,
+    output_tokens: 8,
+    timeout: false,
+    cancelled: false,
+  });
+
+  complete_one_shot.mockRejectedValueOnce(
+    new AppError("model.provider_failed", {
+      message: "Quota exceeded",
+      diagnostic_context: { status: 429, retry_after_ms: 4_500 },
+    }),
+  );
+  const limited = await acp_client.request(
+    request_body({
+      api_format: "AntigravityACP",
+      api_url: "",
+      api_key: "",
+      model_id: "gemini-4-hydrogen",
+    }),
+    new AbortController().signal,
+  );
+  expect(limited).toMatchObject({
+    http_status: 429,
+    retry_after_ms: 4_500,
+    response_result: "",
+    timeout: false,
+    cancelled: false,
+    request_error: expect.objectContaining({
+      context: expect.objectContaining({ code: "model.provider_failed" }),
+    }),
+  });
+
+  const missing_acp = await client.request(
+    request_body({
+      api_format: "AntigravityACP",
+      api_url: "",
+      api_key: "",
+      model_id: "gemini-4-hydrogen",
+    }),
+    new AbortController().signal,
+  );
+  expect(missing_acp.request_error).toMatchObject({
+    context: expect.objectContaining({ code: "runtime.internal_invariant" }),
+  });
 });
 
 /** 默认模型只提供格式与接口，用例只覆盖关心的字段。 */

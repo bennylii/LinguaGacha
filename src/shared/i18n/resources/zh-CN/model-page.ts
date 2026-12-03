@@ -1,4 +1,11 @@
 export const zh_cn_model_page = {
+  antigravity: {
+    configure: "点击配置",
+    checking: "正在检查 …",
+    recheck: "重新检查",
+    setup_instruction:
+      "应用通过 ACP 协议直接调用本机 Antigravity CLI …\n请首先安装 Antigravity CLI 并完成登录，然后点击重新检查或重启应用 …",
+  },
   auth: {
     open_login_page: "使用默认浏览器打开登录页",
     copy_link: "复制链接",
@@ -27,6 +34,7 @@ export const zh_cn_model_page = {
   },
   copy_name: "{NAME}_副本",
   action: {
+    open_download_page: "打开下载页",
     reset: "重置模型",
     delete: "删除模型",
     copy: "生成副本",

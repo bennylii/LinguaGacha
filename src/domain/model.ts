@@ -34,6 +34,7 @@ export const MODEL_API_FORMATS = [
   "SakuraLLM",
   "Google",
   "Anthropic",
+  "AntigravityACP",
 ] as const; // API 格式同时影响连通性测试、LLM adapter 和请求 payload 兼容策略
 
 export const MODEL_THINKING_LEVELS = [
@@ -65,10 +66,14 @@ export type ModelUsage = (typeof MODEL_USAGES)[number];
 export type ModelAuthType = "api_key" | "oauth";
 export const CHATGPT_BASE_URL = "https://api.openai.com/v1";
 const CHATGPT_PRESET_ID = "preset-chatgpt";
+const ANTIGRAVITY_PRESET_ID = "preset-antigravity";
 
-/** 只固定内置 ChatGPT 预设；副本拥有新 ID，继续使用普通排序。 */
+/** 只固定内置 ChatGPT 与 Antigravity 预设；副本拥有新 ID，继续使用普通排序。 */
 export function is_pinned_model(model: Readonly<{ id?: unknown; type?: unknown }>): boolean {
-  return model.id === CHATGPT_PRESET_ID && model.type === "PRESET";
+  return (
+    (model.id === CHATGPT_PRESET_ID || model.id === ANTIGRAVITY_PRESET_ID) &&
+    model.type === "PRESET"
+  );
 }
 /** 执行用途的模型选择与 Agent 批量翻译偏好。 */
 export type ModelSelection = {
@@ -86,6 +91,7 @@ const CUSTOM_MODEL_TYPE_BY_API_FORMAT = {
   SakuraLLM: null,
   Google: "CUSTOM_GOOGLE",
   Anthropic: "CUSTOM_ANTHROPIC",
+  AntigravityACP: null,
 } as const satisfies Record<ModelApiFormat, CustomModelType | null>;
 
 type ModelRequestConfig = {

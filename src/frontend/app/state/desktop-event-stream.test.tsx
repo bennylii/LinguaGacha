@@ -4,13 +4,35 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DesktopRefreshScheduler } from "@frontend/app/state/desktop-refresh-scheduler";
 import { useDesktopEventStream } from "@frontend/app/state/desktop-event-stream";
-import { useModelAuthSnapshot } from "./model-auth-store";
+import {
+  reset_model_auth_for_tests,
+  useAntigravityAuthSnapshot,
+  useModelAuthSnapshot,
+} from "./model-auth-store";
 import { format_i18n_message } from "@shared/i18n";
 
-const { open_event_stream_mock, api_get_mock, push_toast_mock } = vi.hoisted(() => {
+const { open_event_stream_mock, api_get_mock, api_fetch_mock, push_toast_mock } = vi.hoisted(() => {
   return {
     open_event_stream_mock: vi.fn(),
     api_get_mock: vi.fn(async () => ({ instance_id: "test", started_at: 1, revision: 0 })),
+    api_fetch_mock: vi.fn(async (url: string) =>
+      url === "/api/models/antigravity/check"
+        ? {
+            snapshot: {
+              instance_id: "acp-test",
+              revision: 1,
+              status: "connected" as const,
+            },
+          }
+        : {
+            snapshot: {
+              instance_id: "auth-test",
+              revision: 0,
+              connected: false,
+              login: null,
+            },
+          },
+    ),
     push_toast_mock: vi.fn(),
   };
 });
@@ -19,14 +41,7 @@ vi.mock("@frontend/app/desktop/desktop-api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@frontend/app/desktop/desktop-api")>();
   return {
     ...actual,
-    api_fetch: vi.fn(async () => ({
-      snapshot: {
-        instance_id: "auth-test",
-        revision: 0,
-        connected: false,
-        login: null,
-      },
-    })),
+    api_fetch: api_fetch_mock,
     open_event_stream: open_event_stream_mock,
     api_get: api_get_mock,
   };
@@ -102,11 +117,17 @@ function EventStreamProbe(props: {
 }): JSX.Element {
   const scheduler_ref = useRef<DesktopRefreshScheduler | null>(null);
   const auth = useModelAuthSnapshot();
+  const acp = useAntigravityAuthSnapshot();
   useDesktopEventStream({
     ...props.options,
     schedulerRef: scheduler_ref,
   });
-  return <output>{auth?.login?.status}</output>;
+  return (
+    <>
+      <output data-testid="auth">{auth?.login?.status}</output>
+      <output data-testid="acp">{acp?.status}</output>
+    </>
+  );
 }
 
 /** 挂载唯一订阅拥有者，测试通过模拟浏览器事件推进状态。 */
@@ -164,8 +185,32 @@ describe("useDesktopEventStream", () => {
         },
       }),
     );
-    expect(container?.textContent).toBe("failed");
+    expect(container?.querySelector('[data-testid="auth"]')?.textContent).toBe("failed");
     expect(push_toast_mock).not.toHaveBeenCalled();
+  });
+
+  it("连接打开时检测 Antigravity 并接收 SSE 状态推送", async () => {
+    const event_stream = create_event_source_stub();
+    open_event_stream_mock.mockReturnValue(event_stream.event_source);
+    render_event_stream(create_event_stream_options());
+    await wait_for_condition(() => event_stream.has_listener("model.antigravity_changed"));
+
+    await act(async () => {
+      event_stream.open();
+    });
+    expect(api_fetch_mock).toHaveBeenCalledWith("/api/models/antigravity/check", {});
+    expect(container?.querySelector('[data-testid="acp"]')?.textContent).toBe("connected");
+
+    act(() =>
+      event_stream.emit("model.antigravity_changed", {
+        snapshot: {
+          instance_id: "acp-test",
+          revision: 2,
+          status: "disconnected",
+        },
+      }),
+    );
+    expect(container?.querySelector('[data-testid="acp"]')?.textContent).toBe("disconnected");
   });
   afterEach(async () => {
     if (root !== null) {
@@ -179,7 +224,9 @@ describe("useDesktopEventStream", () => {
     vi.restoreAllMocks();
     api_get_mock.mockReset();
     api_get_mock.mockResolvedValue({ instance_id: "test", started_at: 1, revision: 0 });
+    api_fetch_mock.mockClear();
     push_toast_mock.mockClear();
+    reset_model_auth_for_tests();
   });
 
   it("在语言 Provider 外补查目录，通知使用最新语言且重连不重复提示", async () => {

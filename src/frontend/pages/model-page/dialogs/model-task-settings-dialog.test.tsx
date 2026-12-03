@@ -74,4 +74,17 @@ describe("ModelTaskSettingsDialog", () => {
     expect(inputs.length).toBeGreaterThan(0);
     for (const input of inputs) expect(input.disabled).toBe(true);
   });
+
+  it("AntigravityACP 隐藏输出阈值并保留输入与并发配置", async () => {
+    await render_dialog(false, create_model_snapshot({ api_format: "AntigravityACP" }));
+    expect(
+      document.querySelector('input[aria-label="model_page.fields.output_token_limit.title"]'),
+    ).toBeNull();
+    expect(
+      document.querySelector('input[aria-label="model_page.fields.input_token_limit.title"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector('input[aria-label="model_page.fields.concurrency_limit.title"]'),
+    ).not.toBeNull();
+  });
 });

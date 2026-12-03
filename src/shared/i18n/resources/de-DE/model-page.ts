@@ -2,6 +2,13 @@ import { zh_cn_model_page } from "../zh-CN/model-page";
 import type { LocaleMessageSchema } from "../../types";
 
 export const de_de_model_page = {
+  antigravity: {
+    configure: "Zum Einrichten klicken",
+    checking: "Wird geprüft …",
+    recheck: "Erneut prüfen",
+    setup_instruction:
+      "Die App ruft die lokale Antigravity CLI direkt über ACP auf …\nInstallieren Sie zuerst die Antigravity CLI, melden Sie sich an und klicken Sie auf Erneut prüfen oder starten Sie die App neu …",
+  },
   auth: {
     open_login_page: "Anmeldeseite im Standardbrowser öffnen",
     copy_link: "Link kopieren",
@@ -30,6 +37,7 @@ export const de_de_model_page = {
   },
   copy_name: "{NAME}_Kopie",
   action: {
+    open_download_page: "Downloadseite öffnen",
     reset: "Modell zurücksetzen",
     delete: "Modell löschen",
     copy: "Duplizieren",

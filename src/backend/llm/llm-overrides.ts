@@ -14,6 +14,7 @@ type ModelProtocolCompat = {
   Anthropic: AnthropicMessagesCompat;
   Google: never;
   SakuraLLM: OpenAICompletionsCompat;
+  AntigravityACP: never;
 };
 
 /** 产品请求策略由载荷层消费，独立于 SDK 的 `compat`。 */

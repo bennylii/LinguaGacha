@@ -1,8 +1,16 @@
 import { useEffect, useEffectEvent, type MutableRefObject } from "react";
 
 import { api_get, api_fetch, open_event_stream } from "@frontend/app/desktop/desktop-api";
-import { apply_model_auth_snapshot } from "./model-auth-store";
-import { MODEL_AUTH_CHANGED_EVENT_TOPIC, type ChatGPTAuthSnapshot } from "@shared/model-auth";
+import {
+  apply_antigravity_auth_snapshot,
+  apply_model_auth_snapshot,
+} from "./model-auth-store";
+import {
+  ANTIGRAVITY_AUTH_CHANGED_EVENT_TOPIC,
+  MODEL_AUTH_CHANGED_EVENT_TOPIC,
+  type AntigravityAuthSnapshot,
+  type ChatGPTAuthSnapshot,
+} from "@shared/model-auth";
 import { push_toast } from "@frontend/app/feedback/desktop-toast";
 import { resolve_app_locale, type AppLanguage } from "@domain/app-language";
 import { format_i18n_message } from "@shared/i18n";
@@ -275,6 +283,17 @@ export function useDesktopEventStream(options: DesktopEventStreamOptions): void 
                   context: { stage: "refresh_model_auth" },
                 });
             });
+          void api_fetch<{ snapshot: AntigravityAuthSnapshot }>("/api/models/antigravity/check", {})
+            .then((payload) => {
+              if (!cancelled) apply_antigravity_auth_snapshot(payload.snapshot);
+            })
+            .catch((error: unknown) => {
+              if (!cancelled)
+                report_state_error(error, {
+                  source: "state-recovery",
+                  context: { stage: "refresh_antigravity_auth" },
+                });
+            });
           if (opened_once) {
             void restore_state_after_reconnect();
           }
@@ -285,6 +304,14 @@ export function useDesktopEventStream(options: DesktopEventStreamOptions): void 
           handle_task_snapshot_changed as EventListener,
         );
         event_source.addEventListener("settings.changed", handle_settings_changed as EventListener);
+        event_source.addEventListener(ANTIGRAVITY_AUTH_CHANGED_EVENT_TOPIC, ((
+          event: MessageEvent<string>,
+        ) => {
+          const payload = parse_event_payload(event) as {
+            snapshot: AntigravityAuthSnapshot;
+          };
+          apply_antigravity_auth_snapshot(payload.snapshot);
+        }) as EventListener);
         event_source.addEventListener(MODEL_AUTH_CHANGED_EVENT_TOPIC, ((
           event: MessageEvent<string>,
         ) => {
